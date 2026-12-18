@@ -13,7 +13,7 @@
 ### Environment
 - OS: macOS (Apple Silicon)
 - Runtime: Node.js `v26.13.0` (`>=24.2.0`), npm `11.20.0`
-- Frontend toolchain: React 18, TypeScript, Vite 6.4.6, Vitest 3.2.7 + jsdom
+- Frontend toolchain: React 19, TypeScript, Vite 6.4.6, Vitest 3.2.7 + jsdom
 - Legacy draft cleanup (`DEC-003`): `docs/features/terminal-workbench/` removed via `git rm -r`
 
 ### Executed Verification Commands

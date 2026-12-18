@@ -69,7 +69,7 @@ node src/cli.ts chat
 node src/cli.ts web
 ```
 
-### Local Web 工作台（Phase A）
+### Local Web 工作台
 
 先在 `web/` 子目录安装依赖并构建静态资源，然后启动本机回环 Web 工作台（默认监听 `127.0.0.1` 随机端口并自动在默认浏览器打开含一次性令牌的地址；可用 `--port N`、`--no-open` 或 `--config PATH` 指定配置路径）：
 
@@ -83,8 +83,13 @@ node src/cli.ts web --port 4173 --no-open
 node src/cli.ts --config ~/.config/codex-orchestration/repos web
 ```
 
-- **受信任多仓库配置**：未传 `--config` 或 `ORCH_CONFIG` 时，工作台自动读取 `~/.config/codex-orchestration/binding.json`（若存在）与同目录 `repos/*.json`（按文件名稳定排序）；所有相关配置目录与 `.json` 文件须归当前用户所有、非符号链接且无组写/全局写权限，重复 `repository` 绑定将被整组拒绝并在工作台告警区提示。
-- **生命周期与安全边界**：Gateway 仅绑定 `127.0.0.1`，通过一次性高熵启动令牌换取 `HttpOnly; SameSite=Strict` 会话 Cookie 与内存态 `X-CSRF-Token`；按 `Ctrl+C`（`SIGINT`/`SIGTERM`）仅停止 Web Gateway，已启动的单库后台与编码 Worker 保持后台运行，重新执行 `node src/cli.ts web` 即可无损接回。
+- **受信任多仓库配置**：未传 `--config` 或 `ORCH_CONFIG` 时，工作台自动读取 `~/.config/codex-orchestration/binding.json`（若存在）与同目录 `repos/*.json`（按文件名稳定排序）；所有相关配置目录与 `.json` 文件须归当前用户所有、非符号链接且无组写/全局写权限，重复 `repository` 绑定将被整组拒绝并在工作台告警区提示。未激活仓库默认保持 `stopped`，仅在启动默认库或显式切换/操作时按需拉起。
+- **实时监控与 Diff 审阅（Phase A）**：通过 SSE 实时推送活跃状态、角色累计 token、工单清单与按 `owner` 保留最近 50 条（4 KiB UTF-8 尾部截断并脱敏）的活动流；支持按文件或全文预览工单未提交/未跟踪 Diff（含 `baseTree` 校验），并在行级 Diff 上批量提交批注（幂等防重、`baseTree` 冲突检查与 `force-with-context` 显式覆盖、严格遵循人工暂停优先权）以及执行 `pause` / `resume` / `retry` / `clear-excerpts` / `role-model` / 只读 `grant-check` → `grant` / `revoke`。
+- **单入口轻问答与需求探索工作区（Phase B）**：
+  - 同一对话入口由 `Main` 自动按意图路由：普通技术问答直接以 `reply` 进入对话流（零建单、零容器）；开放性需求/方案探讨创建或续接 `Initiative`（`docs/initiatives/{slug}/`），由独立零 Shell `design` 会话在仓内只读源码、严格受限写入 `intent.md` / `spec.md` / `plan.md`（每库最多 2 个并发探索 turn，不占用 3+1 编码容器槽位）；清晰独立编码/修复任务仍走快速 `accept` 建单不串线。
+  - 工作台支持只读审阅 `docs/initiatives/{slug}/*.md`、核对 SHA-256 审批文档（文档任意改写即自动标 `stale` 并阻断派生）、从已批准 `plan.md` 确定性预览勾选任务并经 Engine Policy Gate 事务一次性派生多张独立 `Ticket`（带不可变 `Mandate`）、支持 `trace` 三向追溯（`trigger` / `ticket` / `initiative`）及安全归档（不影响已派生运行中工单）。
+  - 可通过 `node src/cli.ts role-model design <model|default>` 或 Web 控制台切换后续新建探索会话的模型（不影响既有会话与已运行 Worker）。
+- **生命周期与安全边界**：Gateway 仅绑定 `127.0.0.1`，通过一次性高熵启动令牌换取 `HttpOnly; SameSite=Strict` 会话 Cookie 与内存态 `X-CSRF-Token`，下发严格 CSP 头且永不向前端暴露单库 Bearer 密钥；按 `Ctrl+C`（`SIGINT`/`SIGTERM`）仅停止 Web Gateway，已启动的单库后台与 Worker 保持后台运行，重新执行 `node src/cli.ts web` 即可无损接回。
 
 ### 终端对话与独立 CLI 命令
 
@@ -107,7 +112,7 @@ node src/cli.ts revoke
 node src/cli.ts stop
 ```
 
-`track-pr` 将绑定仓库的一个 PR 作为上下文跟踪。已结束工单的原文、Decision、Mandate、报告和交付收据仍能通过 `trace` 查询。推送和建 PR 是独立的宿主写操作，可在两步之间撤权。停止后台后再次连接会触发恢复对账。SQLite 格式升级前，先执行 `stop` 并确认后台退出，再备份该实例的完整状态目录。回退时恢复与程序兼容的备份、绑定配置及会话卷，核对远端已发生的写入后再继续。
+`track-pr` 将绑定仓库的一个 PR 作为上下文跟踪。已结束工单的原文、Decision、Mandate、报告和交付收据仍能通过 `trace`（支持按 Trigger、Ticket 或 Initiative 双向追溯）查询。推送和建 PR 是独立的宿主写操作，可在两步之间撤权。停止后台后再次连接会触发恢复对账。当前 SQLite 宿主增量格式版本为 `4`（`PRAGMA user_version = 4`）；当旧版 `v3` 数据库升级至 `v4` 时，宿主在 `prepareStore()` 打开前会自动通过 `VACUUM INTO` 在状态目录生成权限 `0600` 的 `store.sqlite.v3-<timestamp>.backup` 只读快照且零改动原有 `domain_*` 表结构。如需人工升级前备份或回滚：先执行 `stop` 并确认后台退出，再备份/恢复兼容的 `.v3-*.backup`（重命名回 `store.sqlite`）、绑定配置及会话卷，核对远端已发生的写入后再继续。
 
 默认状态目录为 `~/.local/state/codex-orchestration` 下以仓库标识计算的子目录。同一绑定使用同一个状态根。`ORCH_CONFIG` 或 `--config` 可指定绑定路径，独立验收环境可用 `ORCH_STATE_ROOT` 指向另一处私有状态根。请保留实例信息文件和模型服务目录的原有权限。
 
