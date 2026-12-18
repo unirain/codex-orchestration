@@ -73,8 +73,235 @@ export interface InitiativeSpawnRecord {
   createdAt: number
 }
 
+export interface InitiativeMessageReceiptRecord {
+  id: string
+  initiativeId: string
+  payloadHash: string
+  receipt: unknown
+  createdAt: number
+}
+
+export interface ProposedTicketTask {
+  tempId: string
+  title: string
+  scope: string
+  selected: boolean
+}
+
+export type DocApprovalStatus = 'valid' | 'stale' | 'unapproved'
+
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,62}$/
 const SHA256_RE = /^[a-f0-9]{64}$/i
+
+const GENERIC_PLAN_HEADINGS = new Set([
+  'plan',
+  'overview',
+  'summary',
+  'context',
+  'background',
+  'goals',
+  'non-goals',
+  'risks',
+  'testing',
+  'tests',
+  'verification',
+  'rollback',
+  'rollout',
+  'dependencies',
+  'human approval',
+  'approval',
+  'tasks',
+  'tickets',
+  'milestones',
+  'phases',
+  '计划',
+  '概述',
+  '背景',
+  '目标',
+  '非目标',
+  '风险',
+  '测试',
+  '验证',
+  '回滚',
+  '任务',
+  '工单',
+  '任务清单',
+  '审批',
+])
+
+function stripMarkdownFormatting(input: string): string {
+  return input
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\*([^*]+)\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function splitTitleAndScope(raw: string): { title: string; scope: string } {
+  const clean = stripMarkdownFormatting(raw)
+  const sepMatch = /^(.{2,80}?)\s*(?:：|:|—|--|\s-\s)\s*(.+)$/.exec(clean)
+  if (sepMatch && sepMatch[1].trim() && sepMatch[2].trim()) {
+    return { title: sepMatch[1].trim(), scope: sepMatch[2].trim() }
+  }
+  const title = clean.length > 80 ? clean.slice(0, 77).trimEnd() + '...' : clean
+  return { title, scope: clean }
+}
+
+export function extractPlanTasks(markdown: string, fallbackTitle: string): ProposedTicketTask[] {
+  const lines = String(markdown ?? '').split(/\r?\n/)
+  const tasks: Array<{ title: string; scope: string }> = []
+  let inCodeBlock = false
+
+  // Strategy 1: Checkbox task items (- [ ] / * [ ] / 1. [ ])
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    if (/^\s*```/.test(line)) {
+      inCodeBlock = !inCodeBlock
+      continue
+    }
+    if (inCodeBlock) continue
+    const cbMatch = /^\s*(?:[-*+]|\d+\.)\s+\[[ xX]\]\s+(.+)$/.exec(line)
+    if (cbMatch) {
+      const base = splitTitleAndScope(cbMatch[1])
+      const extras: string[] = []
+      let j = i + 1
+      while (j < lines.length) {
+        const next = lines[j]
+        if (/^\s*```/.test(next) || /^\s*(?:[-*+]|\d+\.)\s+\[[ xX]\]/.test(next) || /^\s*#{1,6}\s/.test(next)) break
+        if (/^\s{2,}(?:[-*+]|\d+\.)\s+(.+)$/.test(next)) {
+          extras.push(stripMarkdownFormatting(next.replace(/^\s+(?:[-*+]|\d+\.)\s+/, '')))
+          j++
+        } else if (!next.trim()) {
+          break
+        } else {
+          break
+        }
+      }
+      const scope = extras.length > 0 ? `${base.scope}; ${extras.join('; ')}` : base.scope
+      if (base.title) tasks.push({ title: base.title, scope: scope || base.title })
+    }
+  }
+
+  // Strategy 2: Markdown tables with task/title/scope columns
+  if (tasks.length === 0) {
+    inCodeBlock = false
+    for (let i = 0; i < lines.length - 2; i++) {
+      if (/^\s*```/.test(lines[i])) {
+        inCodeBlock = !inCodeBlock
+        continue
+      }
+      if (inCodeBlock) continue
+      const header = lines[i].trim()
+      const divider = lines[i + 1]?.trim() ?? ''
+      if (!header.startsWith('|') || !/^\|?\s*:?-{2,}/.test(divider)) continue
+      const headers = header
+        .replace(/^\|/, '')
+        .replace(/\|$/, '')
+        .split('|')
+        .map((c) => stripMarkdownFormatting(c).toLowerCase())
+      if (headers.length < 2) continue
+      const titleIdx = headers.findIndex((h) => /(title|task|ticket|name|标题|任务|工单|名称)/.test(h))
+      const scopeIdx = headers.findIndex((h) => /(scope|desc|summary|detail|goal|范围|描述|目标|内容)/.test(h))
+      if (titleIdx < 0 && scopeIdx < 0) continue
+      const resolvedTitleIdx = titleIdx >= 0 ? titleIdx : 0
+      const resolvedScopeIdx = scopeIdx >= 0 ? scopeIdx : Math.min(resolvedTitleIdx + 1, headers.length - 1)
+      let rowIdx = i + 2
+      while (rowIdx < lines.length && lines[rowIdx].trim().startsWith('|')) {
+        const cols = lines[rowIdx]
+          .trim()
+          .replace(/^\|/, '')
+          .replace(/\|$/, '')
+          .split('|')
+          .map((c) => stripMarkdownFormatting(c))
+        const rawTitle = cols[resolvedTitleIdx] ?? ''
+        const rawScope = cols[resolvedScopeIdx] ?? rawTitle
+        if (rawTitle && !/^-+$/.test(rawTitle)) {
+          tasks.push({ title: rawTitle, scope: rawScope || rawTitle })
+        }
+        rowIdx++
+      }
+      if (tasks.length > 0) break
+    }
+  }
+
+  // Strategy 3: Structured headings (### TASK-001 · ... / ## 1. ...)
+  if (tasks.length === 0) {
+    inCodeBlock = false
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]
+      if (/^\s*```/.test(line)) {
+        inCodeBlock = !inCodeBlock
+        continue
+      }
+      if (inCodeBlock) continue
+      const hMatch = /^\s*#{2,4}\s+(.+)$/.exec(line)
+      if (!hMatch) continue
+      const cleanHeading = stripMarkdownFormatting(hMatch[1])
+      if (!cleanHeading || GENERIC_PLAN_HEADINGS.has(cleanHeading.toLowerCase())) continue
+      const bodyParts: string[] = []
+      for (let j = i + 1; j < lines.length; j++) {
+        const bodyLine = lines[j]
+        if (/^\s*#{1,6}\s/.test(bodyLine)) break
+        if (/^\s*```/.test(bodyLine)) break
+        const stripped = stripMarkdownFormatting(bodyLine.replace(/^\s*(?:[-*+]|\d+\.)\s+/, ''))
+        if (stripped) bodyParts.push(stripped)
+        if (bodyParts.join(' ').length >= 320) break
+      }
+      const parsed = splitTitleAndScope(cleanHeading)
+      const scope = bodyParts.length > 0 ? bodyParts.join('; ') : parsed.scope
+      tasks.push({ title: parsed.title, scope })
+    }
+  }
+
+  // Strategy 4: Top-level bullet or numbered list items
+  if (tasks.length === 0) {
+    inCodeBlock = false
+    for (const line of lines) {
+      if (/^\s*```/.test(line)) {
+        inCodeBlock = !inCodeBlock
+        continue
+      }
+      if (inCodeBlock) continue
+      const bulletMatch = /^\s*(?:[-*+]|\d+\.)\s+(.+)$/.exec(line)
+      if (!bulletMatch) continue
+      const parsed = splitTitleAndScope(bulletMatch[1])
+      if (parsed.title) tasks.push(parsed)
+    }
+  }
+
+  // Strategy 5: Deterministic single-ticket fallback based on initiative title
+  if (tasks.length === 0) {
+    const cleanFallback = stripMarkdownFormatting(fallbackTitle) || 'Implement approved plan'
+    const summaryLines = lines
+      .filter((l) => l.trim() && !/^\s*#/.test(l) && !/^\s*```/.test(l))
+      .map((l) => stripMarkdownFormatting(l))
+      .filter(Boolean)
+    const scope = summaryLines.slice(0, 3).join(' ').slice(0, 400) || cleanFallback
+    tasks.push({ title: cleanFallback, scope })
+  }
+
+  const seen = new Set<string>()
+  const deduped: ProposedTicketTask[] = []
+  for (const item of tasks) {
+    if (deduped.length >= 50) break
+    const title = item.title.trim()
+    const scope = item.scope.trim() || title
+    if (!title) continue
+    const sig = `${title}\0${scope}`
+    if (seen.has(sig)) continue
+    seen.add(sig)
+    deduped.push({
+      tempId: `task-${deduped.length + 1}`,
+      title,
+      scope,
+      selected: true,
+    })
+  }
+  return deduped
+}
 
 const ALLOWED_TRANSITIONS: Record<InitiativeStage, ReadonlySet<InitiativeStage>> = {
   discovery: new Set(['discovery', 'intent', 'spec', 'plan', 'awaiting_approval', 'archived']),
@@ -154,6 +381,13 @@ export class InitiativeStore {
       CREATE INDEX IF NOT EXISTS host_initiative_turns_state_idx
         ON host_initiative_turns(initiativeId, state, due);
       CREATE TABLE IF NOT EXISTS host_initiative_spawns(
+        id TEXT PRIMARY KEY,
+        initiativeId TEXT NOT NULL,
+        payloadHash TEXT NOT NULL,
+        receipt TEXT NOT NULL,
+        createdAt INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS host_initiative_messages(
         id TEXT PRIMARY KEY,
         initiativeId TEXT NOT NULL,
         payloadHash TEXT NOT NULL,
@@ -250,6 +484,12 @@ export class InitiativeStore {
       | Record<string, unknown>
       | undefined
     return this.mapInitiative(row)
+  }
+
+  getByIdOrSlug(idOrSlug: string): InitiativeRecord | undefined {
+    const trimmed = typeof idOrSlug === 'string' ? idOrSlug.trim() : ''
+    if (!trimmed) return undefined
+    return this.get(trimmed) ?? this.getBySlug(trimmed)
   }
 
   list(options: { includeArchived?: boolean } = {}): InitiativeRecord[] {
@@ -359,6 +599,17 @@ export class InitiativeStore {
     return rows.map((r) => this.mapApproval(r)!)
   }
 
+  docApprovalStatus(
+    initiativeId: string,
+    docPath: string,
+    currentSha256: string,
+  ): { status: DocApprovalStatus; latestApproval: InitiativeApproval | null } {
+    const latest = this.latestApproval(initiativeId, docPath) ?? null
+    if (!latest) return { status: 'unapproved', latestApproval: null }
+    const valid = latest.sha256.toLowerCase() === currentSha256.trim().toLowerCase()
+    return { status: valid ? 'valid' : 'stale', latestApproval: latest }
+  }
+
   linkTicket(input: {
     initiativeId: string
     ticketId: string
@@ -423,6 +674,19 @@ export class InitiativeStore {
     const rows = this.db
       .prepare('SELECT * FROM host_initiative_tickets WHERE ticketId=? ORDER BY createdAt ASC, rowid ASC')
       .all(ticketId) as Record<string, unknown>[]
+    return rows.map((r) => ({
+      initiativeId: String(r.initiativeId),
+      ticketId: String(r.ticketId),
+      approvalId: String(r.approvalId),
+      taskTitle: String(r.taskTitle),
+      createdAt: Number(r.createdAt),
+    }))
+  }
+
+  listAllTicketLinks(): InitiativeTicketLink[] {
+    const rows = this.db
+      .prepare('SELECT * FROM host_initiative_tickets ORDER BY createdAt ASC, rowid ASC')
+      .all() as Record<string, unknown>[]
     return rows.map((r) => ({
       initiativeId: String(r.initiativeId),
       ticketId: String(r.ticketId),
@@ -533,6 +797,33 @@ export class InitiativeStore {
     this.db
       .prepare(
         'INSERT INTO host_initiative_spawns(id, initiativeId, payloadHash, receipt, createdAt) VALUES(?, ?, ?, ?, ?)',
+      )
+      .run(input.id, input.initiativeId, input.payloadHash, JSON.stringify(input.receipt), this.now())
+  }
+
+  getMessageReceipt(id: string): InitiativeMessageReceiptRecord | undefined {
+    const row = this.db.prepare('SELECT * FROM host_initiative_messages WHERE id=?').get(id) as
+      | Record<string, unknown>
+      | undefined
+    if (!row) return undefined
+    return {
+      id: String(row.id),
+      initiativeId: String(row.initiativeId),
+      payloadHash: String(row.payloadHash),
+      receipt: JSON.parse(String(row.receipt)),
+      createdAt: Number(row.createdAt),
+    }
+  }
+
+  saveMessageReceipt(input: {
+    id: string
+    initiativeId: string
+    payloadHash: string
+    receipt: unknown
+  }): void {
+    this.db
+      .prepare(
+        'INSERT INTO host_initiative_messages(id, initiativeId, payloadHash, receipt, createdAt) VALUES(?, ?, ?, ?, ?)',
       )
       .run(input.id, input.initiativeId, input.payloadHash, JSON.stringify(input.receipt), this.now())
   }

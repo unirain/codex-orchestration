@@ -36,11 +36,22 @@ export interface ChatEvent {
   text: string
   ticket?: string
 }
+export interface WorkbenchInitiativeSummary {
+  id: string
+  title: string
+  slug: string
+  stage: string
+  pendingApproval: boolean
+  ticketIds: string[]
+  updatedAt: number
+}
 export interface WorkbenchTicket extends ChatTicket {
   stage: TicketStage
   canRetry: boolean
   mandate: Mandate
   initiativeId: string | null
+  initiativeSlug: string | null
+  approvalId: string | null
   deniedTargets: string[]
   tests: TestRun[]
   pulls: { number: number; settled: boolean }[]
@@ -63,7 +74,7 @@ export interface WorkbenchView {
   tokens: { main: number; worker: number; design: number }
   models: { main: string | null; worker: string | null; design: string | null }
   tickets: WorkbenchTicket[]
-  activeInitiatives: unknown[]
+  activeInitiatives: WorkbenchInitiativeSummary[]
   latestActivitySeq: number
   latestChatSeq: number
   faults: { owner: string; message: string }[]
@@ -148,6 +159,11 @@ export class ChatHost {
     latestActivitySeq: number
     deniedTargetsByTicket: ReadonlyMap<string, readonly string[]>
     secrets: readonly string[]
+    ticketInitiatives?: ReadonlyMap<string, { initiativeId: string; slug: string; approvalId: string }>
+    activeInitiatives?: WorkbenchInitiativeSummary[]
+    designActive?: number
+    designTokens?: number
+    designModelFallback?: string | null
   }): WorkbenchView {
     const { db, store } = this.domain
     const active = new Set(
@@ -215,6 +231,7 @@ export class ChatHost {
               done: Boolean(r.done),
             }))
         : []
+      const ticketInit = extras.ticketInitiatives?.get(t.id)
       return {
         id: t.id,
         title: t.title,
@@ -237,7 +254,9 @@ export class ChatHost {
             }
           : {}),
         mandate: t.mandate,
-        initiativeId: null,
+        initiativeId: ticketInit?.initiativeId ?? null,
+        initiativeSlug: ticketInit?.slug ?? null,
+        approvalId: ticketInit?.approvalId ?? null,
         deniedTargets: denied,
         tests,
         pulls,
@@ -268,20 +287,20 @@ export class ChatHost {
       githubAccount: this.config.github?.account ?? null,
       slots: {
         worker: { occupied: this.supervision.occupied(), limit: 4, standardLimit: 3 },
-        design: { active: 0, limit: 2 },
+        design: { active: extras.designActive ?? 0, limit: 2 },
       },
       tokens: {
         main: this.supervision.usage(),
         worker: workerTokens,
-        design: 0,
+        design: extras.designTokens ?? 0,
       },
       models: {
         main: resolveModel('main', this.config.mainModel),
         worker: resolveModel('worker', this.config.workerModel),
-        design: resolveModel('design'),
+        design: resolveModel('design', extras.designModelFallback ?? undefined),
       },
       tickets,
-      activeInitiatives: [],
+      activeInitiatives: extras.activeInitiatives ?? [],
       latestActivitySeq: extras.latestActivitySeq,
       latestChatSeq: Number(db.prepare('SELECT coalesce(max(seq),0) n FROM chat_feed').get()!.n),
       faults,

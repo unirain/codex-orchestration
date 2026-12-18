@@ -15,8 +15,8 @@ import { prepareTicket, openTicketRuntime, reapTicketRuntime } from '../executor
 import type { Workspace } from '../executor/workspace.ts'
 import { observeDispatch } from './reattach.ts'
 import { parseHistory } from './recovery.ts'
-import { canRetry } from '../core/stage.ts'
-import { ChatHost } from './chat.ts'
+import { canRetry, ticketStage } from '../core/stage.ts'
+import { ChatHost, type WorkbenchInitiativeSummary } from './chat.ts'
 import { prepareStore, formatVersion } from './storage.ts'
 import {
   RoleHandlers,
@@ -26,8 +26,19 @@ import {
   type RouteInitiativeArgs,
 } from './tools.ts'
 import { Supervision, redact } from './supervision.ts'
-import { InitiativeStore, validateSlug, type InitiativeStage, type InitiativeTurn } from './initiatives.ts'
-import { listInitiativeDocs, type InitiativeFsViolation } from './initiative-fs.ts'
+import {
+  InitiativeStore,
+  extractPlanTasks,
+  validateSlug,
+  type InitiativeRecord,
+  type InitiativeStage,
+  type InitiativeTurn,
+} from './initiatives.ts'
+import {
+  listInitiativeDocs,
+  readInitiativeDoc,
+  type InitiativeFsViolation,
+} from './initiative-fs.ts'
 import { ActivityFeed, sanitizeSummary } from './activity.ts'
 import type { ActivityInput, ReadOnlyActivityFeed } from './activity.ts'
 import { ChangesInspector } from './changes.ts'
@@ -245,6 +256,24 @@ export class Host {
       this.supervision.isPaused(id)
     )
       throw Error('Ticket is paused or remote authorization is unavailable')
+  }
+  private safeListInitiativeDocs(slug: string, secrets: readonly string[]) {
+    try {
+      return listInitiativeDocs(this.config.repoDir, slug, { expectedSlug: slug, secrets })
+    } catch {
+      return []
+    }
+  }
+  private isInitiativePendingApproval(
+    init: InitiativeRecord,
+    secrets: readonly string[],
+    docs = this.safeListInitiativeDocs(init.slug, secrets),
+  ): boolean {
+    if (init.stage === 'archived') return false
+    if (init.stage === 'awaiting_approval') return true
+    return docs.some(
+      (doc) => this.initiatives.docApprovalStatus(init.id, doc.filename, doc.sha256).status !== 'valid',
+    )
   }
   private secretsList(): string[] {
     return [process.env[this.config.modelKeyEnv] ?? ''].filter(Boolean)
@@ -492,26 +521,466 @@ export class Host {
         deniedTargetsByTicket.set(owner, await live.environment.deniedTargets())
       }
       const secrets = this.secretsList()
-      const view = this.chat.workbenchView({
+      const allInitiatives = this.initiatives.list({ includeArchived: true })
+      const initById = new Map(allInitiatives.map((i) => [i.id, i]))
+      const allLinks = this.initiatives.listAllTicketLinks()
+      const ticketInitiatives = new Map<
+        string,
+        { initiativeId: string; slug: string; approvalId: string }
+      >()
+      const ticketIdsByInit = new Map<string, string[]>()
+      for (const link of allLinks) {
+        const init = initById.get(link.initiativeId)
+        if (init && !ticketInitiatives.has(link.ticketId)) {
+          ticketInitiatives.set(link.ticketId, {
+            initiativeId: init.id,
+            slug: init.slug,
+            approvalId: link.approvalId,
+          })
+        }
+        const arr = ticketIdsByInit.get(link.initiativeId) ?? []
+        arr.push(link.ticketId)
+        ticketIdsByInit.set(link.initiativeId, arr)
+      }
+      const activeInitiatives: WorkbenchInitiativeSummary[] = allInitiatives
+        .filter((i) => i.stage !== 'archived')
+        .map((i) => ({
+          id: i.id,
+          title: i.title,
+          slug: i.slug,
+          stage: i.stage,
+          pendingApproval: this.isInitiativePendingApproval(i, secrets),
+          ticketIds: ticketIdsByInit.get(i.id) ?? [],
+          updatedAt: i.updatedAt,
+        }))
+      return this.chat.workbenchView({
         instanceId: this.activity.instanceId,
         latestActivitySeq: this.activity.latestSeq(),
         deniedTargetsByTicket,
         secrets,
+        ticketInitiatives,
+        activeInitiatives,
+        designActive: this.activeDesignCount(),
+        designTokens: this.supervision.usageByRole('design'),
+        designModelFallback: this.resolveDesignModel(false) ?? null,
       })
-      view.slots.design.active = this.activeDesignCount()
-      view.tokens.design = this.supervision.usageByRole('design')
-      if (view.models.design === null) {
-        view.models.design = this.resolveDesignModel(false) ?? null
-      }
-      view.activeInitiatives = this.initiatives.list({ includeArchived: false }).map((i) => ({
-        id: i.id,
-        title: i.title,
-        slug: i.slug,
-        stage: i.stage,
-        model: i.model,
-        updatedAt: i.updatedAt,
+    }
+    if (action === 'initiatives-list') {
+      if (b.repo !== undefined && b.repo !== this.config.repository) throw Error('Repository mismatch')
+      const secrets = this.secretsList()
+      const items = this.initiatives.list({ includeArchived: true }).map((init) => {
+        const docs = this.safeListInitiativeDocs(init.slug, secrets)
+        const links = this.initiatives.listTickets(init.id)
+        return {
+          id: init.id,
+          title: init.title,
+          slug: init.slug,
+          stage: init.stage,
+          model: init.model,
+          requestedModel: init.requestedModel,
+          createdAt: init.createdAt,
+          updatedAt: init.updatedAt,
+          archivedAt: init.archivedAt,
+          docCount: docs.length,
+          pendingApproval: this.isInitiativePendingApproval(init, secrets, docs),
+          ticketCount: links.length,
+          ticketIds: links.map((l) => l.ticketId),
+        }
+      })
+      return { repo: this.config.repository, initiatives: items }
+    }
+    if (action === 'initiative-show') {
+      if (b.repo !== undefined && b.repo !== this.config.repository) throw Error('Repository mismatch')
+      const ref = String(b.initiative ?? '').trim()
+      if (!ref) throw Error('Initiative identifier is required')
+      const init = this.initiatives.getByIdOrSlug(ref)
+      if (!init) throw Error('Unknown initiative')
+      const secrets = this.secretsList()
+      const metas = this.safeListInitiativeDocs(init.slug, secrets)
+      const docs = metas.map((meta) => {
+        const read = readInitiativeDoc(this.config.repoDir, init.slug, meta.filename, {
+          expectedSlug: init.slug,
+          secrets,
+        })
+        const statusInfo = this.initiatives.docApprovalStatus(init.id, meta.filename, read.sha256)
+        return {
+          filename: read.filename,
+          path: read.path,
+          bytes: read.bytes,
+          sha256: read.sha256,
+          content: read.content,
+          approvalStatus: statusInfo.status,
+          latestApproval: statusInfo.latestApproval,
+        }
+      })
+      const planDoc = docs.find((d) => d.filename === 'plan.md')
+      const proposedTickets =
+        planDoc && planDoc.approvalStatus === 'valid'
+          ? extractPlanTasks(planDoc.content, init.title)
+          : []
+      const links = this.initiatives.listTickets(init.id)
+      const tickets = links.map((link) => {
+        const t = this.domain.store.tickets.get(link.ticketId)
+        const pause = t ? this.supervision.pauseCause(t.id) : undefined
+        const activeTurn = t
+          ? this.db.prepare("SELECT 1 FROM host_turns WHERE owner=? AND state='active' LIMIT 1").get(t.id)
+          : undefined
+        const reportState = t?.assignments.at(-1)?.report?.state
+        const status = !t
+          ? 'unknown'
+          : (t.ended?.outcome ??
+            (pause ? 'paused' : activeTurn ? 'running' : t.undelivered.length ? 'queued' : (reportState ?? 'queued')))
+        return {
+          ticketId: link.ticketId,
+          taskTitle: link.taskTitle,
+          approvalId: link.approvalId,
+          createdAt: link.createdAt,
+          title: t?.title ?? link.taskTitle,
+          status,
+          stage: t ? ticketStage(t) : null,
+          mandate: t?.mandate ?? null,
+        }
+      })
+      const turns = this.initiatives.listTurns(init.id).map((turn) => ({
+        id: turn.id,
+        triggerId: turn.triggerId,
+        text: sanitizeSummary(turn.text, secrets),
+        state: turn.state,
+        attempt: turn.attempt,
       }))
-      return view
+      return {
+        repo: this.config.repository,
+        initiative: {
+          id: init.id,
+          title: init.title,
+          slug: init.slug,
+          stage: init.stage,
+          model: init.model,
+          requestedModel: init.requestedModel,
+          hasSession: Boolean(init.threadId),
+          createdAt: init.createdAt,
+          updatedAt: init.updatedAt,
+          archivedAt: init.archivedAt,
+        },
+        docs,
+        approvals: this.initiatives.listApprovals(init.id),
+        proposedTickets,
+        tickets,
+        turns,
+      }
+    }
+    if (action === 'initiative-message') {
+      if (b.repo !== undefined && b.repo !== this.config.repository) throw Error('Repository mismatch')
+      const msgId = typeof b.id === 'string' ? b.id.trim() : ''
+      const ref = typeof b.initiative === 'string' ? b.initiative.trim() : ''
+      const rawText = typeof b.text === 'string' ? b.text : ''
+      if (!msgId || !ref || !rawText.trim()) {
+        throw Error('Expected id, initiative, and non-empty text')
+      }
+      const init = this.initiatives.getByIdOrSlug(ref)
+      if (!init) throw Error('Unknown initiative')
+      const secrets = this.secretsList()
+      const payloadHash = createHash('sha256')
+        .update(JSON.stringify({ initiativeId: init.id, text: rawText }))
+        .digest('hex')
+      return this.domain.store.atomic(() => {
+        const existing = this.initiatives.getMessageReceipt(msgId)
+        if (existing) {
+          if (existing.initiativeId !== init.id || existing.payloadHash !== payloadHash) {
+            throw Error('IDEMPOTENCY_CONFLICT: initiative-message id reused with different payload')
+          }
+          return existing.receipt
+        }
+        const freshInit = this.initiatives.get(init.id)
+        if (!freshInit) throw Error('Unknown initiative')
+        if (freshInit.stage === 'archived') {
+          throw Error('INITIATIVE_ARCHIVED: Cannot send message to an archived initiative')
+        }
+        const hostMessageId = key('init-user-msg', freshInit.id, msgId)
+        const redactedText = redact(rawText, secrets)
+        this.db
+          .prepare("INSERT OR IGNORE INTO host_messages VALUES(?,?,NULL,'user')")
+          .run(hostMessageId, redactedText)
+        const turnQueueId = key('init-msg-turn', freshInit.id, msgId)
+        if (!this.initiatives.getTurn(turnQueueId)) {
+          this.initiatives.enqueueTurn({
+            id: turnQueueId,
+            initiativeId: freshInit.id,
+            triggerId: null,
+            text: rawText,
+            state: 'queued',
+            due: 0,
+            payloadHash,
+          })
+        }
+        const receipt = {
+          ok: true,
+          id: msgId,
+          initiativeId: freshInit.id,
+          slug: freshInit.slug,
+          stage: freshInit.stage,
+          turnQueueId,
+          messageId: hostMessageId,
+          status: 'queued',
+        }
+        this.initiatives.saveMessageReceipt({
+          id: msgId,
+          initiativeId: freshInit.id,
+          payloadHash,
+          receipt,
+        })
+        this.recordActivity({
+          owner: initiativeOwner(freshInit.id),
+          kind: 'lifecycle',
+          status: 'info',
+          summary: 'Queued user message to initiative',
+        })
+        return receipt
+      })
+    }
+    if (action === 'initiative-approve') {
+      if (b.repo !== undefined && b.repo !== this.config.repository) throw Error('Repository mismatch')
+      const ref = typeof b.initiative === 'string' ? b.initiative.trim() : ''
+      const docPath = typeof b.docPath === 'string' ? b.docPath.trim() : ''
+      const expectedSha = typeof b.sha256 === 'string' ? b.sha256.trim().toLowerCase() : ''
+      if (!ref || !docPath || !/^[a-f0-9]{64}$/.test(expectedSha)) {
+        throw Error('Expected initiative, docPath, and 64-char sha256 digest')
+      }
+      const init = this.initiatives.getByIdOrSlug(ref)
+      if (!init) throw Error('Unknown initiative')
+      if (init.stage === 'archived') {
+        throw Error('INITIATIVE_ARCHIVED: Cannot approve documents of an archived initiative')
+      }
+      const secrets = this.secretsList()
+      const doc = readInitiativeDoc(this.config.repoDir, init.slug, docPath, {
+        expectedSlug: init.slug,
+        secrets,
+      })
+      if (doc.sha256.toLowerCase() !== expectedSha) {
+        throw Error(
+          `DOC_HASH_MISMATCH: Document content changed since review (expected ${expectedSha}, current ${doc.sha256})`,
+        )
+      }
+      const approver =
+        typeof b.approver === 'string' && b.approver.trim() ? b.approver.trim() : this.config.actor
+      return this.domain.store.atomic(() => {
+        const freshInit = this.initiatives.get(init.id)!
+        if (freshInit.stage === 'archived') {
+          throw Error('INITIATIVE_ARCHIVED: Cannot approve documents of an archived initiative')
+        }
+        const approval = this.initiatives.recordApproval({
+          initiativeId: freshInit.id,
+          docPath: doc.filename,
+          sha256: doc.sha256,
+          approver,
+        })
+        let stage = freshInit.stage
+        if (
+          doc.filename === 'plan.md' &&
+          ['discovery', 'intent', 'spec', 'plan'].includes(freshInit.stage)
+        ) {
+          stage = this.initiatives.updateStage(freshInit.id, 'awaiting_approval').stage
+        }
+        const proposedTickets =
+          doc.filename === 'plan.md' ? extractPlanTasks(doc.content, freshInit.title) : []
+        this.recordActivity({
+          owner: initiativeOwner(freshInit.id),
+          kind: 'lifecycle',
+          status: 'completed',
+          summary: `Approved ${doc.filename} (${doc.sha256.slice(0, 12)})`,
+        })
+        return {
+          ok: true,
+          initiativeId: freshInit.id,
+          slug: freshInit.slug,
+          stage,
+          approval,
+          proposedTickets,
+        }
+      })
+    }
+    if (action === 'initiative-spawn') {
+      if (b.repo !== undefined && b.repo !== this.config.repository) throw Error('Repository mismatch')
+      const spawnId = typeof b.id === 'string' ? b.id.trim() : ''
+      const ref = typeof b.initiative === 'string' ? b.initiative.trim() : ''
+      const approvalId = typeof b.approvalId === 'string' ? b.approvalId.trim() : ''
+      if (!spawnId || !ref || !approvalId || !Array.isArray(b.tasks)) {
+        throw Error('Expected id, initiative, approvalId, and tasks array')
+      }
+      const init = this.initiatives.getByIdOrSlug(ref)
+      if (!init) throw Error('Unknown initiative')
+      const normalizedTasks = b.tasks.map((raw) => {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+          throw Error('Invalid task item in spawn request')
+        }
+        const item = raw as Record<string, unknown>
+        return {
+          title: typeof item.title === 'string' ? item.title.trim() : '',
+          scope: typeof item.scope === 'string' ? item.scope.trim() : '',
+          selected: item.selected !== false,
+        }
+      })
+      const selectedTasks = normalizedTasks.filter((t) => t.selected)
+      if (selectedTasks.length === 0) {
+        throw Error('At least one selected task is required to spawn tickets')
+      }
+      for (const t of selectedTasks) {
+        if (!t.title || !t.scope) throw Error('Each selected task requires non-empty title and scope')
+      }
+      const payloadHash = createHash('sha256')
+        .update(
+          JSON.stringify({
+            initiativeId: init.id,
+            approvalId,
+            tasks: normalizedTasks,
+          }),
+        )
+        .digest('hex')
+
+      const existingSpawn = this.initiatives.getSpawnReceipt(spawnId)
+      if (existingSpawn) {
+        if (existingSpawn.initiativeId !== init.id || existingSpawn.payloadHash !== payloadHash) {
+          throw Error('IDEMPOTENCY_CONFLICT: initiative-spawn id reused with different payload')
+        }
+        return existingSpawn.receipt
+      }
+      if (init.stage === 'archived') {
+        throw Error('INITIATIVE_ARCHIVED: Cannot spawn tickets from an archived initiative')
+      }
+      const approval = this.initiatives.getApproval(approvalId)
+      if (!approval || approval.initiativeId !== init.id || approval.docPath !== 'plan.md') {
+        throw Error('APPROVAL_REQUIRED: A valid plan.md approvalId for this initiative is required')
+      }
+      const latestPlanApproval = this.initiatives.latestApproval(init.id, 'plan.md')
+      if (!latestPlanApproval || latestPlanApproval.id !== approval.id) {
+        throw Error('APPROVAL_STALE: Approval has been superseded; review and approve current plan.md')
+      }
+      const secrets = this.secretsList()
+      let currentPlan
+      try {
+        currentPlan = readInitiativeDoc(this.config.repoDir, init.slug, 'plan.md', {
+          expectedSlug: init.slug,
+          secrets,
+        })
+      } catch {
+        throw Error('APPROVAL_STALE: plan.md is missing from controlled initiative directory')
+      }
+      if (currentPlan.sha256.toLowerCase() !== approval.sha256.toLowerCase()) {
+        throw Error('APPROVAL_STALE: plan.md was modified after approval; re-approval is required')
+      }
+
+      return this.domain.store.atomic(() => {
+        const recheck = this.initiatives.getSpawnReceipt(spawnId)
+        if (recheck) {
+          if (recheck.initiativeId !== init.id || recheck.payloadHash !== payloadHash) {
+            throw Error('IDEMPOTENCY_CONFLICT: initiative-spawn id reused with different payload')
+          }
+          return recheck.receipt
+        }
+        const freshInit = this.initiatives.get(init.id)!
+        if (freshInit.stage === 'archived') {
+          throw Error('INITIATIVE_ARCHIVED: Cannot spawn tickets from an archived initiative')
+        }
+        const cursor = this.db
+          .prepare('SELECT coalesce(max(rowid),0) AS cursor FROM host_messages')
+          .get()!.cursor
+        const spawned: Array<{
+          ticketId: string
+          triggerId: string
+          title: string
+          scope: string
+          mandate: unknown
+        }> = []
+        for (let idx = 0; idx < selectedTasks.length; idx++) {
+          const task = selectedTasks[idx]
+          const triggerId = key('spawn', spawnId, String(idx))
+          const triggerText = `[${freshInit.title} / ${freshInit.slug}] ${task.title}\n\n${task.scope}`
+          if (!this.domain.store.triggers.get(triggerId)) {
+            const trigger = terminalTrigger(triggerId, triggerText, this.config.actor)
+            trigger.meta = {
+              replyCursor: cursor,
+              initiativeId: freshInit.id,
+              initiativeSlug: freshInit.slug,
+              approvalId: approval.id,
+              docPath: 'plan.md',
+              docSha256: approval.sha256,
+              spawnId,
+            }
+            this.domain.store.triggers.save(trigger)
+          }
+          const decision = this.domain.engine.decide(triggerId, {
+            kind: 'accept',
+            title: task.title,
+            scope: task.scope,
+            reason: `Approved initiative ${freshInit.slug} plan (${approval.id})`,
+            acknowledgement: `已从主题「${freshInit.title}」派生工单：${task.title}`,
+          })
+          if (decision.kind !== 'accept' || !decision.ticketId) {
+            throw Error('Policy gate rejected ticket spawn: ' + decision.kind)
+          }
+          this.initiatives.linkTicket({
+            initiativeId: freshInit.id,
+            ticketId: decision.ticketId,
+            approvalId: approval.id,
+            taskTitle: task.title,
+          })
+          spawned.push({
+            ticketId: decision.ticketId,
+            triggerId,
+            title: task.title,
+            scope: task.scope,
+            mandate: decision.mandate,
+          })
+        }
+        const nextStage =
+          freshInit.stage === 'completed'
+            ? freshInit.stage
+            : this.initiatives.updateStage(freshInit.id, 'executing').stage
+        const receipt = {
+          ok: true,
+          id: spawnId,
+          initiativeId: freshInit.id,
+          slug: freshInit.slug,
+          approvalId: approval.id,
+          docSha256: approval.sha256,
+          stage: nextStage,
+          tickets: spawned,
+        }
+        this.initiatives.saveSpawnReceipt({
+          id: spawnId,
+          initiativeId: freshInit.id,
+          payloadHash,
+          receipt,
+        })
+        this.recordActivity({
+          owner: initiativeOwner(freshInit.id),
+          kind: 'lifecycle',
+          status: 'completed',
+          summary: `Spawned ${spawned.length} ticket(s) from approved plan`,
+        })
+        return receipt
+      })
+    }
+    if (action === 'initiative-archive') {
+      if (b.repo !== undefined && b.repo !== this.config.repository) throw Error('Repository mismatch')
+      const ref = typeof b.initiative === 'string' ? b.initiative.trim() : ''
+      if (!ref) throw Error('Initiative identifier is required')
+      const init = this.initiatives.getByIdOrSlug(ref)
+      if (!init) throw Error('Unknown initiative')
+      const archived = this.initiatives.archive(init.id)
+      this.recordActivity({
+        owner: initiativeOwner(archived.id),
+        kind: 'lifecycle',
+        status: 'info',
+        summary: 'Archived initiative',
+      })
+      return {
+        ok: true,
+        id: archived.id,
+        slug: archived.slug,
+        stage: archived.stage,
+        archivedAt: archived.archivedAt,
+      }
     }
     if (action === 'workbench-activity') {
       if (b.repo !== undefined && b.repo !== this.config.repository) throw Error('Repository mismatch')
@@ -670,20 +1139,30 @@ export class Host {
         remoteWrites: this.setting('allow-write') === 'yes',
       }
     if (action === 'trace') {
-      const id = String(b.trigger ?? ''),
-        store = this.domain.store,
-        trigger = store.triggers.get(id)
-      if (!trigger) throw Error('Unknown Trigger')
-      const disposition = store.triggers.disposition(id)
-      const decisions = store.decisions.byThread('terminal:default').filter((d) => d.triggerIds.includes(id))
-      const tickets = store.tickets
-        .list()
-        .filter((t) => t.origin.triggerIds.includes(id) || disposition?.fanout.includes(t.id))
-        .map((t) => ({
+      const store = this.domain.store
+      const buildTicketTrace = (t: Ticket) => {
+        const links = this.initiatives.findByTicket(t.id)
+        const link = links[0]
+        const linkedInit = link ? this.initiatives.get(link.initiativeId) : undefined
+        const linkedApproval = link ? this.initiatives.getApproval(link.approvalId) : undefined
+        const initiative =
+          link && linkedInit
+            ? {
+                initiativeId: linkedInit.id,
+                slug: linkedInit.slug,
+                title: linkedInit.title,
+                stage: linkedInit.stage,
+                approvalId: link.approvalId,
+                docPath: linkedApproval?.docPath ?? 'plan.md',
+                docSha256: linkedApproval?.sha256 ?? null,
+              }
+            : null
+        return {
           id: t.id,
           mandate: t.mandate,
           assignments: t.assignments,
           ended: t.ended,
+          initiative,
           history: this.db
             .prepare(
               "SELECT entity,value FROM domain_history WHERE entity_id=? AND entity IN ('report','attention') ORDER BY seq",
@@ -696,7 +1175,71 @@ export class Host {
                 .all(t.id)
             : [],
           tests: this.supervision.tests(t.id),
-        }))
+        }
+      }
+
+      if (b.initiative !== undefined && b.trigger === undefined && b.ticket === undefined) {
+        const ref = String(b.initiative ?? '').trim()
+        const init = this.initiatives.getByIdOrSlug(ref)
+        if (!init) throw Error('Unknown initiative')
+        const approvals = this.initiatives.listApprovals(init.id)
+        const links = this.initiatives.listTickets(init.id)
+        const tickets = links
+          .map((l) => store.tickets.get(l.ticketId))
+          .filter((t): t is Ticket => Boolean(t))
+          .map(buildTicketTrace)
+        const ticketIds = tickets.map((t) => t.id)
+        return {
+          initiative: {
+            id: init.id,
+            title: init.title,
+            slug: init.slug,
+            stage: init.stage,
+            createdAt: init.createdAt,
+            updatedAt: init.updatedAt,
+            archivedAt: init.archivedAt,
+          },
+          approvals,
+          tickets,
+          channel: ticketIds.length
+            ? this.db
+                .prepare(
+                  'SELECT rowid AS seq,* FROM host_messages WHERE ticket IN (SELECT value FROM json_each(?)) ORDER BY rowid',
+                )
+                .all(JSON.stringify(ticketIds))
+            : [],
+        }
+      }
+
+      if (b.ticket !== undefined && b.trigger === undefined) {
+        const ticketId = String(b.ticket ?? '').trim()
+        const ticket = store.tickets.get(ticketId)
+        if (!ticket) throw Error('Unknown Ticket')
+        const originTrigger = store.triggers.get(ticket.origin.triggerId)
+        const traceTicket = buildTicketTrace(ticket)
+        return {
+          trigger: originTrigger ?? null,
+          disposition: originTrigger ? store.triggers.disposition(originTrigger.id) : undefined,
+          decisions: originTrigger
+            ? store.decisions.byThread('terminal:default').filter((d) => d.triggerIds.includes(originTrigger.id))
+            : [],
+          initiative: traceTicket.initiative,
+          tickets: [traceTicket],
+          channel: this.db
+            .prepare('SELECT rowid AS seq,* FROM host_messages WHERE ticket=? ORDER BY rowid')
+            .all(ticket.id),
+        }
+      }
+
+      const id = String(b.trigger ?? ''),
+        trigger = store.triggers.get(id)
+      if (!trigger) throw Error('Unknown Trigger')
+      const disposition = store.triggers.disposition(id)
+      const decisions = store.decisions.byThread('terminal:default').filter((d) => d.triggerIds.includes(id))
+      const tickets = store.tickets
+        .list()
+        .filter((t) => t.origin.triggerIds.includes(id) || disposition?.fanout.includes(t.id))
+        .map(buildTicketTrace)
       return {
         trigger,
         ...(trigger.meta.attentionId ? { answerReceipt: this.chat.receipt({id}) } : {}),
