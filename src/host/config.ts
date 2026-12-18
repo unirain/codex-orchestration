@@ -16,6 +16,7 @@ export interface Config {
   provider: 'deepseek' | 'openai'
   mainModel?: string
   workerModel?: string
+  designModel?: string
   allow?: string[]
   github?: GithubConfig
   excerptBytes?: number

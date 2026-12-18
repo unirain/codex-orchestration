@@ -9,6 +9,7 @@ export type { ToolSpec }
 export interface ToolContext {
   role: Role
   ticketId?: string
+  initiativeId?: string
   assignmentId: string
   threadId: string
   turnId: string
@@ -62,6 +63,7 @@ export interface SessionActivity {
 export interface SessionOptions extends ProcessOptions {
   role: Role
   ticketId?: string
+  initiativeId?: string
   /** Set by the trusted isolated ticket launcher after its filesystem, process
    * and network boundaries are in force; never sourced from tool arguments. */
   externallySandboxed?: true
@@ -220,6 +222,7 @@ export class CodexSession {
   private constructor(options: SessionOptions) {
     if (options.externallySandboxed && options.role !== 'worker') throw new Error('External sandbox requires an isolated Worker')
     if (options.role === 'worker' && !options.ticketId) throw new Error('Worker requires a Ticket binding')
+    if (options.role === 'design' && (!options.initiativeId || options.ticketId)) throw new Error('Design requires an Initiative binding')
     this.options = options
     const allowed = roleTools[options.role]
     this.tools = options.tools ?? allowed
@@ -243,12 +246,12 @@ export class CodexSession {
         clientInfo: { name: 'codex-orchestration', title: 'Local ticket orchestrator', version: '0.1' },
         capabilities: { experimentalApi: true },
       }))
-      // The Main runs on the host. Verify the build whose actual provider tool
-      // catalog passed our main-only capabilities test, before opening a thread.
-      if (options.role === 'main') {
+      // Host-resident sessions (Main and Design) verify the tested Codex App Server
+      // build before opening a thread with host-only dynamicTools.
+      if (options.role === 'main' || options.role === 'design') {
         const agent = session.initialized.userAgent
         const version = typeof agent === 'string' ? /^codex-orchestration\/(\d+\.\d+\.\d+)(?:\s|$)/.exec(agent)?.[1] : undefined
-        if (version !== '0.171.0') throw new Error('Main requires tested Codex App Server 0.171.0; found ' + (version ?? 'unidentified build'))
+        if (version !== '0.171.0') throw new Error((options.role === 'main' ? 'Main' : 'Design') + ' requires tested Codex App Server 0.171.0; found ' + (version ?? 'unidentified build'))
       }
       session.rpc.notify('initialized')
       return session
@@ -268,18 +271,18 @@ export class CodexSession {
     if (this.threadId || this.opening) throw new Error('One binding per connection')
     this.opening = true
     this.resumingThread = existing
-    const main = this.options.role === 'main'
+    const hostOnly = this.options.role === 'main' || this.options.role === 'design'
     try {
       const result = object(await this.rpc.request(existing ? 'thread/resume' : 'thread/start', {
         cwd: params.cwd, model: params.model, developerInstructions: params.instructions,
-        approvalPolicy: 'never', sandbox: main ? 'read-only' : 'workspace-write',
-        config: main ? {
+        approvalPolicy: 'never', sandbox: hostOnly ? 'read-only' : 'workspace-write',
+        config: hostOnly ? {
           features: {shell_tool:false, unified_exec:false, view_image:false, goals:false,
             multi_agent:false, multi_agent_v2:false, image_generation:false, code_mode:false},
           web_search: 'disabled',
         } : {},
         ...(existing ? {threadId: existing} : { allowProviderModelFallback: false, ephemeral: false, historyMode: 'legacy',
-          ...(main ? {environments: []} : {}),
+          ...(hostOnly ? {environments: []} : {}),
           dynamicTools: this.tools.map(tool => ({ type: 'function', ...tool })) }),
       }))
       const thread = object(result.thread)
@@ -585,6 +588,7 @@ export class CodexSession {
     const previous = this.calls.get(key)
     if (previous) return previous.signature === signature ? previous.result : reply('Conflicting repeated tool call', false)
     const identity: ReplayContext = { role: this.options.role, ticketId: this.options.ticketId,
+      ...(this.options.initiativeId !== undefined ? { initiativeId: this.options.initiativeId } : {}),
       threadId: this.threadId, turnId, callId, tool }
     if (this.disconnected || !this.binding || this.binding.turnId !== turnId || this.binding.frozen) {
       const previous = await this.options.onReplay?.(identity,args)

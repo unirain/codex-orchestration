@@ -101,7 +101,20 @@ export function openDomain(path: string, options: DomainOptions) {
         return decision
       })
     }
-    return { db, store, engine, effects, clarify, drain: (dispatch: Dispatch) => effects.drain(dispatch), close: () => db.close() }
+    function replyDirect(triggerId: string, evalId: string, replyText: string, reason = 'direct reply') {
+      if (!replyText.trim()) throw new Error('A direct reply needs non-empty text')
+      return store.atomic(() => {
+        const trigger = store.triggers.get(triggerId)
+        if (!trigger?.channel) throw new Error('Missing source channel')
+        const decision = engine.decide(triggerId, { kind: 'ignore', evalId, reason: reason.trim() || 'direct reply' })
+        if (decision.kind === 'ignore') {
+          const id = key('reply-direct', evalId, triggerId)
+          effects.add({ kind: 'send', id, message: { id, channel: trigger.channel, kind: 'reply', text: replyText } })
+        }
+        return decision
+      })
+    }
+    return { db, store, engine, effects, clarify, replyDirect, drain: (dispatch: Dispatch) => effects.drain(dispatch), close: () => db.close() }
   } catch (error) {
     db.close()
     throw error

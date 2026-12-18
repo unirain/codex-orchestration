@@ -267,7 +267,7 @@ function verifyRealTarget(
       const st = lstatSync(candidatePath)
       if (st.isSymbolicLink()) {
         const linkDest = readlinkSync(candidatePath)
-        const resolvedDest = resolve(dirname(candidatePath), linkDest)
+        const resolvedDest = resolve(realpathSync(dirname(candidatePath)), linkDest)
         if (!isWithinRealRoot(realRepoDir, resolvedDest)) {
           failSecurity(
             options,
@@ -885,6 +885,13 @@ export function listInitiativeDocs(
     if (isSensitiveSegment(entry.name)) continue
 
     const abs = join(slugDir, entry.name)
+    let st
+    try {
+      st = lstatSync(abs)
+    } catch {
+      continue
+    }
+    if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_INITIATIVE_DOC_BYTES) continue
     const buf = readFileSync(abs)
     docs.push({
       filename: entry.name,

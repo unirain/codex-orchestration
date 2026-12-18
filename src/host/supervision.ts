@@ -31,7 +31,7 @@ export interface TestRun extends TestStart {
 interface UsageUpdate {
   threadId: string
   turnId: string
-  role: 'main' | 'worker'
+  role: 'main' | 'design' | 'worker'
   ticketId?: string
   /** Codex reports a thread-cumulative total; the per-turn "last" value must not be passed here. */
   total: number
@@ -318,7 +318,7 @@ export class Supervision {
   recordUsage(update: UsageUpdate) {
     const {role,ticketId,threadId,turnId,total} = update
     if (!Number.isSafeInteger(total) || total < 0 || !threadId || !turnId ||
-        (role === 'worker' ? !ticketId || !this.d.store.tickets.get(ticketId) : role !== 'main' || !!ticketId)) throw new Error('Invalid usage snapshot')
+        (role === 'worker' ? !ticketId || !this.d.store.tickets.get(ticketId) : (role !== 'main' && role !== 'design') || !!ticketId)) throw new Error('Invalid usage snapshot')
     this.d.store.atomic(() => {
       const old = this.db.prepare('SELECT * FROM worker_usage WHERE threadId=?').get(threadId)
       if (old && (old.role !== role || old.ticketId !== (ticketId??null))) throw new Error('Thread usage identity conflict')
@@ -329,6 +329,13 @@ export class Supervision {
   }
 
   usage(ticketId?: string): number {
-    return Number(this.db.prepare('SELECT COALESCE(SUM(total),0) AS total FROM worker_usage WHERE ticketId IS ?').get(ticketId??null)!.total)
+    if (ticketId === undefined) {
+      return Number(this.db.prepare("SELECT COALESCE(SUM(total),0) AS total FROM worker_usage WHERE role='main' AND ticketId IS NULL").get()!.total)
+    }
+    return Number(this.db.prepare('SELECT COALESCE(SUM(total),0) AS total FROM worker_usage WHERE ticketId=?').get(ticketId)!.total)
+  }
+
+  usageByRole(role: 'main' | 'design' | 'worker'): number {
+    return Number(this.db.prepare('SELECT COALESCE(SUM(total),0) AS total FROM worker_usage WHERE role=?').get(role)!.total)
   }
 }
