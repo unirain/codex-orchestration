@@ -34,6 +34,31 @@ export type SessionEvent = Completion
   | { type: 'error', threadId: string, turnId: string, errorCode: string, willRetry: boolean }
   | { type: 'disconnected', threadId?: string }
 
+export type SessionActivityKind =
+  | 'lifecycle'
+  | 'command'
+  | 'file'
+  | 'diff'
+  | 'plan'
+  | 'reasoning'
+  | 'tool'
+  | 'message'
+  | 'error'
+
+export type SessionActivityStatus = 'started' | 'running' | 'completed' | 'failed' | 'info'
+
+export interface SessionActivity {
+  kind: SessionActivityKind
+  status: SessionActivityStatus
+  summary: string
+  summaryMode?: 'replace' | 'keep-existing'
+  itemId?: string
+  turnId?: string
+  detail?: string
+  detailMode?: 'replace' | 'append'
+  timestamp: number
+}
+
 export interface SessionOptions extends ProcessOptions {
   role: Role
   ticketId?: string
@@ -48,6 +73,8 @@ export interface SessionOptions extends ProcessOptions {
   onReplay?(context: ReplayContext, args: ObjectValue): Promise<SavedReply | undefined> | SavedReply | undefined
   /** Synchronous binding/receipt persistence before subsequent callbacks. */
   onEvent?(event: SessionEvent): void
+  /** Non-persistent intermediate execution activity stream. */
+  onActivity?(activity: SessionActivity): void
 }
 interface OpenThread {
   cwd: string
@@ -66,6 +93,93 @@ interface ToolReply {
 function reply(value: unknown, success: boolean): ToolReply {
   const text = typeof value === 'string' ? value : JSON.stringify(value ?? null)
   return { success, contentItems: [{ type: 'inputText', text }] }
+}
+
+function asObject(value: unknown): ObjectValue | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value) ? (value as ObjectValue) : undefined
+}
+function asText(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined
+}
+function formatCommand(value: unknown): string | undefined {
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    return trimmed || undefined
+  }
+  if (Array.isArray(value)) {
+    const joined = value.filter((x): x is string => typeof x === 'string').join(' ').trim()
+    return joined || undefined
+  }
+  return undefined
+}
+function summarizePaths(changes: unknown, singlePath?: unknown): string | undefined {
+  if (Array.isArray(changes)) {
+    const paths = changes
+      .map((entry) => asText(asObject(entry)?.path))
+      .filter((p): p is string => Boolean(p))
+    if (paths.length > 0) {
+      return paths.length <= 3 ? paths.join(', ') : `${paths.slice(0, 3).join(', ')} (+${paths.length - 3} more)`
+    }
+  }
+  return asText(singlePath)
+}
+function formatFileChanges(changes: unknown): string | undefined {
+  if (!Array.isArray(changes) || changes.length === 0) return undefined
+  const lines: string[] = []
+  for (const raw of changes) {
+    const entry = asObject(raw)
+    if (!entry) continue
+    const path = asText(entry.path)
+    if (!path) continue
+    const kind = asText(entry.kind) ?? 'update'
+    const diff = asText(entry.diff) ?? asText(entry.patch)
+    lines.push(diff ? `${kind} ${path}\n${diff}` : `${kind} ${path}`)
+  }
+  return lines.length > 0 ? lines.join('\n') : undefined
+}
+function formatPlanSteps(steps: unknown): string | undefined {
+  if (!Array.isArray(steps) || steps.length === 0) return undefined
+  const lines: string[] = []
+  for (const raw of steps) {
+    if (typeof raw === 'string' && raw.trim()) {
+      lines.push(raw.trim())
+      continue
+    }
+    const obj = asObject(raw)
+    if (!obj) continue
+    const step = asText(obj.step) ?? asText(obj.text) ?? asText(obj.title)
+    if (!step) continue
+    const status = asText(obj.status)
+    lines.push(status ? `[${status}] ${step}` : step)
+  }
+  return lines.length > 0 ? lines.join('\n') : undefined
+}
+function formatContentText(content: unknown): string | undefined {
+  if (typeof content === 'string' && content.length > 0) return content
+  if (!Array.isArray(content)) return undefined
+  const parts: string[] = []
+  for (const raw of content) {
+    const obj = asObject(raw)
+    const text = asText(obj?.text)
+    if (text) parts.push(text)
+  }
+  return parts.length > 0 ? parts.join('\n') : undefined
+}
+function formatTextList(value: unknown): string | undefined {
+  if (typeof value === 'string' && value.length > 0) return value
+  if (!Array.isArray(value)) return undefined
+  const parts = value.filter((x): x is string => typeof x === 'string' && x.length > 0)
+  return parts.length > 0 ? parts.join('\n') : undefined
+}
+function normalizeItemCategory(itemType: string): SessionActivityKind {
+  const lower = itemType.toLowerCase()
+  if (lower === 'commandexecution' || lower === 'command_execution' || lower === 'localshellcall') return 'command'
+  if (lower === 'filechange' || lower === 'file_change') return 'file'
+  if (lower === 'dynamictoolcall' || lower === 'mcptoolcall' || lower === 'toolcall' || lower === 'functioncall' || lower === 'customtoolcall') return 'tool'
+  if (lower === 'reasoning') return 'reasoning'
+  if (lower === 'agentmessage' || lower === 'message') return 'message'
+  if (lower === 'plan') return 'plan'
+  return 'lifecycle'
 }
 
 /** Classify by protocol identifier. Never copy provider messages containing
@@ -94,6 +208,7 @@ export class CodexSession {
   private resumingThread?: string
   private starting?: Promise<{threadId: string, turnId: string}>
   private earlyEvents: Array<{method: string, params: ObjectValue}> = []
+  private earlyActivities: SessionActivity[] = []
   private disconnected = false
   private completions = new Map<string, Completion>()
   private waiting = new Map<string, ReturnType<typeof Promise.withResolvers<Completion>>>()
@@ -180,11 +295,13 @@ export class CodexSession {
       this.threadId = threadId
       this.model = typeof result.model === 'string' ? result.model : undefined
       for (const event of this.earlyEvents.splice(0)) this.processEvent(event.method, event.params)
+      for (const activity of this.earlyActivities.splice(0)) this.emitActivity(activity)
       return { threadId, model: this.model }
     } finally {
       this.opening = false
       this.resumingThread = undefined
       this.earlyEvents = []
+      this.earlyActivities = []
     }
   }
 
@@ -207,9 +324,11 @@ export class CodexSession {
         this.binding = { assignmentId: input.assignmentId, turnId, frozen: false }
         this.options.onEvent?.({type: 'started', threadId, turnId, assignmentId: input.assignmentId})
         for (const event of this.earlyEvents.splice(0)) this.processEvent(event.method, event.params)
+        for (const activity of this.earlyActivities.splice(0)) this.emitActivity(activity)
         return { threadId, turnId }
       }).finally(() => {
         this.earlyEvents = []
+        this.earlyActivities = []
         this.starting = undefined
       })
     this.starting = starting
@@ -239,11 +358,187 @@ export class CodexSession {
   }
 
   private notification(method: string, params: ObjectValue) {
-    if (params.threadId !== (this.threadId ?? this.resumingThread) || !['turn/completed', 'thread/tokenUsage/updated', 'error'].includes(method)) return
+    const expectedThread = this.threadId ?? this.resumingThread
+    if (!expectedThread || params.threadId !== expectedThread) return
+    if (['turn/completed', 'thread/tokenUsage/updated', 'error'].includes(method)) {
+      if (this.opening || (this.starting && !this.binding)) {
+        if (this.earlyEvents.length >= 1024) throw new Error('Excessive messages before turn acknowledgment')
+        this.earlyEvents.push({method, params})
+      } else this.processEvent(method, params)
+      return
+    }
+    if (!this.options.onActivity) return
+    let activity: SessionActivity | undefined
+    try {
+      activity = this.parseActivity(method, params)
+    } catch {
+      return
+    }
+    if (!activity) return
     if (this.opening || (this.starting && !this.binding)) {
-      if (this.earlyEvents.length >= 1024) throw new Error('Excessive messages before turn acknowledgment')
-      this.earlyEvents.push({method, params})
-    } else this.processEvent(method, params)
+      if (this.earlyActivities.length >= 1024) this.earlyActivities.shift()
+      this.earlyActivities.push(activity)
+    } else {
+      this.emitActivity(activity)
+    }
+  }
+
+  private emitActivity(activity: SessionActivity) {
+    try {
+      this.options.onActivity?.(activity)
+    } catch {
+      // Activity notifications are non-persistent and must never disrupt the RPC connection.
+    }
+  }
+
+  private parseActivity(method: string, params: ObjectValue): SessionActivity | undefined {
+    const timestamp = Date.now()
+    const turnId = asText(params.turnId) ?? this.binding?.turnId
+
+    if (method === 'item/started' || method === 'item/completed') {
+      const item = asObject(params.item)
+      const itemType = asText(item?.type)
+      if (!item || !itemType) return undefined
+      const itemId = asText(item.id) ?? asText(params.itemId)
+      const kind = normalizeItemCategory(itemType)
+      const completed = method === 'item/completed'
+      const rawStatus = asText(item.status)?.toLowerCase()
+      const exitCode = typeof item.exitCode === 'number' && Number.isSafeInteger(item.exitCode) ? item.exitCode : undefined
+      const failed = completed && (rawStatus === 'failed' || rawStatus === 'declined' || rawStatus === 'error' || (exitCode !== undefined && exitCode !== 0))
+      const status: SessionActivityStatus = !completed ? 'started' : failed ? 'failed' : 'completed'
+
+      if (kind === 'command') {
+        const cmd = formatCommand(item.command ?? item.cmd)
+        const summary = !completed
+          ? (cmd ? `Run command: ${cmd}` : 'Running command')
+          : (failed ? 'Command failed' : 'Command completed') + (cmd ? `: ${cmd}` : '') + (exitCode !== undefined ? ` (exit ${exitCode})` : '')
+        const detail = completed
+          ? (asText(item.aggregatedOutput) ?? asText(item.output) ?? asText(item.stderr) ?? asText(item.stdout))
+          : undefined
+        return { kind, status, summary, itemId, turnId, ...(detail ? { detail, detailMode: 'replace' as const } : {}), timestamp }
+      }
+      if (kind === 'file') {
+        const paths = summarizePaths(item.changes, item.path)
+        const summary = !completed
+          ? (paths ? `Edit files: ${paths}` : 'Editing files')
+          : (failed ? 'File edit failed' : 'Updated files') + (paths ? `: ${paths}` : '')
+        const detail = completed
+          ? (formatFileChanges(item.changes) ?? asText(item.diff) ?? asText(item.patch))
+          : undefined
+        return { kind, status, summary, itemId, turnId, ...(detail ? { detail, detailMode: 'replace' as const } : {}), timestamp }
+      }
+      if (kind === 'tool') {
+        const toolName = asText(item.tool) ?? asText(item.name)
+        const summary = !completed
+          ? (toolName ? `Call tool: ${toolName}` : 'Calling tool')
+          : (failed ? 'Tool failed' : 'Tool completed') + (toolName ? `: ${toolName}` : '')
+        return { kind, status, summary, itemId, turnId, timestamp }
+      }
+      if (kind === 'reasoning') {
+        const summary = completed ? 'Reasoning completed' : 'Thinking'
+        const detail = completed ? (formatTextList(item.summary) ?? asText(item.text)) : undefined
+        return { kind, status, summary, itemId, turnId, ...(detail ? { detail, detailMode: 'replace' as const } : {}), timestamp }
+      }
+      if (kind === 'message') {
+        const summary = completed ? 'Response completed' : 'Drafting response'
+        const detail = completed ? (asText(item.text) ?? formatContentText(item.content)) : undefined
+        return { kind, status, summary, itemId, turnId, ...(detail ? { detail, detailMode: 'replace' as const } : {}), timestamp }
+      }
+      if (kind === 'plan') {
+        const summary = completed ? 'Plan updated' : 'Planning steps'
+        const detail = completed ? (asText(item.text) ?? formatPlanSteps(item.steps)) : undefined
+        return { kind, status, summary, itemId, turnId, ...(detail ? { detail, detailMode: 'replace' as const } : {}), timestamp }
+      }
+      const summary = `${!completed ? 'Started' : failed ? 'Failed' : 'Completed'} ${itemType}`
+      return { kind, status, summary, itemId, turnId, timestamp }
+    }
+
+    if (method === 'item/commandExecution/outputDelta') {
+      const delta = asText(params.delta) ?? asText(params.output) ?? asText(params.text)
+      if (!delta) return undefined
+      const itemId = asText(params.itemId) ?? asText(asObject(params.item)?.id)
+      return {
+        kind: 'command',
+        status: 'running',
+        summary: 'Command output',
+        summaryMode: 'keep-existing',
+        itemId,
+        turnId,
+        detail: delta,
+        detailMode: 'append',
+        timestamp,
+      }
+    }
+
+    if (method === 'item/fileChange/patchUpdated') {
+      const patch = asText(params.patch) ?? asText(params.delta) ?? asText(params.diff) ?? formatFileChanges(params.changes)
+      if (!patch) return undefined
+      const itemId = asText(params.itemId) ?? asText(asObject(params.item)?.id)
+      const path = asText(params.path)
+      return {
+        kind: 'file',
+        status: 'running',
+        summary: path ? `Edit files: ${path}` : 'File patch updated',
+        summaryMode: 'keep-existing',
+        itemId,
+        turnId,
+        detail: patch,
+        detailMode: 'append',
+        timestamp,
+      }
+    }
+
+    if (method === 'turn/diff/updated') {
+      const diff = asText(params.diff) ?? asText(params.delta)
+      if (!diff) return undefined
+      const itemId = asText(params.itemId) ?? (turnId ? `diff:${turnId}` : undefined)
+      return {
+        kind: 'diff',
+        status: 'info',
+        summary: 'Workspace diff updated',
+        itemId,
+        turnId,
+        detail: diff,
+        detailMode: 'replace',
+        timestamp,
+      }
+    }
+
+    if (method === 'turn/plan/updated') {
+      const explanation = asText(params.explanation)
+      const steps = formatPlanSteps(params.plan ?? params.steps)
+      if (!explanation && !steps) return undefined
+      const itemId = asText(params.itemId) ?? (turnId ? `plan:${turnId}` : undefined)
+      const detail = [explanation, steps].filter(Boolean).join('\n')
+      return {
+        kind: 'plan',
+        status: 'info',
+        summary: explanation ? `Plan: ${explanation}` : 'Plan updated',
+        itemId,
+        turnId,
+        ...(detail ? { detail, detailMode: 'replace' as const } : {}),
+        timestamp,
+      }
+    }
+
+    if (method === 'item/reasoning/summaryTextDelta') {
+      const delta = asText(params.delta) ?? asText(params.text)
+      if (!delta) return undefined
+      const itemId = asText(params.itemId) ?? asText(asObject(params.item)?.id)
+      return {
+        kind: 'reasoning',
+        status: 'running',
+        summary: 'Thinking',
+        summaryMode: 'keep-existing',
+        itemId,
+        turnId,
+        detail: delta,
+        detailMode: 'append',
+        timestamp,
+      }
+    }
+
+    return undefined
   }
 
   private processEvent(method: string, params: ObjectValue) {

@@ -44,7 +44,7 @@ interface Options {
 
 const WAIT_WINDOW_MS = 30 * 60 * 1000
 
-function redact(text: string, secrets: readonly string[]): string {
+export function redact(text: string, secrets: readonly string[] = []): string {
   let value = text
   // Longer configured values first so an overlapping shorter credential cannot expose the remainder.
   for (const secret of [...new Set(secrets)].filter(Boolean).sort((a, b) => b.length - a.length)) {
@@ -58,7 +58,7 @@ function redact(text: string, secrets: readonly string[]): string {
 }
 
 /** Keep the tail of redacted text, advancing past any UTF-8 continuation bytes at the cut. */
-function tailBytes(text: string, limit: number) {
+export function tailBytes(text: string, limit: number) {
   const bytes = Buffer.from(text)
   let offset = Math.max(0,bytes.length-limit)
   while (offset < bytes.length && (bytes[offset] & 0xc0) === 0x80) offset++

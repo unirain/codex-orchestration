@@ -18,6 +18,8 @@ import { ChatHost } from './chat.ts'
 import { prepareStore, formatVersion } from './storage.ts'
 import { RoleHandlers, MAIN_INSTRUCTIONS, WORKER_INSTRUCTIONS } from './tools.ts'
 import { Supervision } from './supervision.ts'
+import { ActivityFeed } from './activity.ts'
+import type { ActivityInput, ReadOnlyActivityFeed } from './activity.ts'
 import { GitHub } from './github.ts'
 import type { Ref } from './github.ts'
 import { Delivery, localGit } from './delivery.ts'
@@ -80,6 +82,7 @@ export class Host {
   private disconnected = new Map<string, Live>()
   private observing = new Map<string, number>()
   private sleeping = new Map<string, number>()
+  private activityFeed: ActivityFeed
   constructor(config: Config, dir: string) {
     this.config = config
     this.dir = dir
@@ -98,10 +101,12 @@ export class Host {
       CREATE TABLE IF NOT EXISTS host_faults(owner TEXT PRIMARY KEY,message TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS host_test_tree(id TEXT PRIMARY KEY,ticket TEXT NOT NULL,tree TEXT);
       CREATE TABLE IF NOT EXISTS host_recovery(owner TEXT PRIMARY KEY);`)
+    const secrets = () => [process.env[config.modelKeyEnv] ?? ''].filter(Boolean)
     this.supervision = new Supervision(this.domain, {
       excerptBytes: config.excerptBytes,
-      secrets: () => [process.env[config.modelKeyEnv] ?? ''].filter(Boolean),
+      secrets,
     })
+    this.activityFeed = new ActivityFeed({ secrets })
     this.chat = new ChatHost(this.domain, this.supervision, config)
     if (config.github) {
       this.remote = new GitHub(config.github)
@@ -138,8 +143,14 @@ export class Host {
     })
     db.exec('PRAGMA user_version=' + formatVersion)
   }
+  get activity(): ReadOnlyActivityFeed {
+    return this.activityFeed
+  }
   private get db() {
     return this.domain.db
+  }
+  private recordActivity(input: ActivityInput) {
+    this.activityFeed.record(input)
   }
   private setting(id: string) {
     return this.db.prepare('SELECT value FROM host_settings WHERE id=?').get(id)?.value
@@ -150,6 +161,13 @@ export class Host {
     if (secret) reason = reason.replaceAll(secret, '[redacted]')
     reason = reason.replace(/(?:sk-|gh[pousr]_)[A-Za-z0-9_-]{10,}/g, '[redacted]')
     this.db.prepare('INSERT OR REPLACE INTO host_faults VALUES(?,?)').run(owner, reason)
+    this.recordActivity({
+      owner,
+      kind: 'error',
+      status: 'failed',
+      summary: 'Host fault: ' + asError(e),
+      detail: asError(e),
+    })
   }
   private clear(owner: string) {
     this.db.prepare('DELETE FROM host_faults WHERE owner=?').run(owner)
@@ -192,6 +210,12 @@ export class Host {
       await reapTicketRuntime({ stateDir: this.dir, ticketId: id })
       for (const run of this.supervision.tests(id).filter((t) => t.status === 'running'))
         this.supervision.finishTest(run.id, { status: 'unknown' })
+      this.recordActivity({
+        owner: id,
+        kind: 'lifecycle',
+        status: 'info',
+        summary: 'Reaped interrupted background tests from previous host',
+      })
     }
     if (this.remote) {
       try {
@@ -414,11 +438,27 @@ export class Host {
     const model = existing
       ? (existing.model ?? existing.requestedModel ?? undefined)
       : (override ?? (cfg.provider === 'deepseek' ? 'deepseek-flash' : undefined))
+    this.recordActivity({
+      owner,
+      kind: 'lifecycle',
+      status: 'started',
+      summary: main
+        ? (existing ? 'Resuming main session' : 'Opening main session')
+        : (existing ? 'Resuming worker session' : 'Opening worker session'),
+      itemId: 'session-open:' + owner,
+    })
     try {
       if (retained?.environment) {
         workspace = retained.workspace
         environment = retained.environment
       } else if (!main) {
+        this.recordActivity({
+          owner,
+          kind: 'lifecycle',
+          status: 'started',
+          summary: 'Preparing ticket workspace and runtime',
+          itemId: 'prepare:' + owner,
+        })
         const gh = cfg.github
         const gitEnv = gh
           ? {
@@ -445,6 +485,13 @@ export class Host {
           requireHistory: !!existing,
           providerBaseUrl:
             cfg.provider === 'deepseek' ? 'https://api.deepseek.com/' : 'https://api.openai.com/v1',
+        })
+        this.recordActivity({
+          owner,
+          kind: 'lifecycle',
+          status: 'completed',
+          summary: 'Prepared ticket workspace and runtime',
+          itemId: 'prepare:' + owner,
         })
       }
       const homeEnv: NodeJS.ProcessEnv = {
@@ -480,6 +527,7 @@ export class Host {
           }
         },
         onEvent: (e) => this.event(owner, e),
+        onActivity: (activity) => this.recordActivity({ owner, ...activity }),
       })
       const opts = {
         cwd: main ? mainCwd : '/workspace',
@@ -531,8 +579,23 @@ export class Host {
       const result = { session, environment, workspace }
       this.live.set(owner, result)
       if (!this.reconciling.has(owner)) this.disconnected.delete(owner)
+      this.recordActivity({
+        owner,
+        kind: 'lifecycle',
+        status: 'completed',
+        summary: (existing ? 'Session resumed' : 'Session ready') + (opened.model ? ' (' + opened.model + ')' : ''),
+        itemId: 'session-open:' + owner,
+      })
       return result
     } catch (e) {
+      this.recordActivity({
+        owner,
+        kind: 'error',
+        status: 'failed',
+        summary: 'Session open failed: ' + asError(e),
+        detail: asError(e),
+        itemId: 'session-open:' + owner,
+      })
       await session?.close().catch(() => {})
       if (!retained) await environment?.close().catch(() => {})
       throw e
@@ -595,6 +658,13 @@ export class Host {
     )
       return { run: id }
     this.db.prepare('INSERT OR IGNORE INTO host_test_tree VALUES(?,?,?)').run(id, ticket, version.tree)
+    this.recordActivity({
+      owner: ticket,
+      kind: 'command',
+      status: 'started',
+      summary: 'Test started: ' + command,
+      itemId: 'test:' + id,
+    })
     const abort = new AbortController()
     const done = w.environment
       .runTest(command, abort.signal)
@@ -617,15 +687,37 @@ export class Host {
           output: result.output,
           truncated: result.truncated,
         })
+        this.recordActivity({
+          owner: ticket,
+          kind: 'command',
+          status: status === 'passed' ? 'completed' : 'failed',
+          summary:
+            'Test ' +
+            status +
+            ': ' +
+            command +
+            (result.code !== null && result.code !== undefined ? ' (exit ' + result.code + ')' : ''),
+          detail: result.output,
+          itemId: 'test:' + id,
+        })
       })
       .catch((e) => {
+        const status = abort.signal.aborted
+          ? abort.signal.reason === 'timeout'
+            ? 'timeout'
+            : 'interrupted'
+          : 'unknown'
         this.supervision.finishTest(id, {
-          status: abort.signal.aborted
-            ? abort.signal.reason === 'timeout'
-              ? 'timeout'
-              : 'interrupted'
-            : 'unknown',
+          status,
           output: asError(e),
+        })
+        this.recordActivity({
+          owner: ticket,
+          kind: 'command',
+          status: 'failed',
+          summary: 'Test ' + status + ': ' + command,
+          detail: asError(e),
+          itemId: 'test:' + id,
         })
       })
       .finally(() => this.tests.delete(id))
@@ -710,6 +802,14 @@ export class Host {
         turnId: e.turnId,
         total: e.totalTokens,
       })
+      this.recordActivity({
+        owner,
+        kind: 'lifecycle',
+        status: 'info',
+        summary: 'Token usage: ' + e.totalTokens,
+        turnId: e.turnId,
+        itemId: 'usage:' + e.turnId,
+      })
     } else if (e.type === 'started') {
       const r = this.db
         .prepare(
@@ -729,6 +829,14 @@ export class Host {
           this.domain.engine.inputsRead(owner, ids)
         }
       })
+      this.recordActivity({
+        owner,
+        kind: 'lifecycle',
+        status: 'started',
+        summary: owner === MAIN ? 'Evaluating candidate' : 'Worker turn started',
+        turnId: e.turnId,
+        itemId: 'turn:' + e.turnId,
+      })
     } else if (e.type === 'completed') {
       const r = this.db
         .prepare('SELECT * FROM host_turns WHERE owner=? AND turn=?')
@@ -741,6 +849,22 @@ export class Host {
           this.domain.engine.turnEnded(owner, e.assignmentId)
         }
         if (e.status === 'failed') this.failedAttempt(r, e.errorCode ?? 'Model turn failed')
+      })
+      this.recordActivity({
+        owner,
+        kind: 'lifecycle',
+        status: e.status === 'completed' ? 'completed' : 'failed',
+        summary: 'Turn ' + e.status + (e.errorCode ? ' (' + e.errorCode + ')' : ''),
+        turnId: e.turnId,
+        itemId: 'turn:' + e.turnId,
+      })
+    } else if (e.type === 'error') {
+      this.recordActivity({
+        owner,
+        kind: 'error',
+        status: e.willRetry ? 'running' : 'failed',
+        summary: 'Session error: ' + e.errorCode + (e.willRetry ? ' (retrying)' : ''),
+        turnId: e.turnId,
       })
     } else if (e.type === 'disconnected' && !this.stop && this.live.has(owner)) {
       this.db.prepare('INSERT OR IGNORE INTO host_recovery VALUES(?)').run(owner)
@@ -763,6 +887,19 @@ export class Host {
       this.db
         .prepare("UPDATE host_turns SET state='retry',attempt=attempt+1,due=? WHERE id=?")
         .run(Date.now() + intervals[r.attempt], r.id)
+      this.recordActivity({
+        owner: r.owner,
+        kind: 'lifecycle',
+        status: 'running',
+        summary:
+          'Retry scheduled (attempt ' +
+          (r.attempt + 2) +
+          ' in ' +
+          Math.round(intervals[r.attempt] / 1000) +
+          's): ' +
+          reason,
+        itemId: 'retry:' + r.id,
+      })
       return
     }
     this.db.prepare("UPDATE host_turns SET state='failed' WHERE id=?").run(r.id)
@@ -987,6 +1124,13 @@ export class Host {
   private async recover(owner: string) {
     if (this.reconciling.has(owner) || this.sleeping.get(owner)! > Date.now()) return
     this.reconciling.add(owner)
+    this.recordActivity({
+      owner,
+      kind: 'lifecycle',
+      status: 'started',
+      summary: this.disconnected.has(owner) ? 'Reconciling disconnected session' : 'Recovering session state',
+      itemId: 'recovery:' + owner,
+    })
     try {
       const { recoverOwner } = await import('./recovery.ts')
       const read = async (thread: string) => {
@@ -1004,6 +1148,13 @@ export class Host {
         this.disconnected.delete(owner)
         this.db.prepare('DELETE FROM host_recovery WHERE owner=?').run(owner)
         this.clear(owner)
+        this.recordActivity({
+          owner,
+          kind: 'lifecycle',
+          status: 'completed',
+          summary: result === 'observing' ? 'Disconnected session reattached (observing)' : 'Disconnected session reconciled',
+          itemId: 'recovery:' + owner,
+        })
         return
       }
       await recoverOwner(
@@ -1019,6 +1170,13 @@ export class Host {
         owner !== MAIN && this.supervision.isPaused(owner),
       )
       this.clear(owner)
+      this.recordActivity({
+        owner,
+        kind: 'lifecycle',
+        status: 'completed',
+        summary: 'Session recovery completed',
+        itemId: 'recovery:' + owner,
+      })
     } catch (e) {
       this.fault(owner, e)
       this.sleeping.set(owner, Date.now() + 60000)
@@ -1085,6 +1243,13 @@ export class Host {
       if (this.supervision.isPaused(t.id)) continue
       if (this.supervision.reserve(r.owner, r.assignment, 'event')) {
         try {
+          this.recordActivity({
+            owner: r.owner,
+            kind: 'lifecycle',
+            status: 'started',
+            summary: 'Starting retry attempt ' + (r.attempt + 1),
+            itemId: 'retry:' + r.id,
+          })
           await this.run(r, await this.session(r.owner))
         } catch (e) {
           this.fault(r.owner, e)
