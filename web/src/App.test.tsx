@@ -517,4 +517,47 @@ describe('Local Web Workbench Phase A SPA (TASK-004)', () => {
       expect(screen.getByTestId('sse-reconnect-bar')).toBeInTheDocument()
     })
   })
+
+  it('displays Gateway lastError for errored repo and disables review submission on ended tickets', async () => {
+    const state = createDefaultFixtureState()
+    state.repos[0].state = 'error'
+    state.repos[0].lastError = 'Host socket unreachable'
+    const harness = createContractHarness(state)
+
+    render(
+      <App
+        storeOptions={{
+          apiClient: harness.apiClient,
+          eventSourceFactory: harness.eventSourceFactory,
+        }}
+      />,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByTestId('conversation-stream')).toHaveTextContent('Host socket unreachable')
+    })
+
+    // Also verify ended ticket (merged / stage: ended) disables Diff review submission even with staged comment
+    const endedState = createDefaultFixtureState()
+    endedState.workbenches.org__demo.tickets[0].status = 'merged'
+    endedState.workbenches.org__demo.tickets[0].stage = { stage: 'ended' }
+    const endedHarness = createContractHarness(endedState)
+
+    render(
+      <App
+        storeOptions={{
+          apiClient: endedHarness.apiClient,
+          eventSourceFactory: endedHarness.eventSourceFactory,
+        }}
+      />,
+    )
+
+    const addBtn = await screen.findByTestId('add-comment-15')
+    fireEvent.click(addBtn)
+    fireEvent.change(await screen.findByTestId('comment-editor-input'), { target: { value: 'after merge' } })
+    fireEvent.click(screen.getByTestId('save-comment-btn'))
+
+    const submitBtn = await screen.findByTestId('submit-review-btn')
+    expect(submitBtn).toBeDisabled()
+  })
 })

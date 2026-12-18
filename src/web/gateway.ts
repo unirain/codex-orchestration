@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync, lstatSync, readFileSync } from 'node:fs'
+import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { extname, join, resolve, sep } from 'node:path'
@@ -151,9 +151,15 @@ function serveStatic(distDir: string, pathname: string, rawPath: string, res: Se
   }
 
   const serveFile = (filePath: string) => {
-    const ext = extname(filePath).toLowerCase()
+    const realRoot = realpathSync(root)
+    const realTarget = realpathSync(filePath)
+    if (realTarget !== realRoot && !realTarget.startsWith(realRoot + sep)) {
+      sendError(res, 403, 'BAD_REQUEST', 'Forbidden path')
+      return
+    }
+    const ext = extname(realTarget).toLowerCase()
     const contentType = MIME_TYPES[ext] ?? 'application/octet-stream'
-    const body = readFileSync(filePath)
+    const body = readFileSync(realTarget)
     res.writeHead(200, {
       ...securityHeaders(),
       'content-type': contentType,
@@ -163,9 +169,16 @@ function serveStatic(distDir: string, pathname: string, rawPath: string, res: Se
   }
 
   try {
-    if (existsSync(candidate) && lstatSync(candidate).isFile()) {
-      serveFile(candidate)
-      return
+    if (existsSync(candidate)) {
+      const st = lstatSync(candidate)
+      if (st.isSymbolicLink()) {
+        sendError(res, 403, 'BAD_REQUEST', 'Forbidden path')
+        return
+      }
+      if (st.isFile()) {
+        serveFile(candidate)
+        return
+      }
     }
   } catch {
     /* fall through to SPA index fallback */

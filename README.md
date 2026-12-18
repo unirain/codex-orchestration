@@ -66,7 +66,27 @@ sqlite3 ./routing-review.sqlite 'select id, json(value) from domain_disposition;
 ```sh
 node src/cli.ts grant
 node src/cli.ts chat
+node src/cli.ts web
 ```
+
+### Local Web 工作台（Phase A）
+
+先在 `web/` 子目录安装依赖并构建静态资源，然后启动本机回环 Web 工作台（默认监听 `127.0.0.1` 随机端口并自动在默认浏览器打开含一次性令牌的地址；可用 `--port N`、`--no-open` 或 `--config PATH` 指定配置路径）：
+
+```sh
+npm --prefix web ci
+npm --prefix web run build
+npm --prefix web run test
+
+node src/cli.ts web
+node src/cli.ts web --port 4173 --no-open
+node src/cli.ts --config ~/.config/codex-orchestration/repos web
+```
+
+- **受信任多仓库配置**：未传 `--config` 或 `ORCH_CONFIG` 时，工作台自动读取 `~/.config/codex-orchestration/binding.json`（若存在）与同目录 `repos/*.json`（按文件名稳定排序）；所有相关配置目录与 `.json` 文件须归当前用户所有、非符号链接且无组写/全局写权限，重复 `repository` 绑定将被整组拒绝并在工作台告警区提示。
+- **生命周期与安全边界**：Gateway 仅绑定 `127.0.0.1`，通过一次性高熵启动令牌换取 `HttpOnly; SameSite=Strict` 会话 Cookie 与内存态 `X-CSRF-Token`；按 `Ctrl+C`（`SIGINT`/`SIGTERM`）仅停止 Web Gateway，已启动的单库后台与编码 Worker 保持后台运行，重新执行 `node src/cli.ts web` 即可无损接回。
+
+### 终端对话与独立 CLI 命令
 
 交互终端默认使用 Pi TUI。Enter 发送，Shift+Enter 或 Ctrl+J 换行。后台回执按任务标题显示；/status 列出工单，/show 序号可看详情和来源消息标识，/trace 可查看最近一条可见用户消息的路由。独立运行 say、status、show、trace 时，屏幕显示可读内容，管道和重定向保留 JSON。
 

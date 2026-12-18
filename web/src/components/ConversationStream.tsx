@@ -162,7 +162,7 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
               <>
                 <div style={{ color: 'var(--text-2)', fontSize: 13.5 }}>
                   {activeRepo.state === 'error'
-                    ? `该仓库后台处于异常状态：${activeRepo.error || '连接失败'}。你可以尝试重新拉起后台。`
+                    ? `该仓库后台处于异常状态：${activeRepo.lastError || activeRepo.error || '连接失败'}。你可以尝试重新拉起后台。`
                     : '该仓库后台当前休眠，未占用本机资源。你可以按需拉起，或直接发消息自动激活。'}
                 </div>
                 <div>

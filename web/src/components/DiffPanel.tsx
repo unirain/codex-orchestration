@@ -282,7 +282,10 @@ export const DiffPanel: React.FC<DiffPanelProps> = React.memo(function DiffPanel
   const files = changes?.files ?? []
   const totalAdd = files.reduce((sum, f) => sum + f.additions, 0)
   const totalDel = files.reduce((sum, f) => sum + f.deletions, 0)
-  const canReview = activeRepo.capabilities.review && !ticket.status.match(/^(completed|failed|cancelled)$/)
+  const isEnded =
+    ticket.stage?.stage === 'ended' ||
+    /^(completed|failed|cancelled|merged|closed|dropped|stopped)$/.test(ticket.status)
+  const canReview = activeRepo.capabilities.review && !isEnded
   const isBusy = Boolean(reviewBusy)
 
   return (

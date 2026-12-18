@@ -347,6 +347,7 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
               legacy: rs.legacy,
               legacyReason: rs.legacyReason,
               error: rs.error,
+              lastError: rs.lastError,
               capabilities: rs.capabilities,
               instanceId: rs.instanceId,
             }

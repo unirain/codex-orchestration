@@ -17,6 +17,7 @@ export interface RepoSummary {
   legacy: boolean
   legacyReason?: string
   error?: string
+  lastError?: string
   capabilities: RepoCapabilities
   instanceId: string | null
   remoteWrites: boolean
@@ -283,6 +284,7 @@ export interface SSERepoStatePayload {
   legacy: boolean
   legacyReason?: string
   error?: string
+  lastError?: string
   capabilities: RepoCapabilities
   instanceId: string | null
 }

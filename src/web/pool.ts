@@ -505,7 +505,7 @@ export class RepoPool {
       }
       return result
     } catch (err) {
-      return this.handleInvokeFailure(entry, action, err)
+      return this.handleInvokeFailure(entry, action, err, { body, options })
     }
   }
 
@@ -513,7 +513,8 @@ export class RepoPool {
     entry: RepoEntry,
     action: string,
     err: unknown,
-  ): Promise<never> {
+    retryArgs?: { body: Record<string, unknown>; options: { notifyAfter?: boolean; autoStart?: boolean } },
+  ): Promise<Record<string, unknown>> {
     if (err instanceof HostRejection) {
       if (isUnknownHostCommand(err.message) && WORKBENCH_ONLY_ACTIONS.has(action)) {
         entry.state = 'legacy'
@@ -524,6 +525,29 @@ export class RepoPool {
         throw new GatewayError(422, 'LEGACY_HOST', entry.legacyReason)
       }
       throw mapHostRejection(sanitizeMessage(err, entry.config))
+    }
+
+    const oldUrl = entry.endpoint?.url
+    const oldKey = entry.endpoint?.key
+    const recovered = await connect(instanceDir(entry.config), entry.repository).catch(() => undefined)
+    if (recovered && (recovered.url !== oldUrl || recovered.key !== oldKey)) {
+      await this.attachEndpoint(entry, recovered)
+      this.emitRepoState(entry)
+      if (retryArgs) {
+        const result = (await invoke(recovered, action, retryArgs.body)) as Record<string, unknown>
+        if (action === 'workbench-view') {
+          this.applyWorkbenchView(entry, result)
+          return {
+            ...result,
+            legacy: false,
+            capabilities: { ...FULL_CAPABILITIES },
+          }
+        }
+        if (retryArgs.options.notifyAfter) {
+          void this.pollRepo(entry).catch(() => {})
+        }
+        return result
+      }
     }
 
     entry.endpoint = undefined
@@ -572,6 +596,17 @@ export class RepoPool {
     await Promise.all(
       this.orderedKeys.map(async (repoKey) => {
         const entry = this.entries.get(repoKey)!
+        if (entry.state === 'error') {
+          if (!force && now - entry.lastPolledAt < idleMs - 20) return
+          entry.lastPolledAt = now
+          const recovered = await connect(instanceDir(entry.config), entry.repository).catch(() => undefined)
+          if (recovered) {
+            await this.attachEndpoint(entry, recovered).catch(() => {})
+            this.emitRepoState(entry)
+            await this.pollRepo(entry)
+          }
+          return
+        }
         if (entry.state !== 'connected' && entry.state !== 'legacy') return
         const interval = this.isFocused(repoKey) ? activeMs : idleMs
         if (!force && now - entry.lastPolledAt < interval - 20) return
@@ -712,6 +747,14 @@ export class RepoPool {
           entry.legacy = true
           entry.capabilities = { ...LEGACY_CAPABILITIES }
           entry.legacyReason = 'Host does not support Phase A workbench commands'
+          this.emitRepoState(entry)
+          return
+        }
+        const oldUrl = entry.endpoint?.url
+        const oldKey = entry.endpoint?.key
+        const recovered = await connect(instanceDir(entry.config), entry.repository).catch(() => undefined)
+        if (recovered && (recovered.url !== oldUrl || recovered.key !== oldKey)) {
+          await this.attachEndpoint(entry, recovered).catch(() => {})
           this.emitRepoState(entry)
           return
         }
