@@ -1,22 +1,22 @@
-# TASK-007 · Main 轻问答/主题路由与独立零 Shell Design 会话接入
+# TASK-008 · Main 轻问答/主题路由与独立零 Shell Design 会话接入
 
-ID: TASK-007
+ID: TASK-008
 Status: BLOCKED
 Parent: FEAT-001
 Requirements: FR-006、FR-007、FR-008、FR-009、BR-002、BR-005、BR-006、IR-004、IR-005、AI-002、AI-003、AI-004、AI-005、SEC-003、NFR-003、OBS-001、AC-005、AC-006、AC-009
-Depends on: TASK-006
+Depends on: TASK-006, TASK-007
 Parallel group: None
-Parallelization class: Sequential
+Parallelization class: Integration-bound
 Primary engineer: 项目发起人
-Agent role/runtime: 本地 Codex 开发者（builder），同一工作树内可附加只读审阅代理
+Agent role/runtime: 本地宿主编排代理（builder）+ 独立只读安全与回归审阅代理（auditor）
 Agent collaboration pattern: Sequential high-risk
 Agent execution size: Large
 Expected agent cycles: 3–5 个实现、验证与修正回合
 Execution location: Local
 Repository: unirain/codex-orchestration
-Base revision: 0404588ba524e25244ec1dd62dcabc3f8ce55383
-Branch: work/web-workbench-b，自 TASK-006 提交续接
-Worktree: 相邻目录 codex-orchestration-web-workbench-b，单写入者
+Base revision: f5c922f7fc44badf4a4290620bcad0bfcabd002e
+Branch: work/web-workbench-b，由协调者合入 work/web-workbench-b-storage 与 work/web-workbench-b-fs 后续接
+Worktree: 相邻目录 codex-orchestration-web-workbench-b（单写入者合流集成，清理临时子工作树）
 Expected write set: src/codex/tools.ts、src/codex/session.ts、src/domain.ts、src/host/tools.ts、src/host/supervision.ts（扩展 design 角色用量）、src/host/runtime.ts（独立 designTransport、design 5 工具调度、2 并发探索队列、崩溃恢复与 role-model design）、新建 tests/main-reply-and-initiative.test.ts、新建 tests/design-session.test.ts
 Protected files/surfaces: src/core/*（不改 Ticket Mandate 与 Eval 串行不变量）、src/executor/*（不改容器隔离）、src/host/delivery.ts、src/host/github.ts、src/web/*、web/*、src/terminal/*
 Shared contracts: Main 扩展路由动作（reply、initiative）、Design 角色 5 个动态工具与独立零 Shell designTransport 生命周期
@@ -25,17 +25,17 @@ Monitoring level: M2
 Supervision units: 4
 Overnight-safe: No
 Integration target/owner: work/web-workbench-b，项目发起人
-Human checkpoint: GATE-003（与 TASK-006、TASK-008 合并评审）
+Human checkpoint: GATE-003（与 TASK-006、TASK-007、TASK-009 合并评审）
 
 ## Objective
 
-扩展 Main 路由器支持 `reply`（轻问答直接回复，零建单零容器）与 `initiative`（创建或续接探索主题，保持 Main 零源码读取权），并基于独立的零 Shell Codex App Server 进程（`designTransport`，`IMP-003`）接入 `design` 角色会话、5 个宿主硬校验动态工具、单库最多 2 并发探索队列、`role-model design` 模型配置及崩溃恢复对账。
+在合流 `TASK-006`（SQLite v4 存储）与 `TASK-007`（受控文件引擎）后的 `work/web-workbench-b` 上，扩展 Main 路由器支持 `reply`（轻问答直接回复，零建单零容器）与 `initiative`（创建或续接探索主题，保持 Main 零源码读取权），并基于独立的零 Shell Codex App Server 进程（`designTransport`，`IMP-003`）接入 `design` 角色会话、5 个宿主硬校验动态工具、单库最多 2 并发探索队列、`role-model design` 模型配置及崩溃恢复对账。
 
 ## Execution Context
 
-- 依据[规格 v0.1](../../spec.md) 的 `FR-007`～`FR-009`、`BR-002`、`BR-005`、`BR-006`、`IR-005`、`AI-002`～`AI-005`、`SEC-003`、`AC-005`、`AC-006`、`AC-009` 与[主计划](../../plan.md) 的 `DEC-002`、`IMP-003`。
+- 依据[规格 v0.1](../../spec.md) 的 `FR-007`～`FR-009`、`BR-002`、`BR-005`、`BR-006`、`IR-005`、`AI-002`～`AI-005`、`SEC-003`、`AC-005`、`AC-006`、`AC-009` 与[主计划](../../plan.md) 的 `DEC-002`、`IMP-003`、`IMP-005`。
 - 基线观察：`src/codex/main-transport.ts` 的 `openMainTransport()` 已实现仅含模型凭据、无 GitHub 凭据的私有目录零 Shell 进程拉起；`src/codex/session.ts` 的 `openThread()` 对 `main` 角色关闭全部内置工具并仅注册 `dynamicTools`；`src/host/tools.ts` 的 `RoleHandlers` 已通过 `tool_receipts` 实现按 `threadId + turnId + callId` 的持久化幂等回执。
-- 依赖 `TASK-006` 提供的 `host_initiative*` 表与 `src/host/initiative-fs.ts` 硬隔离文件引擎。
+- 依赖 `TASK-006`（`host_initiative*` 表与状态机）与 `TASK-007`（`src/host/initiative-fs.ts`）均已通过单测与审阅并由协调者合流至 `work/web-workbench-b`。
 
 ## Implementation Boundary
 
@@ -44,7 +44,7 @@ Human checkpoint: GATE-003（与 TASK-006、TASK-008 合并评审）
   - `src/codex/session.ts`：允许 `design` 角色复用与 `main` 同等的 `0.171.0` 版本校验、`sandbox: 'read-only'` 与关闭全部内置工具配置（禁 shell/exec/network/code_mode），并走 `onActivity` 实时活动流；
   - `src/domain.ts` 与 `src/host/tools.ts`：在 `Domain` 增加直接回复投递辅助（与 `clarify` 同类，经单事务结束 Eval 并发送 `kind: 'reply'` 消息进入对话流）；更新 `MAIN_INSTRUCTIONS` 明确轻问答走 `reply`、开放探索走 `initiative`、明确编码任务走 `accept`、归属模糊走 `clarify`，且继续禁止 Main 读源码；在 `orchestrator_read` 中向 Main 提供当前库活跃 Initiative 的 `id`/`title`/`slug`/`stage` 摘要；新增 `DESIGN_INSTRUCTIONS` 与 `RoleHandlers` 对 `design` 5 个工具的处理（调用 `initiative-fs.ts` 并写 `tool_receipts` 幂等回执，越界拦截同步写 `host_faults` 与活动流告警）；
   - `src/host/runtime.ts` 与 `src/host/supervision.ts`：独立维护 `designTransport`（私有 `design-service/` 与 `design-cwd/`，`IMP-003`），严禁注入 GitHub 凭据；实现单库最多 2 个同时活跃探索 turn 的独立队列（不占编码 Worker 3+1 容器槽位，同一 Initiative 内严格串行）；支持 `role-model design`（未配置时回落 `mainModel` 或默认模型）与 `design` 累计 token 统计；宿主初始化与重启恢复时对账未完成的 `host_initiative_turns`（与既有 `reattach`/`recovery` 思路一致，不重放已完成 `tool_receipts` 的写文档回调）；宿主停机时干净中断并关闭 `designTransport`。
-- May change：抽象 `openMainTransport` 的目录参数校验以便 `mainTransport` 与 `designTransport` 复用同一安全启动器。
+- May change：抽象 `openMainTransport` 的目录参数校验以便 `mainTransport` 与 `designTransport` 复用同一安全启动器；保持 `src/codex/` 会话与工具回调出口为 Provider 无关薄接口（`IMP-005`），便于后续 Phase C 扩展 `dsh`/Claude/Pi 而不影响上层调度与 Web 层。
 - Must not change：Main 零源码读取边界、编码 Worker 容器与 3+1 槽位规则、`src/core/*` 既有 Mandate 与 Subscription 语义、既有 `main`/`worker` 动态工具参数契约。
 
 ## Planned Steps
@@ -74,4 +74,4 @@ Human checkpoint: GATE-003（与 TASK-006、TASK-008 合并评审）
 
 ## Required Handoff
 
-按[执行报告模板](../../../../../.agents/skills/plan-readiness/assets/templates/agent-execution-report.md)交接：实际修订、工具契约、双零 Shell 传输隔离验证结果与遗留风险。`TASK-008` 从该修订续接。
+按[执行报告模板](../../../../../.agents/skills/plan-readiness/assets/templates/agent-execution-report.md)交接：实际修订、工具契约、双零 Shell 传输隔离验证结果与遗留风险。`TASK-009` 从该修订续接。

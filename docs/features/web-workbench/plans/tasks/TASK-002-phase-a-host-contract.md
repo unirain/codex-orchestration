@@ -8,24 +8,24 @@ Depends on: TASK-001
 Parallel group: None
 Parallelization class: Sequential
 Primary engineer: 项目发起人
-Agent role/runtime: 本地 Codex 开发者（builder），同一工作树内可附加只读审阅代理
-Agent collaboration pattern: Builder-verifier
+Agent role/runtime: 本地开发者代理（builder）+ 独立只读安全与回归审阅代理（auditor）
+Agent collaboration pattern: Contract-first
 Agent execution size: Large
 Expected agent cycles: 3–5 个实现、验证与修正回合
 Execution location: Local
 Repository: unirain/codex-orchestration
-Base revision: 0404588ba524e25244ec1dd62dcabc3f8ce55383
+Base revision: f5c922f7fc44badf4a4290620bcad0bfcabd002e
 Branch: work/web-workbench-a，自 TASK-001 提交续接
-Worktree: 相邻目录 codex-orchestration-web-workbench-a，单写入者
-Expected write set: 新建 src/host/changes.ts、新建 src/host/review.ts、src/host/chat.ts、src/host/runtime.ts（新增 6 个命令分派）、新建 tests/workbench-host-contract.test.ts、新建 tests/review-submit.test.ts
+Worktree: 相邻目录 codex-orchestration-web-workbench-a（单写入者，审阅代理只读共享）
+Expected write set: 新建 src/host/changes.ts、新建 src/host/review.ts、src/host/chat.ts、src/host/runtime.ts（新增 6 个命令分派）、新建 docs/features/web-workbench/api-contract-a.md（冻结 Phase A /api/v1 REST 与 SSE 共享契约供并行前后端消费）、新建 tests/workbench-host-contract.test.ts、新建 tests/review-submit.test.ts
 Protected files/surfaces: src/core/*（不改领域不变量）、src/store.ts、src/effects.ts、src/executor/*、src/host/storage.ts（维持 formatVersion = 3）、src/host/delivery.ts（只复用不改交付语义）、src/host/github.ts、既有命令请求响应契约、src/terminal/*
-Shared contracts: Phase A 单库宿主 6 个扩展命令（workbench-view、workbench-activity、ticket-changes、review-submit、retry、grant-check）
+Shared contracts: Phase A 单库宿主 6 个扩展命令（workbench-view、workbench-activity、ticket-changes、review-submit、retry、grant-check）以及 Phase A 同源 /api/v1 REST 与 /api/v1/stream SSE 共享契约（docs/features/web-workbench/api-contract-a.md）
 Delegation level: D3
 Monitoring level: M2
 Supervision units: 3
 Overnight-safe: No
 Integration target/owner: work/web-workbench-a，项目发起人
-Human checkpoint: GATE-001（Phase A 宿主契约冻结）
+Human checkpoint: GATE-001（Phase A 宿主契约与 /api/v1 共享接口契约冻结，放行 PG-PHASE-A-APP 双轨并行）
 
 ## Objective
 
@@ -42,7 +42,8 @@ Human checkpoint: GATE-001（Phase A 宿主契约冻结）
 - Must change：
   - 新建 `src/host/changes.ts`：只读临时索引计算 `state`（`ok`/`no-git`/`missing`）、`baseTree`、变更文件列表（路径、状态、增删行）、按文件读取 64 KiB 上限脱敏 Diff 与全工单 256 KiB 聚合预览并标 `truncated`，绝不改工作区或 Git 索引；
   - 新建 `src/host/review.ts`：实现 `review-submit`（校验 `repo`、稳定幂等键 `id`、开放工单、批注非空与结构合法、可选 `strategy` 下的 `baseTree` 冲突检测、人工暂停优先权——暂停态仅保存批注并维持暂停不解除），将整批批注打包为带文件/行号/摘录/基准的结构化定向 Input 投递原工单原 Mandate（不触发新 Eval）并落持久化幂等回执；
-  - 扩展 `src/host/chat.ts` 与 `src/host/runtime.ts`：接入 `workbench-view`、`workbench-activity`、`ticket-changes`、`review-submit`、`retry`（仅开放且 `failed`/`blocked` 且 `canRetry` 且非 `host_recovery`）与 `grant-check`（只读返回仓库名、专用账号与 `remote.verify()` 结果，不改 `allow-write`）。
+  - 扩展 `src/host/chat.ts` 与 `src/host/runtime.ts`：接入 `workbench-view`、`workbench-activity`、`ticket-changes`、`review-submit`、`retry`（仅开放且 `failed`/`blocked` 且 `canRetry` 且非 `host_recovery`）与 `grant-check`（只读返回仓库名、专用账号与 `remote.verify()` 结果，不改 `allow-write`）；
+  - 新建 `docs/features/web-workbench/api-contract-a.md`：精确冻结 Phase A `/auth/exchange`、`/api/v1/repos`、`/api/v1/repos/:repoKey/...` 与 `/api/v1/stream` SSE（含 `afterSeq`/`Last-Event-ID`、错误码与脱敏载荷示例），作为 `GATE-001` 后 `TASK-003`（Gateway）与 `TASK-004`（Web SPA）并行开发的唯一契约基线。
 - May change：在 `ChatHost` 既有初始化路径使用幂等表（与 `chat_answer` 同类）记录 `review-submit` 幂等回执，确保不提升 `formatVersion` 且旧表无改动。
 - Must not change：任何既有命令（`say`、`answer`、`chat-view`、`chat-events`、`status`、`show`、`trace`、`grant`、`revoke`、`pause`、`resume` 等）的既有响应字段与语义；`src/core/*` 既有授权与 Mandate 规则；`formatVersion = 3` 与全部 `domain_*` 表结构。
 
@@ -51,7 +52,8 @@ Human checkpoint: GATE-001（Phase A 宿主契约冻结）
 1. 实现 `src/host/changes.ts`，覆盖 Git 正常、含未跟踪文件、非 Git 准备模式与目录缺失四种场景，并完成 64 KiB/256 KiB 截断与 `redact()` 脱敏。
 2. 实现 `src/host/review.ts` 的 `review-submit`：幂等回执（同键同载荷返原回执、同键异载荷拒绝）、`baseTree` 冲突拒绝（`strict` 模式返回最新 `baseTree` 不丢草稿）、人工暂停态仅保存且不解除暂停、已结束工单拒绝、正常开放工单单次定向投递原 Mandate 且零新增 Eval。
 3. 在 `src/host/chat.ts` 与 `src/host/runtime.ts` 接入 `workbench-view`、`workbench-activity`、`ticket-changes`、`review-submit`、`retry` 与 `grant-check`，对 `repo` 字段做绑定一致性校验。
-4. 编写 `tests/workbench-host-contract.test.ts` 与 `tests/review-submit.test.ts` 覆盖全部正向、冲突、幂等、暂停优先、脱敏与零新增模型 turn 断言，运行 `npm test` 回归。
+4. 沉淀 `docs/features/web-workbench/api-contract-a.md`，逐接口给出请求/响应 JSON 与 SSE 事件载荷示例及错误码约定，确保前后端并行零歧义。
+5. 编写 `tests/workbench-host-contract.test.ts` 与 `tests/review-submit.test.ts` 覆盖全部正向、冲突、幂等、暂停优先、脱敏与零新增模型 turn 断言，运行 `npm test` 回归。
 
 ## Tests and Evals
 
@@ -73,4 +75,4 @@ Human checkpoint: GATE-001（Phase A 宿主契约冻结）
 
 ## Required Handoff
 
-按[执行报告模板](../../../../../.agents/skills/plan-readiness/assets/templates/agent-execution-report.md)交接并进入 `GATE-001` 评审；冻结 6 个命令契约后方解锁 `TASK-003`。
+按[执行报告模板](../../../../../.agents/skills/plan-readiness/assets/templates/agent-execution-report.md)交接并进入 `GATE-001` 评审；经只读审阅代理核对无受保护面回归且由发起人冻结 6 个宿主命令与 `api-contract-a.md` 后，并行解锁 `TASK-003` 与 `TASK-004`（`PG-PHASE-A-APP`）。

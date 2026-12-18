@@ -8,15 +8,15 @@ Depends on: None
 Parallel group: None
 Parallelization class: Sequential
 Primary engineer: 项目发起人
-Agent role/runtime: 本地 Codex 开发者（builder），同一工作树内可附加只读审阅代理
+Agent role/runtime: 本地开发者代理（builder）+ 独立只读安全与回归审阅代理（auditor）
 Agent collaboration pattern: Builder-verifier
 Agent execution size: Medium
 Expected agent cycles: 2–4 个实现、验证与修正回合
 Execution location: Local
 Repository: unirain/codex-orchestration
-Base revision: 0404588ba524e25244ec1dd62dcabc3f8ce55383
+Base revision: f5c922f7fc44badf4a4290620bcad0bfcabd002e
 Branch: work/web-workbench-a，自基线新建
-Worktree: 相邻目录 codex-orchestration-web-workbench-a，单写入者
+Worktree: 相邻目录 codex-orchestration-web-workbench-a（单写入者，审阅代理只读共享）
 Expected write set: src/codex/session.ts、新建 src/host/activity.ts、src/host/supervision.ts（仅导出既有脱敏函数）、src/host/runtime.ts（会话创建处接入 onActivity 与生命周期信号）、新建 tests/activity.test.ts、扩展 tests/codex-session.test.ts
 Protected files/surfaces: src/core/*、src/domain.ts、src/store.ts、src/effects.ts、src/executor/*、src/host/delivery.ts、src/host/github.ts、src/host/storage.ts、全部 SQLite 表结构、onEvent 既有语义、动态工具回调与重放逻辑、src/terminal/*
 Shared contracts: 活动条目结构（seq、instanceId、owner、kind、status、summary、startedAt、endedAt、durationMs、detail、truncated）与 SessionOptions 新增 onActivity
@@ -39,7 +39,7 @@ Human checkpoint: GATE-001（与 TASK-002 合并评审）
 
 ## Implementation Boundary
 
-- Must change：`SessionOptions` 新增可选非持久化 `onActivity` 回调；活动通知使用独立有界早到队列（溢出丢弃最旧项，不触发 `earlyEvents` 抛错）；新建 `src/host/activity.ts` 实现单调 `seq`、宿主 `instanceId`、每归属实体 50 条环形缓冲、同 item 增量合并至 4 KiB UTF-8 字符边界尾部明细并标记 `truncated`；导出 `redact()` 并统一清洗控制字符；在 `src/host/runtime.ts` 的会话打开、环境准备、恢复对账、测试启停、重试退避、故障登记处写入生命周期条目并暴露只读查询入口供 `TASK-002` 使用。
+- Must change：`SessionOptions` 新增可选非持久化 `onActivity` 回调；活动通知使用独立有界早到队列（溢出丢弃最旧项，不触发 `earlyEvents` 抛错）；新建 `src/host/activity.ts` 实现 Provider 无关的结构化活动模型（不泄漏 Codex 专属协议字段，便于后续扩展 `dsh`/Claude/Pi，`IMP-005`），包含单调 `seq`、宿主 `instanceId`、每归属实体 50 条环形缓冲、同 item 增量合并至 4 KiB UTF-8 字符边界尾部明细并标记 `truncated`；导出 `redact()` 并统一清洗控制字符；在 `src/host/runtime.ts` 的会话打开、环境准备、恢复对账、测试启停、重试退避、故障登记处写入生命周期条目并暴露只读查询入口供 `TASK-002` 使用。
 - May change：将 `redact()` 与控制字符清洗提取到共享宿主辅助模块，确保原 `supervision.ts` 脱敏结果逐字不变。
 - Must not change：`onEvent` 事件集与调用时序、`earlyEvents` 对既有三类通知的处理、turn 生命周期、工具重放逻辑、任何 SQLite 表结构与既有宿主命令响应。
 
