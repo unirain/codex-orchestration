@@ -1,28 +1,68 @@
 import { spawn } from 'node:child_process'
-import { openSync, closeSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { randomUUID } from 'node:crypto'
-import { fileURLToPath } from 'node:url'
-import { setTimeout as delay } from 'node:timers/promises'
 import { createInterface } from 'node:readline/promises'
 import { readable } from './terminal/presentation.ts'
 import { loadConfig, instanceDir } from './host/config.ts'
+import { connectOrStartHost } from './host/launch.ts'
 import { connect, invoke, lockInstance, privateDir, serve } from './host/server.ts'
 
 async function main(args: string[]) {
+  let explicitConfig: string | undefined = process.env.ORCH_CONFIG ? resolve(process.env.ORCH_CONFIG) : undefined
   let configFile =
-    process.env.ORCH_CONFIG || join(homedir(), '.config', 'codex-orchestration', 'binding.json')
+    explicitConfig || join(homedir(), '.config', 'codex-orchestration', 'binding.json')
   if (args[0] === '--config') {
     if (!args[1]) throw Error('Missing config path')
     configFile = resolve(args[1])
+    explicitConfig = configFile
     args = args.slice(2)
   }
   const [action, ...words] = args
   const usage =
-    'orch [--config PATH] chat | say MESSAGE | status | trace TRIGGER | reassess TRIGGER | show TICKET | pause TICKET | resume TICKET | clear-excerpts TICKET | track-pr TICKET N | role-model ROLE MODEL | grant | revoke | stop'
+    'orch [--config PATH] chat | web [--port N] [--no-open] | say MESSAGE | status | trace TRIGGER | reassess TRIGGER | show TICKET | pause TICKET | resume TICKET | clear-excerpts TICKET | track-pr TICKET N | role-model ROLE MODEL | grant | revoke | stop'
   if (action === '--help') {
     console.log(usage)
+    return
+  }
+  if (action === 'web') {
+    let port: number | undefined
+    let shouldOpen = true
+    let webConfig = explicitConfig
+    for (let i = 0; i < words.length; i++) {
+      const flag = words[i]
+      if (flag === '--no-open') {
+        shouldOpen = false
+      } else if (flag === '--port') {
+        const raw = words[++i]
+        const parsed = Number(raw)
+        if (!raw || !Number.isSafeInteger(parsed) || parsed < 0 || parsed > 65535) {
+          throw Error('Invalid --port value')
+        }
+        port = parsed
+      } else if (flag === '--config') {
+        const raw = words[++i]
+        if (!raw) throw Error('Missing config path')
+        webConfig = resolve(raw)
+      } else {
+        throw Error(usage)
+      }
+    }
+    const { createWebGateway } = await import('./web/gateway.ts')
+    const gateway = await createWebGateway({ configPath: webConfig, port })
+    console.log('Local Web Workbench: ' + gateway.launchUrl)
+    if (shouldOpen && process.platform === 'darwin') {
+      spawn('open', [gateway.launchUrl], { detached: true, stdio: 'ignore' }).unref()
+    }
+    let closing = false
+    const shutdown = async () => {
+      if (closing) return
+      closing = true
+      await gateway.close()
+      process.exitCode = 0
+    }
+    process.once('SIGTERM', () => void shutdown())
+    process.once('SIGINT', () => void shutdown())
     return
   }
   const config = loadConfig(configFile),
@@ -75,20 +115,7 @@ async function main(args: string[]) {
       console.log('Host is stopped')
       return
     }
-    const log = openSync(join(dir, 'startup.log'), 'a', 0o600)
-    const child = spawn(
-      process.execPath,
-      [fileURLToPath(import.meta.url), '--config', configFile, 'daemon'],
-      { detached: true, stdio: ['ignore', log, log], env: process.env },
-    )
-    closeSync(log)
-    child.unref()
-    for (let n = 0; n < 150 && !info; n++) {
-      await delay(120)
-      info = await connect(dir, config.repository)
-    }
-    if (!info)
-      throw Error('Host startup failed: ' + readFileSync(join(dir, 'startup.log'), 'utf8').slice(-512))
+    info = await connectOrStartHost(config, configFile)
   }
   async function request(name: string, body: Record<string, unknown> = {}) {
     try {

@@ -1,0 +1,738 @@
+import { sanitizeSummary } from '../host/activity.ts'
+import {
+  discoverBindings,
+  instanceDir,
+  type Config,
+  type ConfigWarning,
+  type DiscoveredBinding,
+} from '../host/config.ts'
+import { connectHost, connectOrStartHost, type LaunchOptions } from '../host/launch.ts'
+import { connect, HostRejection, invoke, type Endpoint } from '../host/server.ts'
+
+export type RepoState = 'stopped' | 'starting' | 'connected' | 'legacy' | 'error'
+
+export interface RepoCapabilities {
+  workbenchView: boolean
+  activity: boolean
+  changes: boolean
+  review: boolean
+  retry: boolean
+  grantCheck: boolean
+}
+
+export interface RepoSummary {
+  repoKey: string
+  repository: string
+  state: RepoState
+  defaultSelected: boolean
+  legacy: boolean
+  capabilities: RepoCapabilities
+  instanceId: string | null
+  remoteWrites: boolean
+  githubAccount: string | null
+  runningTickets: number
+  activeInitiatives: number
+  attentionCount: number
+  faultCount: number
+  lastError?: string
+  legacyReason?: string
+}
+
+export class GatewayError extends Error {
+  readonly status: number
+  readonly code: string
+  readonly details?: Record<string, unknown>
+
+  constructor(status: number, code: string, message: string, details?: Record<string, unknown>) {
+    super(message)
+    this.status = status
+    this.code = code
+    this.details = details
+  }
+}
+
+export interface SseClientState {
+  id: string
+  focusRepoKey?: string
+  afterSeq: Map<string, number>
+  afterChat: Map<string, number>
+  lastViewDigest: Map<string, string>
+  send: (event: string, data: unknown, id?: string) => void
+}
+
+export interface RepoPoolOptions {
+  configPath?: string
+  autoStartDefault?: boolean
+  activePollMs?: number
+  idlePollMs?: number
+  launchOptions?: LaunchOptions
+}
+
+const FULL_CAPABILITIES: RepoCapabilities = {
+  workbenchView: true,
+  activity: true,
+  changes: true,
+  review: true,
+  retry: true,
+  grantCheck: true,
+}
+
+const LEGACY_CAPABILITIES: RepoCapabilities = {
+  workbenchView: false,
+  activity: false,
+  changes: false,
+  review: false,
+  retry: false,
+  grantCheck: false,
+}
+
+const WORKBENCH_ONLY_ACTIONS = new Set([
+  'workbench-view',
+  'workbench-activity',
+  'ticket-changes',
+  'review-submit',
+  'retry',
+  'grant-check',
+])
+
+interface RepoEntry {
+  repoKey: string
+  repository: string
+  configFile: string
+  config: Config
+  defaultSelected: boolean
+  state: RepoState
+  legacy: boolean
+  capabilities: RepoCapabilities
+  endpoint?: Endpoint
+  instanceId: string | null
+  remoteWrites: boolean
+  githubAccount: string | null
+  runningTickets: number
+  activeInitiatives: number
+  attentionCount: number
+  faultCount: number
+  lastError?: string
+  legacyReason?: string
+  lastPolledAt: number
+  polling?: Promise<void>
+  activating?: Promise<RepoSummary>
+}
+
+function isUnknownHostCommand(message: string): boolean {
+  return /unknown command|unknown operation/i.test(message)
+}
+
+function mapHostRejection(message: string): GatewayError {
+  if (/ticket ended/i.test(message)) return new GatewayError(400, 'TICKET_ENDED', message)
+  if (/unknown ticket/i.test(message)) return new GatewayError(404, 'TICKET_NOT_FOUND', message)
+  if (/reconciling recovery|host_recovery/i.test(message)) {
+    return new GatewayError(409, 'RECOVERY_IN_PROGRESS', message)
+  }
+  if (/not eligible for retry/i.test(message)) return new GatewayError(400, 'NOT_RETRYABLE', message)
+  if (/idempotency key conflict|同一发送标识|发送标识对应的消息不同/i.test(message)) {
+    return new GatewayError(409, 'IDEMPOTENCY_CONFLICT', message)
+  }
+  if (/repository mismatch|does not match bound host/i.test(message)) {
+    return new GatewayError(400, 'REPO_MISMATCH', message)
+  }
+  return new GatewayError(400, 'BAD_REQUEST', message)
+}
+
+function sanitizeMessage(msg: unknown, config?: Config): string {
+  const raw = msg instanceof Error ? msg.message : String(msg)
+  const secrets = config ? [process.env[config.modelKeyEnv] ?? ''].filter(Boolean) : []
+  return sanitizeSummary(raw, secrets)
+}
+
+export class RepoPool {
+  private readonly options: RepoPoolOptions
+  private readonly entries = new Map<string, RepoEntry>()
+  private readonly orderedKeys: string[] = []
+  private readonly clients = new Map<string, SseClientState>()
+  private configWarnings: ConfigWarning[] = []
+  private pollTimer?: NodeJS.Timeout
+  private closed = false
+
+  constructor(options: RepoPoolOptions = {}) {
+    this.options = options
+  }
+
+  private toSummary(entry: RepoEntry): RepoSummary {
+    return {
+      repoKey: entry.repoKey,
+      repository: entry.repository,
+      state: entry.state,
+      defaultSelected: entry.defaultSelected,
+      legacy: entry.legacy,
+      capabilities: { ...entry.capabilities },
+      instanceId: entry.instanceId,
+      remoteWrites: entry.remoteWrites,
+      githubAccount: entry.githubAccount,
+      runningTickets: entry.runningTickets,
+      activeInitiatives: entry.activeInitiatives,
+      attentionCount: entry.attentionCount,
+      faultCount: entry.faultCount,
+      ...(entry.lastError ? { lastError: entry.lastError } : {}),
+      ...(entry.legacyReason ? { legacyReason: entry.legacyReason } : {}),
+    }
+  }
+
+  listRepos(): { repos: RepoSummary[]; configWarnings: ConfigWarning[] } {
+    return {
+      repos: this.orderedKeys.map((k) => this.toSummary(this.entries.get(k)!)),
+      configWarnings: this.configWarnings.map((w) => ({ ...w })),
+    }
+  }
+
+  getSummary(repoKey: string): RepoSummary {
+    const entry = this.requireEntry(repoKey)
+    return this.toSummary(entry)
+  }
+
+  requireEntry(repoKey: string): RepoEntry {
+    const entry = this.entries.get(repoKey)
+    if (!entry) throw new GatewayError(404, 'REPO_NOT_FOUND', `Unknown repository key: ${repoKey}`)
+    return entry
+  }
+
+  assertRepositoryMatch(repoKey: string, bodyRepository: unknown): RepoEntry {
+    const entry = this.requireEntry(repoKey)
+    if (typeof bodyRepository !== 'string' || bodyRepository !== entry.repository) {
+      throw new GatewayError(
+        400,
+        'REPO_MISMATCH',
+        `Payload repository does not match target "${entry.repository}"`,
+      )
+    }
+    return entry
+  }
+
+  async initialize(): Promise<void> {
+    const discovered = discoverBindings(this.options.configPath)
+    this.configWarnings = discovered.warnings.map((w) => ({
+      path: w.path,
+      reason: sanitizeMessage(w.reason),
+    }))
+    this.entries.clear()
+    this.orderedKeys.length = 0
+
+    for (const b of discovered.bindings) {
+      const entry = this.createEntry(b)
+      this.entries.set(b.repoKey, entry)
+      this.orderedKeys.push(b.repoKey)
+    }
+
+    // Probe all already-running hosts concurrently; leave non-running ones stopped.
+    await Promise.all(
+      this.orderedKeys.map(async (repoKey) => {
+        const entry = this.entries.get(repoKey)!
+        try {
+          const endpoint = await connectHost(entry.config)
+          if (endpoint) {
+            await this.attachEndpoint(entry, endpoint)
+          }
+        } catch (err) {
+          entry.state = 'error'
+          entry.lastError = sanitizeMessage(err, entry.config)
+        }
+      }),
+    )
+
+    // Only auto-start the defaultSelected repository if it is not running yet.
+    if (this.options.autoStartDefault !== false) {
+      const def = this.orderedKeys.map((k) => this.entries.get(k)!).find((e) => e.defaultSelected)
+      if (def && def.state === 'stopped') {
+        await this.activate(def.repoKey).catch(() => {
+          /* failure already recorded as state='error' */
+        })
+      }
+    }
+  }
+
+  private createEntry(b: DiscoveredBinding): RepoEntry {
+    return {
+      repoKey: b.repoKey,
+      repository: b.config.repository,
+      configFile: b.configFile,
+      config: b.config,
+      defaultSelected: b.defaultSelected,
+      state: 'stopped',
+      legacy: false,
+      capabilities: { ...LEGACY_CAPABILITIES },
+      instanceId: null,
+      remoteWrites: false,
+      githubAccount: b.config.github?.account ?? null,
+      runningTickets: 0,
+      activeInitiatives: 0,
+      attentionCount: 0,
+      faultCount: 0,
+      lastPolledAt: 0,
+    }
+  }
+
+  private emitRepoState(entry: RepoEntry) {
+    const summary = this.toSummary(entry)
+    for (const client of this.clients.values()) {
+      client.send('repo.state', summary)
+    }
+  }
+
+  private async attachEndpoint(entry: RepoEntry, endpoint: Endpoint): Promise<void> {
+    entry.endpoint = endpoint
+    try {
+      const view = await invoke(endpoint, 'workbench-view', {})
+      this.applyWorkbenchView(entry, view)
+      entry.state = 'connected'
+      entry.legacy = false
+      entry.capabilities = { ...FULL_CAPABILITIES }
+      entry.lastError = undefined
+      entry.legacyReason = undefined
+    } catch (err) {
+      if (err instanceof HostRejection && isUnknownHostCommand(err.message)) {
+        const legacyView = await this.fetchLegacyView(entry, endpoint)
+        this.applyLegacyView(entry, legacyView)
+        entry.state = 'legacy'
+        entry.legacy = true
+        entry.capabilities = { ...LEGACY_CAPABILITIES }
+        entry.lastError = undefined
+        entry.legacyReason = 'Host does not support Phase A workbench commands'
+        return
+      }
+      throw err
+    }
+  }
+
+  private applyWorkbenchView(entry: RepoEntry, view: Record<string, unknown>) {
+    const prevInstance = entry.instanceId
+    const nextInstance = typeof view.instanceId === 'string' ? view.instanceId : null
+    if (prevInstance && nextInstance && prevInstance !== nextInstance) {
+      for (const client of this.clients.values()) {
+        client.afterSeq.set(entry.repoKey, 0)
+        client.send('instance.reset', {
+          repoKey: entry.repoKey,
+          repository: entry.repository,
+          previousInstanceId: prevInstance,
+          instanceId: nextInstance,
+          reason: 'host_restarted',
+        })
+      }
+    }
+    entry.instanceId = nextInstance
+    entry.remoteWrites = Boolean(view.remoteWrites)
+    entry.githubAccount =
+      typeof view.githubAccount === 'string' ? view.githubAccount : (entry.config.github?.account ?? null)
+    const tickets = Array.isArray(view.tickets) ? (view.tickets as Array<Record<string, unknown>>) : []
+    entry.runningTickets = tickets.filter((t) => t.status === 'running' || t.status === 'queued').length
+    entry.activeInitiatives = Array.isArray(view.activeInitiatives) ? view.activeInitiatives.length : 0
+    entry.attentionCount = tickets.filter((t) => Boolean(t.question)).length
+    entry.faultCount = Array.isArray(view.faults) ? view.faults.length : 0
+  }
+
+  private applyLegacyView(entry: RepoEntry, view: Record<string, unknown>) {
+    entry.instanceId = null
+    entry.remoteWrites = Boolean(view.remoteWrites)
+    const tickets = Array.isArray(view.tickets) ? (view.tickets as Array<Record<string, unknown>>) : []
+    entry.runningTickets = tickets.filter((t) => t.status === 'running' || t.status === 'queued').length
+    entry.activeInitiatives = 0
+    entry.attentionCount = tickets.filter((t) => Boolean(t.question)).length
+    entry.faultCount = Array.isArray(view.faults) ? view.faults.length : 0
+  }
+
+  private async fetchLegacyView(entry: RepoEntry, endpoint: Endpoint): Promise<Record<string, unknown>> {
+    const [chatView, statusView] = await Promise.all([
+      invoke(endpoint, 'chat-view', {}),
+      invoke(endpoint, 'status', {}),
+    ])
+    const chatTickets = Array.isArray(chatView.tickets) ? chatView.tickets : []
+    const statusTickets = Array.isArray(statusView.tickets) ? statusView.tickets : []
+    const statusMap = new Map<string, Record<string, unknown>>(
+      statusTickets.map((t: Record<string, unknown>) => [String(t.id), t]),
+    )
+    const secrets = [process.env[entry.config.modelKeyEnv] ?? ''].filter(Boolean)
+    const faults = Array.isArray(chatView.faults)
+      ? chatView.faults.map((f: Record<string, unknown>) => ({
+          owner: String(f.owner ?? ''),
+          message: sanitizeSummary(String(f.message ?? ''), secrets),
+        }))
+      : []
+
+    const tickets = chatTickets.map((t: Record<string, unknown>) => {
+      const id = String(t.id)
+      const st = statusMap.get(id)
+      return {
+        id,
+        title: String(t.title ?? st?.title ?? id),
+        status: String(t.status ?? st?.status ?? 'queued'),
+        stage: { stage: 'working' },
+        canRetry: false,
+        ...(t.pauseCause ? { pauseCause: t.pauseCause } : {}),
+        ...(t.attention ? { attention: t.attention } : {}),
+        ...(t.question ? { question: t.question } : {}),
+        initiativeId: null,
+        deniedTargets: [],
+        tests: [],
+        pulls: [],
+        deliveries: [],
+        tokens: 0,
+      }
+    })
+
+    return {
+      version: 1,
+      legacy: true,
+      capabilities: { ...LEGACY_CAPABILITIES },
+      stream: String(chatView.stream ?? ''),
+      repo: entry.repository,
+      instanceId: null,
+      remoteWrites: Boolean(statusView.remoteWrites),
+      githubAccount: entry.config.github?.account ?? null,
+      slots: {
+        worker: { occupied: Number(statusView.occupied ?? 0), limit: 4, standardLimit: 3 },
+        design: { active: 0, limit: 2 },
+      },
+      tokens: {
+        main: Number(statusView.mainTokens ?? 0),
+        worker: 0,
+        design: 0,
+      },
+      models: { main: null, worker: null, design: null },
+      tickets,
+      activeInitiatives: [],
+      latestActivitySeq: 0,
+      latestChatSeq: Number(chatView.latest ?? 0),
+      faults,
+      deniedTargets: [],
+    }
+  }
+
+  async activate(repoKey: string): Promise<RepoSummary> {
+    const entry = this.requireEntry(repoKey)
+    if (entry.activating) return entry.activating
+
+    entry.activating = (async () => {
+      entry.state = 'starting'
+      entry.lastError = undefined
+      this.emitRepoState(entry)
+      try {
+        const endpoint = await connectOrStartHost(
+          entry.config,
+          entry.configFile,
+          this.options.launchOptions,
+        )
+        await this.attachEndpoint(entry, endpoint)
+        this.emitRepoState(entry)
+        return this.toSummary(entry)
+      } catch (err) {
+        entry.endpoint = undefined
+        entry.state = 'error'
+        entry.lastError = sanitizeMessage(err, entry.config)
+        this.emitRepoState(entry)
+        throw new GatewayError(503, 'HOST_UNAVAILABLE', entry.lastError)
+      } finally {
+        entry.activating = undefined
+      }
+    })()
+
+    return entry.activating
+  }
+
+  private async ensureEndpoint(entry: RepoEntry, autoStart = false): Promise<Endpoint> {
+    if (entry.state === 'stopped') {
+      if (autoStart) {
+        await this.activate(entry.repoKey)
+        if (entry.endpoint) return entry.endpoint
+      }
+      throw new GatewayError(503, 'HOST_UNAVAILABLE', `Host for "${entry.repository}" is stopped`)
+    }
+    if (entry.state === 'starting') {
+      if (entry.activating) {
+        await entry.activating
+        if (entry.endpoint) return entry.endpoint
+      }
+      throw new GatewayError(503, 'HOST_UNAVAILABLE', `Host for "${entry.repository}" is starting`)
+    }
+    if (entry.endpoint) return entry.endpoint
+    // If previously in error, probe whether host recovered before rejecting
+    const dir = instanceDir(entry.config)
+    const found = await connect(dir, entry.repository)
+    if (found) {
+      await this.attachEndpoint(entry, found)
+      this.emitRepoState(entry)
+      return found
+    }
+    throw new GatewayError(
+      503,
+      'HOST_UNAVAILABLE',
+      entry.lastError ?? `Host for "${entry.repository}" is unavailable`,
+    )
+  }
+
+  async command(
+    repoKey: string,
+    action: string,
+    body: Record<string, unknown> = {},
+    options: { notifyAfter?: boolean; autoStart?: boolean } = {},
+  ): Promise<Record<string, unknown>> {
+    const entry = this.requireEntry(repoKey)
+    if (entry.legacy && WORKBENCH_ONLY_ACTIONS.has(action)) {
+      if (action === 'workbench-view') {
+        const endpoint = await this.ensureEndpoint(entry, options.autoStart)
+        try {
+          const view = await this.fetchLegacyView(entry, endpoint)
+          this.applyLegacyView(entry, view)
+          return view
+        } catch (err) {
+          return this.handleInvokeFailure(entry, action, err)
+        }
+      }
+      throw new GatewayError(422, 'LEGACY_HOST', 'Connected host does not support Phase A workbench commands')
+    }
+
+    const endpoint = await this.ensureEndpoint(entry, options.autoStart)
+    try {
+      const result = (await invoke(endpoint, action, body)) as Record<string, unknown>
+      if (action === 'workbench-view') {
+        this.applyWorkbenchView(entry, result)
+        return {
+          ...result,
+          legacy: false,
+          capabilities: { ...FULL_CAPABILITIES },
+        }
+      }
+      if (options.notifyAfter) {
+        void this.pollRepo(entry).catch(() => {})
+      }
+      return result
+    } catch (err) {
+      return this.handleInvokeFailure(entry, action, err)
+    }
+  }
+
+  private async handleInvokeFailure(
+    entry: RepoEntry,
+    action: string,
+    err: unknown,
+  ): Promise<never> {
+    if (err instanceof HostRejection) {
+      if (isUnknownHostCommand(err.message) && WORKBENCH_ONLY_ACTIONS.has(action)) {
+        entry.state = 'legacy'
+        entry.legacy = true
+        entry.capabilities = { ...LEGACY_CAPABILITIES }
+        entry.legacyReason = 'Host does not support Phase A workbench commands'
+        this.emitRepoState(entry)
+        throw new GatewayError(422, 'LEGACY_HOST', entry.legacyReason)
+      }
+      throw mapHostRejection(sanitizeMessage(err, entry.config))
+    }
+
+    entry.endpoint = undefined
+    entry.state = 'error'
+    entry.lastError = sanitizeMessage(err, entry.config)
+    this.emitRepoState(entry)
+    throw new GatewayError(503, 'HOST_UNAVAILABLE', entry.lastError)
+  }
+
+  subscribe(client: SseClientState): () => void {
+    this.clients.set(client.id, client)
+    client.send('repos.snapshot', this.listRepos())
+    this.ensurePolling()
+    void this.pollAll(true).catch(() => {})
+
+    return () => {
+      this.clients.delete(client.id)
+      if (this.clients.size === 0 && this.pollTimer) {
+        clearInterval(this.pollTimer)
+        this.pollTimer = undefined
+      }
+    }
+  }
+
+  private ensurePolling() {
+    if (this.closed || this.pollTimer || this.clients.size === 0) return
+    const activeMs = this.options.activePollMs ?? 300
+    this.pollTimer = setInterval(() => {
+      void this.pollAll(false).catch(() => {})
+    }, activeMs)
+  }
+
+  private isFocused(repoKey: string): boolean {
+    for (const client of this.clients.values()) {
+      if (client.focusRepoKey === repoKey) return true
+    }
+    return false
+  }
+
+  private async pollAll(force: boolean): Promise<void> {
+    if (this.closed || this.clients.size === 0) return
+    const now = Date.now()
+    const activeMs = this.options.activePollMs ?? 300
+    const idleMs = this.options.idlePollMs ?? 1500
+
+    await Promise.all(
+      this.orderedKeys.map(async (repoKey) => {
+        const entry = this.entries.get(repoKey)!
+        if (entry.state !== 'connected' && entry.state !== 'legacy') return
+        const interval = this.isFocused(repoKey) ? activeMs : idleMs
+        if (!force && now - entry.lastPolledAt < interval - 20) return
+        await this.pollRepo(entry)
+      }),
+    )
+  }
+
+  async pollRepo(entry: RepoEntry): Promise<void> {
+    if (this.closed || this.clients.size === 0) return
+    if (entry.polling) return entry.polling
+
+    entry.polling = (async () => {
+      entry.lastPolledAt = Date.now()
+      if (!entry.endpoint) return
+
+      try {
+        if (entry.legacy) {
+          const view = await this.fetchLegacyView(entry, entry.endpoint)
+          this.applyLegacyView(entry, view)
+          const digest = JSON.stringify(view)
+          const latestChat = Number(view.latestChatSeq ?? 0)
+          let minChatAfter = Infinity
+          for (const client of this.clients.values()) {
+            const cAfter = client.afterChat.get(entry.repoKey) ?? 0
+            if (latestChat > cAfter && cAfter < minChatAfter) minChatAfter = cAfter
+          }
+          let chatItems: Array<Record<string, unknown>> = []
+          if (minChatAfter < Infinity) {
+            chatItems = (await invoke(entry.endpoint, 'chat-events', {
+              after: minChatAfter,
+            })) as Array<Record<string, unknown>>
+          }
+          for (const client of this.clients.values()) {
+            if (client.lastViewDigest.get(entry.repoKey) !== digest) {
+              client.lastViewDigest.set(entry.repoKey, digest)
+              client.send('workbench.update', {
+                repoKey: entry.repoKey,
+                repository: entry.repository,
+                view,
+              })
+            }
+            const cAfter = client.afterChat.get(entry.repoKey) ?? 0
+            const delta = chatItems.filter((item) => Number(item.seq) > cAfter)
+            if (delta.length > 0) {
+              const latest = Number(delta.at(-1)!.seq)
+              client.afterChat.set(entry.repoKey, latest)
+              client.send('chat.events', {
+                repoKey: entry.repoKey,
+                repository: entry.repository,
+                stream: String(view.stream ?? ''),
+                latest,
+                items: delta,
+              })
+            }
+          }
+          return
+        }
+
+        const rawView = (await invoke(entry.endpoint, 'workbench-view', {})) as Record<string, unknown>
+        this.applyWorkbenchView(entry, rawView)
+        const view = {
+          ...rawView,
+          legacy: false,
+          capabilities: { ...FULL_CAPABILITIES },
+        }
+        const digest = JSON.stringify(view)
+        const latestAct = Number(view.latestActivitySeq ?? 0)
+        const latestChat = Number(view.latestChatSeq ?? 0)
+
+        let minActAfter = Infinity
+        let minChatAfter = Infinity
+        for (const client of this.clients.values()) {
+          const aAfter = client.afterSeq.get(entry.repoKey) ?? 0
+          if (latestAct > aAfter && aAfter < minActAfter) minActAfter = aAfter
+          const cAfter = client.afterChat.get(entry.repoKey) ?? 0
+          if (latestChat > cAfter && cAfter < minChatAfter) minChatAfter = cAfter
+        }
+
+        let activityItems: Array<Record<string, unknown>> = []
+        if (minActAfter < Infinity) {
+          const actRes = (await invoke(entry.endpoint, 'workbench-activity', {
+            afterSeq: minActAfter,
+            limit: 200,
+          })) as { items?: Array<Record<string, unknown>> }
+          activityItems = Array.isArray(actRes.items) ? actRes.items : []
+        }
+
+        let chatItems: Array<Record<string, unknown>> = []
+        if (minChatAfter < Infinity) {
+          const chatRes = await invoke(entry.endpoint, 'chat-events', { after: minChatAfter })
+          chatItems = Array.isArray(chatRes) ? (chatRes as Array<Record<string, unknown>>) : []
+        }
+
+        for (const client of this.clients.values()) {
+          if (client.lastViewDigest.get(entry.repoKey) !== digest) {
+            client.lastViewDigest.set(entry.repoKey, digest)
+            client.send('workbench.update', {
+              repoKey: entry.repoKey,
+              repository: entry.repository,
+              view,
+            })
+          }
+          const aAfter = client.afterSeq.get(entry.repoKey) ?? 0
+          const actDelta = activityItems.filter((item) => Number(item.seq) > aAfter)
+          if (actDelta.length > 0) {
+            const batchLatest = Number(actDelta.at(-1)!.seq)
+            client.afterSeq.set(entry.repoKey, batchLatest)
+            client.send(
+              'activity.batch',
+              {
+                repoKey: entry.repoKey,
+                repository: entry.repository,
+                instanceId: entry.instanceId,
+                latestSeq: latestAct,
+                items: actDelta,
+              },
+              `${entry.repoKey}:${batchLatest}`,
+            )
+          }
+          const cAfter = client.afterChat.get(entry.repoKey) ?? 0
+          const chatDelta = chatItems.filter((item) => Number(item.seq) > cAfter)
+          if (chatDelta.length > 0) {
+            const batchLatest = Number(chatDelta.at(-1)!.seq)
+            client.afterChat.set(entry.repoKey, batchLatest)
+            client.send('chat.events', {
+              repoKey: entry.repoKey,
+              repository: entry.repository,
+              stream: String(view.stream ?? ''),
+              latest: batchLatest,
+              items: chatDelta,
+            })
+          }
+        }
+      } catch (err) {
+        if (err instanceof HostRejection && isUnknownHostCommand(err.message)) {
+          entry.state = 'legacy'
+          entry.legacy = true
+          entry.capabilities = { ...LEGACY_CAPABILITIES }
+          entry.legacyReason = 'Host does not support Phase A workbench commands'
+          this.emitRepoState(entry)
+          return
+        }
+        entry.endpoint = undefined
+        entry.state = 'error'
+        entry.lastError = sanitizeMessage(err, entry.config)
+        this.emitRepoState(entry)
+      } finally {
+        entry.polling = undefined
+      }
+    })()
+
+    return entry.polling
+  }
+
+  close() {
+    this.closed = true
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer)
+      this.pollTimer = undefined
+    }
+    this.clients.clear()
+  }
+}
