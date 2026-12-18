@@ -51,7 +51,7 @@
   - `FR-007` (single-entry `reply` Q&A vs `initiative` vs fast `accept` / `clarify`): `src/codex/tools.ts`, `src/domain.ts`, `src/host/tools.ts` (`AC-005`)
   - `FR-008` (per-initiative `design` thread + 2-concurrency queue independent from 3+1 Worker slots): `src/host/runtime.ts`, `src/host/initiatives.ts` (`AC-005`)
   - `FR-009` (read-only repo tools + `docs/initiatives/{slug}/*.md` restricted writes + zero Git/source change): `src/host/initiative-fs.ts`, `src/host/tools.ts` (`AC-006`)
-  - `FR-010` (initiative doc panel, SHA-256 approval, preview & spawn tickets, 3-way `trace`, archive): `src/host/initiatives.ts`, `src/host/runtime.ts`, `web/src/components/InitiativePanel.tsx` (`AC-007`)
+  - `FR-010` (initiative doc panel, SHA-256 approval, preview & spawn tickets, 3-way `trace`, archive): `src/host/initiatives.ts`, `src/host/runtime.ts`, `web/src/components/DocumentsPanel.tsx` (`AC-007`)
   - `FR-011` (CLI compatibility + `cli web` subcommand): `src/cli.ts`, `src/host/launch.ts` (`AC-010`)
 - **Business Rules (`BR-001` ~ `BR-008`)**:
   - `BR-001` (explicit active-repo binding & `repository` mismatch rejection): `src/web/gateway.ts`, `src/host/runtime.ts` (`AC-001`)
@@ -84,9 +84,9 @@
   - `AI-005` (Main/Design/Worker per-role token & model observability + isolation): `src/host/supervision.ts`, `src/host/runtime.ts` (`AC-003`, `AC-005`, `AC-006`)
 - **Security (`SEC-001` ~ `SEC-006`)**:
   - `SEC-001` (Host/Origin/Sec-Fetch-Site/Cookie/CSRF, CSP, single-use token, zero Bearer in browser): `src/web/auth.ts`, `src/web/gateway.ts` (`AC-001`, `AC-008`)
-  - `SEC-002` (permanent active repo bar, write-auth highlight, `grant` repository confirmation): `web/src/components/TopBar.tsx`, `web/src/components/ControlPanel.tsx` (`AC-004`)
+  - `SEC-002` (permanent active repo bar, write-auth highlight, `grant` repository confirmation): `web/src/components/Topbar.tsx`, `web/src/components/ControlPanel.tsx` (`AC-004`)
   - `SEC-003` (isolated `designTransport` zero `GH_TOKEN`/`GITHUB_TOKEN`/`GH_CONFIG_DIR`/personal `~/.codex`): `src/host/runtime.ts`, `src/codex/session.ts` (`AC-006`)
-  - `SEC-004` (secret redaction + ANSI sanitization + `DOMPurify` Markdown sanitization): `src/host/supervision.ts`, `src/host/activity.ts`, `web/src/components/InitiativePanel.tsx` (`AC-002`, `AC-008`)
+  - `SEC-004` (secret redaction + ANSI sanitization + `DOMPurify` Markdown sanitization): `src/host/supervision.ts`, `src/host/activity.ts`, `web/src/components/DocumentsPanel.tsx` (`AC-002`, `AC-008`)
   - `SEC-005` (`binding.json` & `repos/*.json` `lstatSync`/UID/`0o022` enforcement): `src/host/config.ts` (`AC-001`)
   - `SEC-006` (human approval SHA-256 gate + `409 APPROVAL_STALE` blocking unauthorized spawn): `src/host/initiatives.ts`, `src/host/runtime.ts` (`AC-007`)
 - **Non-Functional & Observability (`NFR-001` ~ `NFR-004`, `OBS-001` ~ `OBS-002`)**:
