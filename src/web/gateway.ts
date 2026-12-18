@@ -344,6 +344,7 @@ export async function createWebGateway(options: WebGatewayOptions = {}): Promise
             afterSeq,
             afterChat,
             lastViewDigest: new Map(),
+            lastInitiativesDigest: new Map(),
             send: sendSse,
           }
 
@@ -436,9 +437,33 @@ export async function createWebGateway(options: WebGatewayOptions = {}): Promise
         }
 
         if (req.method === 'GET' && rest === 'trace') {
-          const trigger = urlObj.searchParams.get('trigger') ?? ''
-          if (!trigger) throw new GatewayError(400, 'BAD_REQUEST', 'Missing trigger query parameter')
-          const result = await pool.command(repoKey, 'trace', { trigger })
+          const keys = (['trigger', 'ticket', 'initiative'] as const).filter((k) => urlObj.searchParams.has(k))
+          if (keys.length === 0) {
+            throw new GatewayError(400, 'BAD_REQUEST', 'Missing trigger, ticket, or initiative query parameter')
+          }
+          if (keys.length > 1) {
+            throw new GatewayError(400, 'BAD_REQUEST', 'Specify only one of trigger, ticket, or initiative')
+          }
+          const paramKey = keys[0]
+          const paramVal = urlObj.searchParams.get(paramKey)?.trim() ?? ''
+          if (!paramVal) {
+            throw new GatewayError(400, 'BAD_REQUEST', `Missing ${paramKey} query parameter`)
+          }
+          const result = await pool.command(repoKey, 'trace', { [paramKey]: paramVal })
+          sendJson(res, 200, result)
+          return
+        }
+
+        if (req.method === 'GET' && rest === 'initiatives') {
+          const result = await pool.command(repoKey, 'initiatives-list', {})
+          sendJson(res, 200, result)
+          return
+        }
+
+        const initShowMatch = /^initiatives\/([^/]+)$/.exec(rest)
+        if (req.method === 'GET' && initShowMatch) {
+          const initiative = safeDecode(initShowMatch[1])
+          const result = await pool.command(repoKey, 'initiative-show', { initiative })
           sendJson(res, 200, result)
           return
         }
@@ -541,6 +566,70 @@ export async function createWebGateway(options: WebGatewayOptions = {}): Promise
               repoKey,
               'revoke',
               {},
+              { notifyAfter: true, autoStart: true },
+            )
+            sendJson(res, 200, result)
+            return
+          }
+
+          const initActionMatch = /^initiatives\/([^/]+)\/(message|approve|spawn|archive)$/.exec(rest)
+          if (initActionMatch) {
+            const initiative = safeDecode(initActionMatch[1])
+            const op = initActionMatch[2]
+            if (op === 'message') {
+              const result = await pool.command(
+                repoKey,
+                'initiative-message',
+                {
+                  repo: entry.repository,
+                  id: body.id,
+                  initiative,
+                  text: body.text,
+                },
+                { notifyAfter: true, autoStart: true },
+              )
+              sendJson(res, 200, result)
+              return
+            }
+            if (op === 'approve') {
+              const result = await pool.command(
+                repoKey,
+                'initiative-approve',
+                {
+                  repo: entry.repository,
+                  initiative,
+                  docPath: body.docPath,
+                  sha256: body.sha256,
+                  ...(body.approver !== undefined ? { approver: body.approver } : {}),
+                },
+                { notifyAfter: true, autoStart: true },
+              )
+              sendJson(res, 200, result)
+              return
+            }
+            if (op === 'spawn') {
+              const result = await pool.command(
+                repoKey,
+                'initiative-spawn',
+                {
+                  repo: entry.repository,
+                  id: body.id,
+                  initiative,
+                  approvalId: body.approvalId,
+                  tasks: body.tasks,
+                },
+                { notifyAfter: true, autoStart: true },
+              )
+              sendJson(res, 200, result)
+              return
+            }
+            const result = await pool.command(
+              repoKey,
+              'initiative-archive',
+              {
+                repo: entry.repository,
+                initiative,
+              },
               { notifyAfter: true, autoStart: true },
             )
             sendJson(res, 200, result)

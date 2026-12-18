@@ -18,6 +18,7 @@ export interface RepoCapabilities {
   review: boolean
   retry: boolean
   grantCheck: boolean
+  initiatives: boolean
 }
 
 export interface RepoSummary {
@@ -57,6 +58,7 @@ export interface SseClientState {
   afterSeq: Map<string, number>
   afterChat: Map<string, number>
   lastViewDigest: Map<string, string>
+  lastInitiativesDigest: Map<string, string>
   send: (event: string, data: unknown, id?: string) => void
 }
 
@@ -75,6 +77,17 @@ const FULL_CAPABILITIES: RepoCapabilities = {
   review: true,
   retry: true,
   grantCheck: true,
+  initiatives: true,
+}
+
+const PHASE_A_CAPABILITIES: RepoCapabilities = {
+  workbenchView: true,
+  activity: true,
+  changes: true,
+  review: true,
+  retry: true,
+  grantCheck: true,
+  initiatives: false,
 }
 
 const LEGACY_CAPABILITIES: RepoCapabilities = {
@@ -84,6 +97,7 @@ const LEGACY_CAPABILITIES: RepoCapabilities = {
   review: false,
   retry: false,
   grantCheck: false,
+  initiatives: false,
 }
 
 const WORKBENCH_ONLY_ACTIONS = new Set([
@@ -93,6 +107,15 @@ const WORKBENCH_ONLY_ACTIONS = new Set([
   'review-submit',
   'retry',
   'grant-check',
+])
+
+const INITIATIVE_ACTIONS = new Set([
+  'initiatives-list',
+  'initiative-show',
+  'initiative-message',
+  'initiative-approve',
+  'initiative-spawn',
+  'initiative-archive',
 ])
 
 interface RepoEntry {
@@ -124,15 +147,34 @@ function isUnknownHostCommand(message: string): boolean {
 }
 
 function mapHostRejection(message: string): GatewayError {
+  if (/DOC_HASH_MISMATCH/i.test(message)) {
+    const match = /current\s+([a-f0-9]{64})/i.exec(message)
+    return new GatewayError(
+      409,
+      'DOC_HASH_MISMATCH',
+      message,
+      match ? { currentSha256: match[1] } : undefined,
+    )
+  }
+  if (/APPROVAL_REQUIRED/i.test(message)) return new GatewayError(409, 'APPROVAL_REQUIRED', message)
+  if (/APPROVAL_STALE/i.test(message)) return new GatewayError(409, 'APPROVAL_STALE', message)
+  if (/INITIATIVE_ARCHIVED|archived initiative/i.test(message)) {
+    return new GatewayError(409, 'INITIATIVE_ARCHIVED', message)
+  }
+  if (/IDEMPOTENCY_CONFLICT|idempotency key conflict|同一发送标识|发送标识对应的消息不同/i.test(message)) {
+    return new GatewayError(409, 'IDEMPOTENCY_CONFLICT', message)
+  }
+  if (/unknown initiative/i.test(message)) return new GatewayError(404, 'INITIATIVE_NOT_FOUND', message)
+  if (/document not found|ENOENT/i.test(message)) return new GatewayError(404, 'DOC_NOT_FOUND', message)
+  if (/illegal initiative stage transition|unknown initiative stage|non-execution initiative stages|INVALID_STAGE/i.test(message)) {
+    return new GatewayError(400, 'INVALID_STAGE', message)
+  }
   if (/ticket ended/i.test(message)) return new GatewayError(400, 'TICKET_ENDED', message)
   if (/unknown ticket/i.test(message)) return new GatewayError(404, 'TICKET_NOT_FOUND', message)
   if (/reconciling recovery|host_recovery/i.test(message)) {
     return new GatewayError(409, 'RECOVERY_IN_PROGRESS', message)
   }
   if (/not eligible for retry/i.test(message)) return new GatewayError(400, 'NOT_RETRYABLE', message)
-  if (/idempotency key conflict|同一发送标识|发送标识对应的消息不同/i.test(message)) {
-    return new GatewayError(409, 'IDEMPOTENCY_CONFLICT', message)
-  }
   if (/repository mismatch|does not match bound host/i.test(message)) {
     return new GatewayError(400, 'REPO_MISMATCH', message)
   }
@@ -285,7 +327,15 @@ export class RepoPool {
       this.applyWorkbenchView(entry, view)
       entry.state = 'connected'
       entry.legacy = false
-      entry.capabilities = { ...FULL_CAPABILITIES }
+      let supportsInitiatives = true
+      try {
+        await invoke(endpoint, 'initiatives-list', {})
+      } catch (probeErr) {
+        if (probeErr instanceof HostRejection && isUnknownHostCommand(probeErr.message)) {
+          supportsInitiatives = false
+        }
+      }
+      entry.capabilities = supportsInitiatives ? { ...FULL_CAPABILITIES } : { ...PHASE_A_CAPABILITIES }
       entry.lastError = undefined
       entry.legacyReason = undefined
     } catch (err) {
@@ -490,6 +540,9 @@ export class RepoPool {
     }
 
     const endpoint = await this.ensureEndpoint(entry, options.autoStart)
+    if (!entry.capabilities.initiatives && INITIATIVE_ACTIONS.has(action)) {
+      throw new GatewayError(422, 'LEGACY_HOST', 'Connected host does not support Phase B initiative commands')
+    }
     try {
       const result = (await invoke(endpoint, action, body)) as Record<string, unknown>
       if (action === 'workbench-view') {
@@ -497,7 +550,7 @@ export class RepoPool {
         return {
           ...result,
           legacy: false,
-          capabilities: { ...FULL_CAPABILITIES },
+          capabilities: { ...entry.capabilities },
         }
       }
       if (options.notifyAfter) {
@@ -516,6 +569,11 @@ export class RepoPool {
     retryArgs?: { body: Record<string, unknown>; options: { notifyAfter?: boolean; autoStart?: boolean } },
   ): Promise<Record<string, unknown>> {
     if (err instanceof HostRejection) {
+      if (isUnknownHostCommand(err.message) && INITIATIVE_ACTIONS.has(action)) {
+        entry.capabilities = { ...entry.capabilities, initiatives: false }
+        this.emitRepoState(entry)
+        throw new GatewayError(422, 'LEGACY_HOST', 'Connected host does not support Phase B initiative commands')
+      }
       if (isUnknownHostCommand(err.message) && WORKBENCH_ONLY_ACTIONS.has(action)) {
         entry.state = 'legacy'
         entry.legacy = true
@@ -534,13 +592,16 @@ export class RepoPool {
       await this.attachEndpoint(entry, recovered)
       this.emitRepoState(entry)
       if (retryArgs) {
+        if (!entry.capabilities.initiatives && INITIATIVE_ACTIONS.has(action)) {
+          throw new GatewayError(422, 'LEGACY_HOST', 'Connected host does not support Phase B initiative commands')
+        }
         const result = (await invoke(recovered, action, retryArgs.body)) as Record<string, unknown>
         if (action === 'workbench-view') {
           this.applyWorkbenchView(entry, result)
           return {
             ...result,
             legacy: false,
-            capabilities: { ...FULL_CAPABILITIES },
+            capabilities: { ...entry.capabilities },
           }
         }
         if (retryArgs.options.notifyAfter) {
@@ -671,9 +732,11 @@ export class RepoPool {
         const view = {
           ...rawView,
           legacy: false,
-          capabilities: { ...FULL_CAPABILITIES },
+          capabilities: { ...entry.capabilities },
         }
         const digest = JSON.stringify(view)
+        const initiativesList = Array.isArray(rawView.activeInitiatives) ? rawView.activeInitiatives : []
+        const initiativesDigest = JSON.stringify(initiativesList)
         const latestAct = Number(view.latestActivitySeq ?? 0)
         const latestChat = Number(view.latestChatSeq ?? 0)
 
@@ -708,6 +771,17 @@ export class RepoPool {
               repoKey: entry.repoKey,
               repository: entry.repository,
               view,
+            })
+          }
+          if (
+            entry.capabilities.initiatives &&
+            client.lastInitiativesDigest.get(entry.repoKey) !== initiativesDigest
+          ) {
+            client.lastInitiativesDigest.set(entry.repoKey, initiativesDigest)
+            client.send('initiative.update', {
+              repoKey: entry.repoKey,
+              repository: entry.repository,
+              initiatives: initiativesList,
             })
           }
           const aAfter = client.afterSeq.get(entry.repoKey) ?? 0
