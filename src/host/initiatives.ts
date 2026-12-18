@@ -1,0 +1,539 @@
+import { randomUUID } from 'node:crypto'
+import type { DatabaseSync } from 'node:sqlite'
+
+export const INITIATIVE_STAGES = [
+  'discovery',
+  'intent',
+  'spec',
+  'plan',
+  'awaiting_approval',
+  'executing',
+  'completed',
+  'archived',
+] as const
+
+export type InitiativeStage = (typeof INITIATIVE_STAGES)[number]
+
+export type InitiativeTurnState =
+  | 'queued'
+  | 'prepared'
+  | 'active'
+  | 'retry'
+  | 'completed'
+  | 'failed'
+  | 'interrupted'
+
+export interface InitiativeRecord {
+  id: string
+  title: string
+  slug: string
+  stage: InitiativeStage
+  threadId: string | null
+  model: string | null
+  requestedModel: string | null
+  createdAt: number
+  updatedAt: number
+  archivedAt: number | null
+}
+
+export interface InitiativeApproval {
+  id: string
+  initiativeId: string
+  docPath: string
+  sha256: string
+  approver: string
+  approvedAt: number
+}
+
+export interface InitiativeTicketLink {
+  initiativeId: string
+  ticketId: string
+  approvalId: string
+  taskTitle: string
+  createdAt: number
+}
+
+export interface InitiativeTurn {
+  id: string
+  initiativeId: string
+  triggerId: string | null
+  text: string
+  turn: string | null
+  state: InitiativeTurnState
+  attempt: number
+  due: number
+  payloadHash: string | null
+}
+
+export interface InitiativeSpawnRecord {
+  id: string
+  initiativeId: string
+  payloadHash: string
+  receipt: unknown
+  createdAt: number
+}
+
+const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,62}$/
+const SHA256_RE = /^[a-f0-9]{64}$/i
+
+const ALLOWED_TRANSITIONS: Record<InitiativeStage, ReadonlySet<InitiativeStage>> = {
+  discovery: new Set(['discovery', 'intent', 'spec', 'plan', 'awaiting_approval', 'archived']),
+  intent: new Set(['intent', 'discovery', 'spec', 'plan', 'awaiting_approval', 'archived']),
+  spec: new Set(['spec', 'intent', 'plan', 'awaiting_approval', 'archived']),
+  plan: new Set(['plan', 'intent', 'spec', 'awaiting_approval', 'executing', 'archived']),
+  awaiting_approval: new Set(['awaiting_approval', 'intent', 'spec', 'plan', 'executing', 'archived']),
+  executing: new Set(['executing', 'completed', 'archived']),
+  completed: new Set(['completed', 'archived']),
+  archived: new Set([]),
+}
+
+export function validateSlug(slug: string): string {
+  if (typeof slug !== 'string' || !SLUG_RE.test(slug)) {
+    throw new Error(
+      'Invalid initiative slug: must be 1-63 lowercase alphanumeric or hyphen characters starting with a letter or digit',
+    )
+  }
+  return slug
+}
+
+export function isValidStage(stage: string): stage is InitiativeStage {
+  return (INITIATIVE_STAGES as readonly string[]).includes(stage)
+}
+
+export class InitiativeStore {
+  private readonly db: DatabaseSync
+  private readonly now: () => number
+
+  constructor(db: DatabaseSync, options: { now?: () => number } = {}) {
+    this.db = db
+    this.now = options.now ?? (() => Date.now())
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS host_initiatives(
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        slug TEXT UNIQUE NOT NULL,
+        stage TEXT NOT NULL,
+        threadId TEXT,
+        model TEXT,
+        requestedModel TEXT,
+        createdAt INTEGER NOT NULL,
+        updatedAt INTEGER NOT NULL,
+        archivedAt INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS host_initiative_approvals(
+        id TEXT PRIMARY KEY,
+        initiativeId TEXT NOT NULL,
+        docPath TEXT NOT NULL,
+        sha256 TEXT NOT NULL,
+        approver TEXT NOT NULL,
+        approvedAt INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS host_initiative_approvals_idx
+        ON host_initiative_approvals(initiativeId, docPath, approvedAt DESC);
+      CREATE TABLE IF NOT EXISTS host_initiative_tickets(
+        initiativeId TEXT NOT NULL,
+        ticketId TEXT NOT NULL,
+        approvalId TEXT NOT NULL,
+        taskTitle TEXT NOT NULL,
+        createdAt INTEGER NOT NULL,
+        PRIMARY KEY(initiativeId, ticketId)
+      );
+      CREATE INDEX IF NOT EXISTS host_initiative_tickets_ticket_idx
+        ON host_initiative_tickets(ticketId);
+      CREATE TABLE IF NOT EXISTS host_initiative_turns(
+        id TEXT PRIMARY KEY,
+        initiativeId TEXT NOT NULL,
+        triggerId TEXT,
+        text TEXT NOT NULL,
+        turn TEXT,
+        state TEXT NOT NULL,
+        attempt INTEGER NOT NULL DEFAULT 0,
+        due INTEGER NOT NULL DEFAULT 0,
+        payloadHash TEXT
+      );
+      CREATE INDEX IF NOT EXISTS host_initiative_turns_state_idx
+        ON host_initiative_turns(initiativeId, state, due);
+      CREATE TABLE IF NOT EXISTS host_initiative_spawns(
+        id TEXT PRIMARY KEY,
+        initiativeId TEXT NOT NULL,
+        payloadHash TEXT NOT NULL,
+        receipt TEXT NOT NULL,
+        createdAt INTEGER NOT NULL
+      );
+    `)
+  }
+
+  private mapInitiative(row: Record<string, unknown> | undefined): InitiativeRecord | undefined {
+    if (!row) return undefined
+    return {
+      id: String(row.id),
+      title: String(row.title),
+      slug: String(row.slug),
+      stage: String(row.stage) as InitiativeStage,
+      threadId: row.threadId === null || row.threadId === undefined ? null : String(row.threadId),
+      model: row.model === null || row.model === undefined ? null : String(row.model),
+      requestedModel:
+        row.requestedModel === null || row.requestedModel === undefined ? null : String(row.requestedModel),
+      createdAt: Number(row.createdAt),
+      updatedAt: Number(row.updatedAt),
+      archivedAt: row.archivedAt === null || row.archivedAt === undefined ? null : Number(row.archivedAt),
+    }
+  }
+
+  private mapApproval(row: Record<string, unknown> | undefined): InitiativeApproval | undefined {
+    if (!row) return undefined
+    return {
+      id: String(row.id),
+      initiativeId: String(row.initiativeId),
+      docPath: String(row.docPath),
+      sha256: String(row.sha256),
+      approver: String(row.approver),
+      approvedAt: Number(row.approvedAt),
+    }
+  }
+
+  private mapTurn(row: Record<string, unknown> | undefined): InitiativeTurn | undefined {
+    if (!row) return undefined
+    return {
+      id: String(row.id),
+      initiativeId: String(row.initiativeId),
+      triggerId: row.triggerId === null || row.triggerId === undefined ? null : String(row.triggerId),
+      text: String(row.text),
+      turn: row.turn === null || row.turn === undefined ? null : String(row.turn),
+      state: String(row.state) as InitiativeTurnState,
+      attempt: Number(row.attempt),
+      due: Number(row.due),
+      payloadHash: row.payloadHash === null || row.payloadHash === undefined ? null : String(row.payloadHash),
+    }
+  }
+
+  create(input: {
+    id?: string
+    title: string
+    slug: string
+    stage?: InitiativeStage
+    requestedModel?: string | null
+  }): InitiativeRecord {
+    const title = typeof input.title === 'string' ? input.title.trim() : ''
+    if (!title) throw new Error('Initiative requires a non-empty title')
+    const slug = validateSlug(input.slug)
+    const stage: InitiativeStage = input.stage ?? 'discovery'
+    if (!isValidStage(stage) || stage === 'executing' || stage === 'completed' || stage === 'archived') {
+      throw new Error(`Invalid initial initiative stage: ${String(input.stage)}`)
+    }
+    if (this.db.prepare('SELECT 1 FROM host_initiatives WHERE slug=?').get(slug)) {
+      throw new Error(`Initiative slug already exists: ${slug}`)
+    }
+    const id = input.id?.trim() || randomUUID()
+    if (this.db.prepare('SELECT 1 FROM host_initiatives WHERE id=?').get(id)) {
+      throw new Error(`Initiative ID already exists: ${id}`)
+    }
+    const ts = this.now()
+    this.db
+      .prepare(
+        `INSERT INTO host_initiatives(id, title, slug, stage, threadId, model, requestedModel, createdAt, updatedAt, archivedAt)
+         VALUES(?, ?, ?, ?, NULL, NULL, ?, ?, ?, NULL)`,
+      )
+      .run(id, title, slug, stage, input.requestedModel ?? null, ts, ts)
+    return this.get(id)!
+  }
+
+  get(id: string): InitiativeRecord | undefined {
+    const row = this.db.prepare('SELECT * FROM host_initiatives WHERE id=?').get(id) as
+      | Record<string, unknown>
+      | undefined
+    return this.mapInitiative(row)
+  }
+
+  getBySlug(slug: string): InitiativeRecord | undefined {
+    const row = this.db.prepare('SELECT * FROM host_initiatives WHERE slug=?').get(slug) as
+      | Record<string, unknown>
+      | undefined
+    return this.mapInitiative(row)
+  }
+
+  list(options: { includeArchived?: boolean } = {}): InitiativeRecord[] {
+    const rows = (
+      options.includeArchived === false
+        ? this.db
+            .prepare("SELECT * FROM host_initiatives WHERE stage <> 'archived' ORDER BY updatedAt DESC, rowid DESC")
+            .all()
+        : this.db.prepare('SELECT * FROM host_initiatives ORDER BY updatedAt DESC, rowid DESC').all()
+    ) as Record<string, unknown>[]
+    return rows.map((r) => this.mapInitiative(r)!)
+  }
+
+  updateStage(id: string, nextStage: InitiativeStage): InitiativeRecord {
+    const current = this.get(id)
+    if (!current) throw new Error('Unknown initiative: ' + id)
+    if (!isValidStage(nextStage)) throw new Error('Unknown initiative stage: ' + String(nextStage))
+    if (!ALLOWED_TRANSITIONS[current.stage].has(nextStage)) {
+      throw new Error(`Illegal initiative stage transition: ${current.stage} -> ${nextStage}`)
+    }
+    const ts = this.now()
+    const archivedAt = nextStage === 'archived' ? (current.archivedAt ?? ts) : current.archivedAt
+    this.db
+      .prepare('UPDATE host_initiatives SET stage=?, updatedAt=?, archivedAt=? WHERE id=?')
+      .run(nextStage, ts, archivedAt, id)
+    return this.get(id)!
+  }
+
+  bindThread(
+    id: string,
+    binding: { threadId: string; model?: string | null; requestedModel?: string | null },
+  ): InitiativeRecord {
+    const current = this.get(id)
+    if (!current) throw new Error('Unknown initiative: ' + id)
+    if (current.stage === 'archived') throw new Error('Cannot bind thread to an archived initiative')
+    if (!binding.threadId?.trim()) throw new Error('Thread ID is required')
+    const ts = this.now()
+    this.db
+      .prepare(
+        'UPDATE host_initiatives SET threadId=?, model=?, requestedModel=COALESCE(?, requestedModel), updatedAt=? WHERE id=?',
+      )
+      .run(
+        binding.threadId.trim(),
+        binding.model ?? current.model,
+        binding.requestedModel ?? null,
+        ts,
+        id,
+      )
+    return this.get(id)!
+  }
+
+  archive(id: string): InitiativeRecord {
+    const current = this.get(id)
+    if (!current) throw new Error('Unknown initiative: ' + id)
+    if (current.stage === 'archived') return current
+    return this.updateStage(id, 'archived')
+  }
+
+  recordApproval(input: {
+    id?: string
+    initiativeId: string
+    docPath: string
+    sha256: string
+    approver: string
+  }): InitiativeApproval {
+    const current = this.get(input.initiativeId)
+    if (!current) throw new Error('Unknown initiative: ' + input.initiativeId)
+    if (current.stage === 'archived') throw new Error('Cannot approve documents of an archived initiative')
+    const docPath = input.docPath?.trim()
+    const sha256 = input.sha256?.trim().toLowerCase()
+    const approver = input.approver?.trim()
+    if (!docPath) throw new Error('Approval requires a document path')
+    if (!sha256 || !SHA256_RE.test(sha256)) throw new Error('Approval requires a valid SHA-256 hex digest')
+    if (!approver) throw new Error('Approval requires an approver')
+
+    const id = input.id?.trim() || randomUUID()
+    const ts = this.now()
+    this.db
+      .prepare(
+        'INSERT INTO host_initiative_approvals(id, initiativeId, docPath, sha256, approver, approvedAt) VALUES(?, ?, ?, ?, ?, ?)',
+      )
+      .run(id, input.initiativeId, docPath, sha256, approver, ts)
+    this.db.prepare('UPDATE host_initiatives SET updatedAt=? WHERE id=?').run(ts, input.initiativeId)
+    return this.getApproval(id)!
+  }
+
+  getApproval(approvalId: string): InitiativeApproval | undefined {
+    const row = this.db.prepare('SELECT * FROM host_initiative_approvals WHERE id=?').get(approvalId) as
+      | Record<string, unknown>
+      | undefined
+    return this.mapApproval(row)
+  }
+
+  latestApproval(initiativeId: string, docPath: string): InitiativeApproval | undefined {
+    const row = this.db
+      .prepare(
+        'SELECT * FROM host_initiative_approvals WHERE initiativeId=? AND docPath=? ORDER BY approvedAt DESC, rowid DESC LIMIT 1',
+      )
+      .get(initiativeId, docPath) as Record<string, unknown> | undefined
+    return this.mapApproval(row)
+  }
+
+  listApprovals(initiativeId: string): InitiativeApproval[] {
+    const rows = this.db
+      .prepare('SELECT * FROM host_initiative_approvals WHERE initiativeId=? ORDER BY approvedAt DESC, rowid DESC')
+      .all(initiativeId) as Record<string, unknown>[]
+    return rows.map((r) => this.mapApproval(r)!)
+  }
+
+  linkTicket(input: {
+    initiativeId: string
+    ticketId: string
+    approvalId: string
+    taskTitle: string
+  }): InitiativeTicketLink {
+    const current = this.get(input.initiativeId)
+    if (!current) throw new Error('Unknown initiative: ' + input.initiativeId)
+    const approval = this.getApproval(input.approvalId)
+    if (!approval || approval.initiativeId !== input.initiativeId) {
+      throw new Error('Approval does not belong to this initiative')
+    }
+    const ticketId = input.ticketId?.trim()
+    const taskTitle = input.taskTitle?.trim()
+    if (!ticketId || !taskTitle) throw new Error('Ticket link requires ticketId and taskTitle')
+
+    const existing = this.db
+      .prepare('SELECT * FROM host_initiative_tickets WHERE initiativeId=? AND ticketId=?')
+      .get(input.initiativeId, ticketId) as Record<string, unknown> | undefined
+    if (existing) {
+      if (String(existing.approvalId) !== input.approvalId) {
+        throw new Error(`Conflicting ticket link for ${ticketId}`)
+      }
+      return {
+        initiativeId: String(existing.initiativeId),
+        ticketId: String(existing.ticketId),
+        approvalId: String(existing.approvalId),
+        taskTitle: String(existing.taskTitle),
+        createdAt: Number(existing.createdAt),
+      }
+    }
+
+    const ts = this.now()
+    this.db
+      .prepare(
+        'INSERT INTO host_initiative_tickets(initiativeId, ticketId, approvalId, taskTitle, createdAt) VALUES(?, ?, ?, ?, ?)',
+      )
+      .run(input.initiativeId, ticketId, input.approvalId, taskTitle, ts)
+    return {
+      initiativeId: input.initiativeId,
+      ticketId,
+      approvalId: input.approvalId,
+      taskTitle,
+      createdAt: ts,
+    }
+  }
+
+  listTickets(initiativeId: string): InitiativeTicketLink[] {
+    const rows = this.db
+      .prepare('SELECT * FROM host_initiative_tickets WHERE initiativeId=? ORDER BY createdAt ASC, rowid ASC')
+      .all(initiativeId) as Record<string, unknown>[]
+    return rows.map((r) => ({
+      initiativeId: String(r.initiativeId),
+      ticketId: String(r.ticketId),
+      approvalId: String(r.approvalId),
+      taskTitle: String(r.taskTitle),
+      createdAt: Number(r.createdAt),
+    }))
+  }
+
+  findByTicket(ticketId: string): InitiativeTicketLink[] {
+    const rows = this.db
+      .prepare('SELECT * FROM host_initiative_tickets WHERE ticketId=? ORDER BY createdAt ASC, rowid ASC')
+      .all(ticketId) as Record<string, unknown>[]
+    return rows.map((r) => ({
+      initiativeId: String(r.initiativeId),
+      ticketId: String(r.ticketId),
+      approvalId: String(r.approvalId),
+      taskTitle: String(r.taskTitle),
+      createdAt: Number(r.createdAt),
+    }))
+  }
+
+  enqueueTurn(input: {
+    id?: string
+    initiativeId: string
+    triggerId?: string | null
+    text: string
+    state?: InitiativeTurnState
+    due?: number
+    payloadHash?: string | null
+  }): InitiativeTurn {
+    const current = this.get(input.initiativeId)
+    if (!current) throw new Error('Unknown initiative: ' + input.initiativeId)
+    if (current.stage === 'archived') throw new Error('Cannot queue turns for an archived initiative')
+    if (typeof input.text !== 'string' || !input.text.trim()) {
+      throw new Error('Initiative turn requires non-empty text')
+    }
+    const id = input.id?.trim() || randomUUID()
+    const state: InitiativeTurnState = input.state ?? 'queued'
+    const due = input.due ?? 0
+    this.db
+      .prepare(
+        `INSERT INTO host_initiative_turns(id, initiativeId, triggerId, text, turn, state, attempt, due, payloadHash)
+         VALUES(?, ?, ?, ?, NULL, ?, 0, ?, ?)`,
+      )
+      .run(id, input.initiativeId, input.triggerId ?? null, input.text, state, due, input.payloadHash ?? null)
+    return this.getTurn(id)!
+  }
+
+  getTurn(id: string): InitiativeTurn | undefined {
+    const row = this.db.prepare('SELECT * FROM host_initiative_turns WHERE id=?').get(id) as
+      | Record<string, unknown>
+      | undefined
+    return this.mapTurn(row)
+  }
+
+  listTurns(
+    initiativeId: string,
+    options: { states?: readonly InitiativeTurnState[] } = {},
+  ): InitiativeTurn[] {
+    if (options.states && options.states.length > 0) {
+      const placeholders = options.states.map(() => '?').join(',')
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM host_initiative_turns WHERE initiativeId=? AND state IN (${placeholders}) ORDER BY rowid ASC`,
+        )
+        .all(initiativeId, ...options.states) as Record<string, unknown>[]
+      return rows.map((r) => this.mapTurn(r)!)
+    }
+    const rows = this.db
+      .prepare('SELECT * FROM host_initiative_turns WHERE initiativeId=? ORDER BY rowid ASC')
+      .all(initiativeId) as Record<string, unknown>[]
+    return rows.map((r) => this.mapTurn(r)!)
+  }
+
+  listRunnableTurns(now = this.now()): InitiativeTurn[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM host_initiative_turns WHERE state IN ('queued', 'retry') AND due <= ? ORDER BY due ASC, rowid ASC",
+      )
+      .all(now) as Record<string, unknown>[]
+    return rows.map((r) => this.mapTurn(r)!)
+  }
+
+  updateTurn(
+    id: string,
+    patch: { state?: InitiativeTurnState; turn?: string | null; attempt?: number; due?: number },
+  ): InitiativeTurn {
+    const existing = this.getTurn(id)
+    if (!existing) throw new Error('Unknown initiative turn: ' + id)
+    const nextState = patch.state ?? existing.state
+    const nextTurn = patch.turn !== undefined ? patch.turn : existing.turn
+    const nextAttempt = patch.attempt !== undefined ? patch.attempt : existing.attempt
+    const nextDue = patch.due !== undefined ? patch.due : existing.due
+    this.db
+      .prepare('UPDATE host_initiative_turns SET state=?, turn=?, attempt=?, due=? WHERE id=?')
+      .run(nextState, nextTurn, nextAttempt, nextDue, id)
+    return this.getTurn(id)!
+  }
+
+  getSpawnReceipt(id: string): InitiativeSpawnRecord | undefined {
+    const row = this.db.prepare('SELECT * FROM host_initiative_spawns WHERE id=?').get(id) as
+      | Record<string, unknown>
+      | undefined
+    if (!row) return undefined
+    return {
+      id: String(row.id),
+      initiativeId: String(row.initiativeId),
+      payloadHash: String(row.payloadHash),
+      receipt: JSON.parse(String(row.receipt)),
+      createdAt: Number(row.createdAt),
+    }
+  }
+
+  saveSpawnReceipt(input: {
+    id: string
+    initiativeId: string
+    payloadHash: string
+    receipt: unknown
+  }): void {
+    this.db
+      .prepare(
+        'INSERT INTO host_initiative_spawns(id, initiativeId, payloadHash, receipt, createdAt) VALUES(?, ?, ?, ?, ?)',
+      )
+      .run(input.id, input.initiativeId, input.payloadHash, JSON.stringify(input.receipt), this.now())
+  }
+}

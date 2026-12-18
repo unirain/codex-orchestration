@@ -9,6 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { discoverBindings, instanceDir, loadConfig } from '../src/host/config.ts'
 import { Host } from '../src/host/runtime.ts'
+import { formatVersion } from '../src/host/storage.ts'
 import { privateDir, serve } from '../src/host/server.ts'
 import { prepareTicket } from '../src/executor/workspace.ts'
 import { terminalTrigger } from '../src/domain.ts'
@@ -331,7 +332,7 @@ test('AC-002 & AC-008: SSE <1s live stream, 200 rapid events, 50/4KiB caps, reda
   await fetch(gw.url + '/api/v1/repos/org__e2e-stream/workbench', { headers: { cookie } })
   await waitForPattern(/event: instance\.reset/, 1500)
   assert.ok(host2.domain.store.tickets.get(ticketId))
-  assert.equal(host2.domain.db.prepare('PRAGMA user_version').get()!.user_version, 3)
+  assert.equal(host2.domain.db.prepare('PRAGMA user_version').get()!.user_version, formatVersion)
 })
 
 test('AC-003 & AC-008: Diff inspection via Gateway, 64/256 KiB caps, batch review-submit, conflict/pause/ended guards', async (t) => {
@@ -641,7 +642,7 @@ test('AC-004 & AC-010: control loop, Gateway restart reconnect, and CLI piped JS
   const revokeCli = await cliRun(['revoke'])
   assert.equal(revokeCli.remoteWrites, false)
 
-  assert.equal(h.domain.db.prepare('PRAGMA user_version').get()!.user_version, 3)
+  assert.equal(h.domain.db.prepare('PRAGMA user_version').get()!.user_version, formatVersion)
 
   // Verify CLI stop exits 0
   const { stdout: stopOut } = await execFileAsync(process.execPath, [cliPath, '--config', cfgFile, 'stop'], { env })
