@@ -1,17 +1,28 @@
 import React from 'react'
-import type { ConfigWarning, RepoSummary, WorkbenchFault, WorkbenchTicket } from '../types.ts'
+import type {
+  ConfigWarning,
+  InitiativeListItem,
+  RepoSummary,
+  WorkbenchFault,
+  WorkbenchTicket,
+} from '../types.ts'
 
 export interface SidebarProps {
   open: boolean
   repos: RepoSummary[]
   activeRepoKey: string | null
+  canUseInitiatives: boolean
+  initiatives: InitiativeListItem[]
+  activeInitiativeId: string | null
   tickets: WorkbenchTicket[]
   activeTicketId: string | null
+  activeTab: 'doc' | 'diff' | 'ctrl'
   faults: WorkbenchFault[]
   configWarnings: ConfigWarning[]
   configWarningsOpen: boolean
   reviewDraftCounts: Record<string, number>
   onSelectRepo: (repoKey: string) => void
+  onSelectInitiative: (initiativeId: string) => void
   onSelectTicket: (ticketId: string) => void
   onToggleConfigWarnings: () => void
   onCloseMobile?: () => void
@@ -32,17 +43,29 @@ function ticketDot(t: WorkbenchTicket): string {
   return 'dim'
 }
 
+function initiativeDot(init: InitiativeListItem): string {
+  if (init.stage === 'archived') return 'dim'
+  if (init.stage === 'executing' || init.stage === 'completed') return 'green'
+  if (init.pendingApproval || init.stage === 'awaiting_approval') return 'amber'
+  return 'accent'
+}
+
 export const Sidebar: React.FC<SidebarProps> = React.memo(function Sidebar({
   open,
   repos,
   activeRepoKey,
+  canUseInitiatives,
+  initiatives,
+  activeInitiativeId,
   tickets,
   activeTicketId,
+  activeTab,
   faults,
   configWarnings,
   configWarningsOpen,
   reviewDraftCounts,
   onSelectRepo,
+  onSelectInitiative,
   onSelectTicket,
   onToggleConfigWarnings,
 }) {
@@ -103,6 +126,55 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(function Sidebar({
           </div>
         )}
 
+        {canUseInitiatives && (
+          <div data-testid="initiative-list">
+            <div className="sec-title">
+              <span>主题</span>
+              <span>{initiatives.length}</span>
+            </div>
+            {initiatives.length === 0 ? (
+              <div style={{ padding: '4px 10px', fontSize: 12, color: 'var(--text-3)' }}>
+                暂无活跃主题
+              </div>
+            ) : (
+              initiatives.map((init) => {
+                const active = activeTab === 'doc' && init.id === activeInitiativeId
+                const isExploring = ['discovery', 'intent', 'spec', 'plan'].includes(init.stage)
+                return (
+                  <button
+                    type="button"
+                    key={init.id}
+                    className={`nav-row ${active ? 'active' : ''}`}
+                    onClick={() => onSelectInitiative(init.id)}
+                    title={`${init.title} (${init.slug} · ${init.stage})`}
+                    data-testid={`initiative-nav-${init.id}`}
+                  >
+                    <span className="nav-label">
+                      {isExploring ? (
+                        <span className="spin" />
+                      ) : (
+                        <span className={`dot ${initiativeDot(init)}`} />
+                      )}
+                      <span>{init.title}</span>
+                    </span>
+                    <span className="nav-meta">
+                      {init.stage === 'archived' ? (
+                        <span className="count-pill">归档</span>
+                      ) : init.pendingApproval || init.stage === 'awaiting_approval' ? (
+                        <span className="count-pill accent">待批</span>
+                      ) : init.ticketCount > 0 ? (
+                        <span className="mono">{init.ticketCount}单</span>
+                      ) : (
+                        <span className="mono">{init.stage}</span>
+                      )}
+                    </span>
+                  </button>
+                )
+              })
+            )}
+          </div>
+        )}
+
         <div data-testid="ticket-list">
           <div className="sec-title">
             <span>工单</span>
@@ -114,7 +186,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(function Sidebar({
             </div>
           ) : (
             tickets.map((t) => {
-              const active = t.id === activeTicketId
+              const active = activeTab !== 'doc' && t.id === activeTicketId
               const cmtCount = reviewDraftCounts[t.id] ?? 0
               const isRunning = t.status === 'running' && !t.pauseCause
               return (

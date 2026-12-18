@@ -1,6 +1,10 @@
 import React, { useMemo, useState } from 'react'
-import type { ConflictModalState, GrantModalState } from '../state/useWorkbenchStore.ts'
-import type { RepoSummary } from '../types.ts'
+import type {
+  ConflictModalState,
+  GrantModalState,
+  SpawnModalState,
+} from '../state/useWorkbenchStore.ts'
+import type { InitiativeSpawnTaskInput, RepoSummary } from '../types.ts'
 
 export interface GrantModalProps {
   modal: GrantModalState
@@ -250,12 +254,165 @@ export const ConflictModal: React.FC<ConflictModalProps> = ({
   )
 }
 
+export interface SpawnTicketsModalProps {
+  modal: SpawnModalState
+  onClose: () => void
+  onConfirm: (tasks: InitiativeSpawnTaskInput[]) => void
+}
+
+const SpawnTicketsModalBody: React.FC<SpawnTicketsModalProps> = ({
+  modal,
+  onClose,
+  onConfirm,
+}) => {
+  const [draftTasks, setDraftTasks] = useState<InitiativeSpawnTaskInput[]>(() =>
+    modal.tasks.map((t) => ({ ...t })),
+  )
+
+  const selectedCount = draftTasks.filter((t) => t.selected).length
+
+  return (
+    <div
+      className="backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="spawn-modal-title"
+      data-testid="spawn-modal"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !modal.submitting) onClose()
+      }}
+    >
+      <div className="modal">
+        <div className="m-head">
+          <span id="spawn-modal-title">批准 Plan 并派生编码工单</span>
+          <button
+            type="button"
+            className="icon-btn"
+            disabled={modal.submitting}
+            onClick={onClose}
+            aria-label="关闭弹窗"
+          >
+            ✕
+          </button>
+        </div>
+
+        <div className="m-body">
+          <div style={{ fontSize: 12.5, color: 'var(--text-2)' }}>
+            主题 <strong>{modal.initiativeTitle}</strong>（<code className="mono">{modal.slug}</code>）·{' '}
+            审批 <code className="mono">{modal.approvalId}</code> · SHA-256{' '}
+            <code className="mono">{modal.docSha256.slice(0, 12)}</code>
+            <br />
+            勾选并可微调待经 Engine 按 <code className="mono">explicit</code> 强度派生的编码工单：
+          </div>
+
+          {modal.error && (
+            <div
+              style={{
+                padding: '8px 10px',
+                borderRadius: 6,
+                background: 'var(--red-bg)',
+                color: 'var(--red)',
+                fontSize: 12.5,
+              }}
+              data-testid="spawn-modal-error"
+            >
+              {modal.error}
+            </div>
+          )}
+
+          {draftTasks.map((task, idx) => (
+            <div key={idx} className="spawn-row" data-testid={`spawn-row-${idx}`}>
+              <input
+                type="checkbox"
+                checked={task.selected}
+                disabled={modal.submitting}
+                aria-label={`选择工单 ${task.title}`}
+                data-testid={`spawn-check-${idx}`}
+                onChange={(e) =>
+                  setDraftTasks((prev) =>
+                    prev.map((item, i) =>
+                      i === idx ? { ...item, selected: e.target.checked } : item,
+                    ),
+                  )
+                }
+                style={{ marginTop: 6 }}
+              />
+              <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: 5 }}>
+                <input
+                  type="text"
+                  value={task.title}
+                  disabled={modal.submitting}
+                  aria-label={`工单标题 ${idx + 1}`}
+                  data-testid={`spawn-title-${idx}`}
+                  onChange={(e) =>
+                    setDraftTasks((prev) =>
+                      prev.map((item, i) =>
+                        i === idx ? { ...item, title: e.target.value } : item,
+                      ),
+                    )
+                  }
+                />
+                <textarea
+                  value={task.scope}
+                  disabled={modal.submitting}
+                  aria-label={`Mandate 范围 ${idx + 1}`}
+                  data-testid={`spawn-scope-${idx}`}
+                  onChange={(e) =>
+                    setDraftTasks((prev) =>
+                      prev.map((item, i) =>
+                        i === idx ? { ...item, scope: e.target.value } : item,
+                      ),
+                    )
+                  }
+                  style={{ minHeight: 44 }}
+                />
+              </div>
+            </div>
+          ))}
+        </div>
+
+        <div className="m-foot">
+          <button
+            type="button"
+            className="flat-btn"
+            disabled={modal.submitting}
+            onClick={onClose}
+            data-testid="spawn-cancel-btn"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            className="flat-btn primary"
+            disabled={modal.submitting || selectedCount === 0}
+            onClick={() => onConfirm(draftTasks)}
+            data-testid="spawn-confirm-btn"
+          >
+            {modal.submitting ? '提交 Engine 事务中…' : `确认派生工单 (${selectedCount})`}
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+export const SpawnTicketsModal: React.FC<SpawnTicketsModalProps> = (props) => {
+  if (!props.modal.open) return null
+  return (
+    <SpawnTicketsModalBody
+      key={`${props.modal.approvalId}:${props.modal.idempotencyId}`}
+      {...props}
+    />
+  )
+}
+
 export interface CommandPaletteProps {
   open: boolean
   repos: RepoSummary[]
+  canUseInitiatives?: boolean
   onClose: () => void
   onSelectRepo: (repoKey: string) => void
-  onSwitchTab: (tab: 'diff' | 'ctrl') => void
+  onSwitchTab: (tab: 'doc' | 'diff' | 'ctrl') => void
   onToggleTheme: () => void
   onOpenGrant: () => void
 }
@@ -263,6 +420,7 @@ export interface CommandPaletteProps {
 export const CommandPaletteModal: React.FC<CommandPaletteProps> = ({
   open,
   repos,
+  canUseInitiatives = false,
   onClose,
   onSelectRepo,
   onSwitchTab,
@@ -279,6 +437,16 @@ export const CommandPaletteModal: React.FC<CommandPaletteProps> = ({
         tag: 'Repo',
         run: () => onSelectRepo(r.repoKey),
       })),
+      ...(canUseInitiatives
+        ? [
+            {
+              id: 'tab:doc',
+              label: '右侧面板 · 文档与审批',
+              tag: 'Doc',
+              run: () => onSwitchTab('doc'),
+            },
+          ]
+        : []),
       {
         id: 'tab:diff',
         label: '右侧面板 · Diff 审阅',

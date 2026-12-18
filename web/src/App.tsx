@@ -3,7 +3,13 @@ import { Composer } from './components/Composer.tsx'
 import { ControlPanel } from './components/ControlPanel.tsx'
 import { ConversationStream } from './components/ConversationStream.tsx'
 import { DiffPanel } from './components/DiffPanel.tsx'
-import { CommandPaletteModal, ConflictModal, GrantModal } from './components/Modals.tsx'
+import { DocumentsPanel } from './components/DocumentsPanel.tsx'
+import {
+  CommandPaletteModal,
+  ConflictModal,
+  GrantModal,
+  SpawnTicketsModal,
+} from './components/Modals.tsx'
 import { Sidebar } from './components/Sidebar.tsx'
 import { Topbar } from './components/Topbar.tsx'
 import { type UseWorkbenchStoreOptions, useWorkbenchStore } from './state/useWorkbenchStore.ts'
@@ -17,6 +23,8 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
   const store = useWorkbenchStore(storeOptions)
 
   const tickets = store.activeData.workbench?.tickets ?? []
+  const initiatives = store.activeData.initiatives ?? []
+  const pendingApprovalCount = initiatives.filter((i) => i.pendingApproval || i.stage === 'awaiting_approval').length
   const faults = store.activeData.workbench?.faults ?? []
 
   const stagedComments = useMemo(() => {
@@ -61,6 +69,7 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
         if (store.cmdOpen) store.setCmdOpen(false)
         if (store.grantModal.open) store.closeGrantModal()
         if (store.conflictModal.open) store.closeConflictModal()
+        if (store.spawnModal.open && !store.spawnModal.submitting) store.closeSpawnModal()
       }
     }
     window.addEventListener('keydown', onKeyDown)
@@ -162,13 +171,18 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
           open={store.sidebarOpen}
           repos={store.repos}
           activeRepoKey={store.activeRepoKey}
+          canUseInitiatives={store.canUseInitiatives}
+          initiatives={initiatives}
+          activeInitiativeId={store.activeInitiativeSummary?.id ?? null}
           tickets={tickets}
           activeTicketId={store.activeTicket?.id ?? null}
+          activeTab={store.activeTab}
           faults={faults}
           configWarnings={store.configWarnings}
           configWarningsOpen={store.configWarningsOpen}
           reviewDraftCounts={reviewDraftCounts}
           onSelectRepo={(rk) => void store.selectRepo(rk)}
+          onSelectInitiative={(id) => store.selectInitiative(id, true)}
           onSelectTicket={(tid) => store.selectTicket(tid, true)}
           onToggleConfigWarnings={() => store.setConfigWarningsOpen((prev) => !prev)}
         />
@@ -176,16 +190,19 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
         <main className="center">
           <ConversationStream
             activeRepo={store.activeRepo}
+            canUseInitiatives={store.canUseInitiatives}
             chatEvents={store.activeData.chatEvents}
             optimisticMessages={store.activeData.optimisticMessages}
             activities={store.activeData.activities}
             tickets={tickets}
+            initiatives={initiatives}
             activating={Boolean(
               store.activeRepo && store.activatingRepoKey === store.activeRepo.repoKey,
             )}
             activationSteps={store.activationSteps}
             onActivateRepo={(rk) => void store.activateRepo(rk)}
             onOpenTicketArtifact={(tid) => store.selectTicket(tid, true)}
+            onOpenInitiativeArtifact={(id) => store.selectInitiative(id, true)}
             onPauseTicket={(tid) => void store.pauseTicket(tid)}
             onStartDirected={store.startDirectedReply}
           />
@@ -205,6 +222,21 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
         >
           <div className="insp-head">
             <div className="tabs">
+              {store.canUseInitiatives && (
+                <button
+                  type="button"
+                  className={`tab ${store.activeTab === 'doc' ? 'active' : ''}`}
+                  onClick={() => store.setActiveTab('doc')}
+                  data-testid="tab-doc"
+                >
+                  文档{' '}
+                  {pendingApprovalCount > 0 ? (
+                    <span className="count-pill accent">待批</span>
+                  ) : (
+                    <span className="count-pill">{initiatives.length}</span>
+                  )}
+                </button>
+              )}
               <button
                 type="button"
                 className={`tab ${store.activeTab === 'diff' ? 'active' : ''}`}
@@ -233,7 +265,22 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
           </div>
 
           <div className="insp-body">
-            {store.activeTab === 'diff' ? (
+            {store.activeTab === 'doc' ? (
+              <DocumentsPanel
+                activeRepo={store.activeRepo}
+                canUseInitiatives={store.canUseInitiatives}
+                initiativeSummary={store.activeInitiativeSummary}
+                detail={store.activeInitiativeDetail}
+                activeDocName={store.activeDocName}
+                docLoading={store.docLoading}
+                onSelectDoc={store.selectInitiativeDoc}
+                onApproveDoc={store.approveInitiativeDoc}
+                onOpenSpawnModal={store.openSpawnModalFromPlan}
+                onArchiveInitiative={store.archiveInitiative}
+                onSendFollowup={store.sendInitiativeFollowup}
+                onOpenTicket={(tid) => store.selectTicket(tid, true)}
+              />
+            ) : store.activeTab === 'diff' ? (
               <DiffPanel
                 activeRepo={store.activeRepo}
                 ticket={store.activeTicket}
@@ -261,6 +308,8 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
                 ticket={store.activeTicket}
                 activities={store.activeData.activities}
                 activityDetails={store.activeData.activityDetails}
+                canUseInitiatives={store.canUseInitiatives}
+                traceByKey={store.activeData.traceByKey}
                 onPause={(tid) => void store.pauseTicket(tid)}
                 onResume={(tid) => void store.resumeTicket(tid)}
                 onRetry={(tid) => void store.retryTicket(tid)}
@@ -269,6 +318,8 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
                 onSetRoleModel={(role, model) => void store.setRoleModel(role, model)}
                 onLoadActivityDetail={store.loadActivityDetail}
                 onStartDirected={store.startDirectedReply}
+                onOpenInitiative={(id) => store.selectInitiative(id, true)}
+                onLoadTrace={store.loadTrace}
               />
             )}
           </div>
@@ -289,9 +340,16 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
         onConfirmPausedSave={() => void store.confirmPausedReviewSubmit()}
       />
 
+      <SpawnTicketsModal
+        modal={store.spawnModal}
+        onClose={store.closeSpawnModal}
+        onConfirm={(tasks) => void store.confirmSpawnTickets(tasks)}
+      />
+
       <CommandPaletteModal
         open={store.cmdOpen}
         repos={store.repos}
+        canUseInitiatives={store.canUseInitiatives}
         onClose={() => store.setCmdOpen(false)}
         onSelectRepo={(rk) => void store.selectRepo(rk)}
         onSwitchTab={(tab) => {

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react'
 import type {
   ActivitySummary,
   ChatEvent,
+  InitiativeListItem,
   OptimisticMessage,
   RepoSummary,
   WorkbenchTicket,
@@ -11,14 +12,17 @@ import { renderSafeMarkdown } from '../utils/markdown.ts'
 
 export interface ConversationStreamProps {
   activeRepo: RepoSummary | null
+  canUseInitiatives: boolean
   chatEvents: ChatEvent[]
   optimisticMessages: OptimisticMessage[]
   activities: ActivitySummary[]
   tickets: WorkbenchTicket[]
+  initiatives: InitiativeListItem[]
   activating: boolean
   activationSteps: string[]
   onActivateRepo: (repoKey: string) => void
   onOpenTicketArtifact: (ticketId: string) => void
+  onOpenInitiativeArtifact: (initiativeId: string) => void
   onPauseTicket: (ticketId: string) => void
   onStartDirected: (ticketId: string) => void
 }
@@ -50,14 +54,17 @@ const SafeMarkdownContent: React.FC<{ text: string }> = React.memo(function Safe
 export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
   function ConversationStream({
     activeRepo,
+    canUseInitiatives,
     chatEvents,
     optimisticMessages,
     activities,
     tickets,
+    initiatives,
     activating,
     activationSteps,
     onActivateRepo,
     onOpenTicketArtifact,
+    onOpenInitiativeArtifact,
     onPauseTicket,
     onStartDirected,
   }) {
@@ -68,6 +75,15 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
       for (const t of tickets) m.set(t.id, t)
       return m
     }, [tickets])
+
+    const initiativeById = useMemo(() => {
+      const m = new Map<string, InitiativeListItem>()
+      for (const init of initiatives) {
+        m.set(init.id, init)
+        m.set(init.slug, init)
+      }
+      return m
+    }, [initiatives])
 
     const activityGroups = useMemo(() => {
       if (!activities.length) return []
@@ -80,6 +96,9 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
       return Array.from(byOwner.entries()).map(([owner, items]) => {
         const latest = items[items.length - 1]
         const ticket = ticketById.get(owner)
+        const isInitiative = owner.startsWith('initiative:')
+        const initId = isInitiative ? owner.slice('initiative:'.length) : null
+        const initItem = initId ? initiativeById.get(initId) : undefined
         const isTicketRunning = ticket?.status === 'running' && !ticket.pauseCause
         const hasRunningStep = items.some(
           (it) => it.status === 'started' || it.status === 'running' || it.status === 'in_progress',
@@ -93,12 +112,15 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
           totalCount: items.length,
           latest,
           ticket,
+          isInitiative,
+          initId,
+          initItem,
           active,
           paused,
           startedAt,
         }
       })
-    }, [activities, ticketById])
+    }, [activities, initiativeById, ticketById])
 
     const attentionTickets = useMemo(
       () => tickets.filter((t) => Boolean(t.question || t.attention)),
@@ -186,7 +208,7 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
       <div className="stream" data-testid="conversation-stream">
         {activeRepo.legacy && (
           <div className="legacy-banner" data-testid="legacy-notice">
-            当前仓库运行旧版后台（兼容模式 legacy）：{activeRepo.legacyReason || '不支持 Phase A workbench/activity/changes/review/retry/grant-check 扩展命令'}，仅保留基础对话与状态查看。
+            当前仓库运行旧版后台（兼容模式 legacy）：{activeRepo.legacyReason || '不支持 Phase A/B 扩展命令（Diff、主题文档、活动流、重试与 grant-check）'}，仅保留基础对话与状态查看。
           </div>
         )}
 
@@ -200,7 +222,7 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
               fontSize: 13.5,
             }}
           >
-            已连接 <span className="mono">{activeRepo.repository}</span>，在下方输入需求或问题开始对话。
+            已连接 <span className="mono">{activeRepo.repository}</span>，在下方输入需求、技术问答或探索主题开始对话。
           </div>
         )}
 
@@ -213,21 +235,50 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
             )
           }
           const linkedTicket = ev.ticket ? ticketById.get(ev.ticket) : undefined
-          const tagLabel =
-            ev.kind === 'accepted'
-              ? ev.ticket
-                ? `已接单 · ${ev.ticket}`
-                : '已接单'
-              : ev.ticket
-                ? `工单 · ${ev.ticket}`
-                : 'Agent'
+          const linkedInit = ev.initiative ? initiativeById.get(ev.initiative) : undefined
+          let tagLabel = 'Agent'
+          let tagAccent = false
+          if (ev.kind === 'reply') {
+            tagLabel = '轻问答 · 直接回复'
+          } else if (ev.kind === 'accepted') {
+            tagLabel = ev.ticket ? `已接单 · ${ev.ticket}` : '已接单'
+            tagAccent = true
+          } else if (ev.initiative || ev.kind === 'initiative') {
+            tagLabel = linkedInit ? `主题 · ${linkedInit.title}` : `主题 · ${ev.initiative ?? '探索'}`
+            tagAccent = true
+          } else if (ev.ticket) {
+            tagLabel = `工单 · ${ev.ticket}`
+            tagAccent = true
+          }
+
           return (
             <div key={`${ev.seq}-${ev.id}`} className="turn">
               <div className="turn-head">
-                <span className={`turn-tag ${ev.ticket ? 'accent' : ''}`}>{tagLabel}</span>
+                <span className={`turn-tag ${tagAccent ? 'accent' : ''}`}>{tagLabel}</span>
                 {linkedTicket && <span>{linkedTicket.status}</span>}
+                {linkedInit && <span>{linkedInit.stage}</span>}
               </div>
               <SafeMarkdownContent text={ev.text} />
+              {ev.initiative && canUseInitiatives && (
+                <button
+                  type="button"
+                  className="artifact-strip"
+                  onClick={() => onOpenInitiativeArtifact(ev.initiative!)}
+                  data-testid={`artifact-init-${ev.initiative}`}
+                >
+                  <div className="artifact-l">
+                    <span className="artifact-title">
+                      查看主题「{linkedInit?.title || ev.initiative}」文档与审批
+                    </span>
+                    <span className="artifact-sub mono">
+                      docs/initiatives/{linkedInit?.slug || ev.initiative}/ · {linkedInit?.stage || 'exploration'}
+                    </span>
+                  </div>
+                  <span style={{ fontSize: 12.5, color: 'var(--accent)', flexShrink: 0 }}>
+                    打开文档 →
+                  </span>
+                </button>
+              )}
               {ev.ticket && (
                 <button
                   type="button"
@@ -274,16 +325,19 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
           const isCollapsed = collapsedRuns[group.owner] ?? !group.active
           const done = !group.active && !group.paused
           const canPause = Boolean(group.ticket && group.active && !group.paused)
-          const title =
-            group.owner === 'main'
-              ? group.active
-                ? 'Main 正在评估路由…'
-                : 'Main 路由评估记录'
-              : group.active
-                ? `${group.owner} · 实时推进中…`
-                : group.paused
-                  ? `${group.owner} · 已暂停`
-                  : `${group.owner} · 最近执行过程`
+          let title = ''
+          if (group.owner === 'main') {
+            title = group.active ? 'Main 正在评估路由…' : 'Main 路由评估记录'
+          } else if (group.isInitiative) {
+            const label = group.initItem?.title || group.initId || '主题'
+            title = group.active ? `Design 探索「${label}」推进中…` : `Design 探索「${label}」记录`
+          } else {
+            title = group.active
+              ? `${group.owner} · 实时推进中…`
+              : group.paused
+                ? `${group.owner} · 已暂停`
+                : `${group.owner} · 最近执行过程`
+          }
 
           return (
             <div key={`sse-${group.owner}`} className="turn" data-testid={`sse-timeline-${group.owner}`}>
@@ -310,6 +364,16 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
                         data-testid={`sse-pause-${group.owner}`}
                       >
                         暂停
+                      </button>
+                    )}
+                    {group.isInitiative && group.initId && canUseInitiatives && (
+                      <button
+                        type="button"
+                        className="flat-btn subtle"
+                        style={{ height: 24, padding: '0 7px', fontSize: 12, color: 'var(--accent)' }}
+                        onClick={() => onOpenInitiativeArtifact(group.initId!)}
+                      >
+                        查看文档
                       </button>
                     )}
                     {!group.active && group.items.length > 0 && (
@@ -369,7 +433,9 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
 
                 {group.active && (
                   <div style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
-                    可切库或关页继续后台推进
+                    {group.isInitiative
+                      ? '独立零 Shell 探索中 · 仅只读源码并写入受控 Markdown 目录'
+                      : '可切库或关页继续后台推进'}
                   </div>
                 )}
               </div>

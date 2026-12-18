@@ -2,6 +2,7 @@ import type {
   ReposDiscoveryResponse,
   SSEActivityBatchPayload,
   SSEChatEventsPayload,
+  SSEInitiativeUpdatePayload,
   SSEInstanceResetPayload,
   SSERepoStatePayload,
   SSEWorkbenchUpdatePayload,
@@ -24,6 +25,7 @@ export interface SSEHandlers {
   onWorkbenchUpdate?: (payload: SSEWorkbenchUpdatePayload) => void
   onChatEvents?: (payload: SSEChatEventsPayload) => void
   onActivityBatch?: (payload: SSEActivityBatchPayload) => void
+  onInitiativeUpdate?: (payload: SSEInitiativeUpdatePayload) => void
   onInstanceReset?: (payload: SSEInstanceResetPayload) => void
   onHeartbeat?: (payload: { ts: string }) => void
 }
@@ -154,6 +156,9 @@ export class WorkbenchSSEClient {
         this.updateCursors({ afterSeq: p.latestSeq })
       }
       this.handlers.onActivityBatch?.(p)
+    })
+    this.bindJsonEvent<SSEInitiativeUpdatePayload>(es, 'initiative.update', (p) => {
+      this.handlers.onInitiativeUpdate?.(p)
     })
     this.bindJsonEvent<SSEInstanceResetPayload>(es, 'instance.reset', (p) => {
       if (p.repoKey === this.repoKey) {
