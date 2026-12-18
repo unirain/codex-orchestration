@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { openDomain, terminalTrigger } from '../domain.ts'
 import type { Domain, Effect } from '../domain.ts'
 import { key } from '../core/ids.ts'
-import type { Ticket } from '../core/model.ts'
+import { waitsForPerson, type Ticket } from '../core/model.ts'
 import type { Config } from './config.ts'
 import { CodexSession, ConnectionLost, RpcError, errorCode } from '../codex/session.ts'
 import type { ToolContext, SessionEvent } from '../codex/session.ts'
@@ -18,8 +18,10 @@ import { ChatHost } from './chat.ts'
 import { prepareStore, formatVersion } from './storage.ts'
 import { RoleHandlers, MAIN_INSTRUCTIONS, WORKER_INSTRUCTIONS } from './tools.ts'
 import { Supervision } from './supervision.ts'
-import { ActivityFeed } from './activity.ts'
+import { ActivityFeed, sanitizeSummary } from './activity.ts'
 import type { ActivityInput, ReadOnlyActivityFeed } from './activity.ts'
+import { ChangesInspector } from './changes.ts'
+import { ReviewHost } from './review.ts'
 import { GitHub } from './github.ts'
 import type { Ref } from './github.ts'
 import { Delivery, localGit } from './delivery.ts'
@@ -84,6 +86,8 @@ export class Host {
   private sleeping = new Map<string, number>()
   private activityFeed: ActivityFeed
   private activityStepSeq = 0
+  private changes: ChangesInspector
+  private review: ReviewHost
   constructor(config: Config, dir: string) {
     this.config = config
     this.dir = dir
@@ -109,6 +113,10 @@ export class Host {
     })
     this.activityFeed = new ActivityFeed({ secrets })
     this.chat = new ChatHost(this.domain, this.supervision, config)
+    this.changes = new ChangesInspector(this.domain, dir, secrets)
+    this.review = new ReviewHost(this.domain, this.supervision, config, this.changes, (input) =>
+      this.recordActivity(input),
+    )
     if (config.github) {
       this.remote = new GitHub(config.github)
       this.delivery = new Delivery(db, this.remote, config.repository, config.github.account, {
@@ -246,6 +254,118 @@ export class Host {
     if (action === 'chat-events') return this.chat.events(b)
     if (action === 'answer') return this.chat.answer(b)
     if (action === 'submission') return this.chat.receipt(b)
+    if (action === 'workbench-view') {
+      if (b.repo !== undefined && b.repo !== this.config.repository) throw Error('Repository mismatch')
+      const deniedTargetsByTicket = new Map<string, string[]>()
+      for (const [owner, live] of this.live) {
+        if (owner === MAIN || !live.environment) continue
+        deniedTargetsByTicket.set(owner, await live.environment.deniedTargets())
+      }
+      const secrets = [process.env[this.config.modelKeyEnv] ?? ''].filter(Boolean)
+      return this.chat.workbenchView({
+        instanceId: this.activity.instanceId,
+        latestActivitySeq: this.activity.latestSeq(),
+        deniedTargetsByTicket,
+        secrets,
+      })
+    }
+    if (action === 'workbench-activity') {
+      if (b.repo !== undefined && b.repo !== this.config.repository) throw Error('Repository mismatch')
+      if (b.seq !== undefined) {
+        const seq = Number(b.seq)
+        if (!Number.isSafeInteger(seq) || seq <= 0) throw Error('Invalid activity sequence')
+        return { instanceId: this.activity.instanceId, entry: this.activity.detail(seq) ?? null }
+      }
+      const afterSeq = b.afterSeq === undefined ? 0 : Number(b.afterSeq)
+      if (!Number.isSafeInteger(afterSeq) || afterSeq < 0) throw Error('Invalid activity cursor')
+      const owner = typeof b.owner === 'string' && b.owner ? b.owner : undefined
+      const limit = b.limit === undefined ? 200 : Number(b.limit)
+      if (!Number.isSafeInteger(limit) || limit <= 0) throw Error('Invalid activity limit')
+      return {
+        instanceId: this.activity.instanceId,
+        latestSeq: this.activity.latestSeq(),
+        items: this.activity.list({ afterSeq, owner, limit }),
+      }
+    }
+    if (action === 'ticket-changes') {
+      if (b.repo !== undefined && b.repo !== this.config.repository) throw Error('Repository mismatch')
+      const ticketId = String(b.ticket ?? '')
+      if (!ticketId || !this.domain.store.tickets.get(ticketId)) throw Error('Unknown Ticket')
+      const path = b.path !== undefined ? String(b.path) : undefined
+      const liveWorkspace = this.live.get(ticketId)?.workspace ?? this.disconnected.get(ticketId)?.workspace
+      return this.changes.inspect(ticketId, { path, liveWorkspace })
+    }
+    if (action === 'review-submit') {
+      const ticketId = typeof b.ticket === 'string' ? b.ticket : ''
+      const liveWorkspace = ticketId
+        ? (this.live.get(ticketId)?.workspace ?? this.disconnected.get(ticketId)?.workspace)
+        : undefined
+      return this.review.submit(b, { liveWorkspace })
+    }
+    if (action === 'retry') {
+      if (b.repo !== undefined && b.repo !== this.config.repository) throw Error('Repository mismatch')
+      const ticketId = String(b.ticket ?? '')
+      const ticket = this.domain.store.tickets.get(ticketId)
+      if (!ticket) throw Error('Unknown Ticket')
+      if (ticket.ended) throw Error('Ticket ended')
+      if (this.db.prepare('SELECT 1 FROM host_recovery WHERE owner=?').get(ticketId))
+        throw Error('Ticket is reconciling recovery; retry unavailable')
+      const report = ticket.assignments.at(-1)?.report
+      if (!report || !['failed', 'blocked'].includes(report.state) || !canRetry(ticket))
+        throw Error('Ticket is not eligible for retry')
+      this.clear(ticketId)
+      this.sleeping.delete(ticketId)
+      if (this.supervision.pauseCause(ticketId) === 'system') this.supervision.resume(ticketId)
+      const updated = this.domain.engine.retryTicket(ticketId)
+      this.recordActivity({
+        owner: ticketId,
+        kind: 'lifecycle',
+        status: 'info',
+        summary: 'Operator triggered ticket retry',
+      })
+      return {
+        retried: ticketId,
+        assignmentId: updated.assignments.at(-1)?.id ?? null,
+        status: this.supervision.isPaused(ticketId) ? 'paused' : 'queued',
+      }
+    }
+    if (action === 'grant-check') {
+      if (b.repo !== undefined && b.repo !== this.config.repository) throw Error('Repository mismatch')
+      const remoteWrites = this.setting('allow-write') === 'yes'
+      if (!this.remote) {
+        return {
+          repository: this.config.repository,
+          githubAccount: null,
+          configured: false,
+          verified: false,
+          canPush: false,
+          remoteWrites,
+          reason: 'Configure a target GitHub repository first',
+        }
+      }
+      try {
+        await this.remote.verify()
+        return {
+          repository: this.config.repository,
+          githubAccount: this.config.github!.account,
+          configured: true,
+          verified: true,
+          canPush: true,
+          remoteWrites,
+        }
+      } catch (e) {
+        const secrets = [process.env[this.config.modelKeyEnv] ?? ''].filter(Boolean)
+        return {
+          repository: this.config.repository,
+          githubAccount: this.config.github!.account,
+          configured: true,
+          verified: false,
+          canPush: false,
+          remoteWrites,
+          reason: sanitizeSummary(asError(e), secrets),
+        }
+      }
+    }
     if (action === 'say') {
       if (typeof b.id !== 'string' || !b.id || typeof b.text !== 'string' || !b.text.trim())
         throw Error('Expected message and stable ID')
@@ -398,6 +518,17 @@ export class Host {
         if (report && ['blocked', 'failed'].includes(report.state) && canRetry(t)) this.domain.engine.retryTicket(id)
         else if (!t.undelivered.length)
           this.domain.engine.note(id, 'The operator explicitly resumed this work under its existing mandate.')
+        else {
+          const running = t.assignments.find((a) => a.state === 'running')
+          if (running && !waitsForPerson(t)) {
+            this.domain.effects.add({
+              kind: 'deliver',
+              id: key('deliver', id, running.id, ...t.undelivered),
+              ticketId: id,
+              assignmentId: running.id,
+            })
+          }
+        }
       }
       return { resumed: id }
     }

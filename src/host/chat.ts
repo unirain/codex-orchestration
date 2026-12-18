@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto'
 import { key } from '../core/ids.ts'
-import { canRetry } from '../core/stage.ts'
+import type { Mandate } from '../core/model.ts'
+import { canRetry, ticketStage, type TicketStage } from '../core/stage.ts'
 import { terminalTrigger, type Domain } from '../domain.ts'
+import { sanitizeSummary } from './activity.ts'
 import type { Config } from './config.ts'
-import type { Supervision } from './supervision.ts'
+import type { Supervision, TestRun } from './supervision.ts'
 
 export type AnswerMode = 'continue' | 'save'
 export interface Question {
@@ -33,6 +35,39 @@ export interface ChatEvent {
   kind: string
   text: string
   ticket?: string
+}
+export interface WorkbenchTicket extends ChatTicket {
+  stage: TicketStage
+  canRetry: boolean
+  mandate: Mandate
+  initiativeId: string | null
+  deniedTargets: string[]
+  tests: TestRun[]
+  pulls: { number: number; settled: boolean }[]
+  deliveries: { commit_sha: string; push_state: string; pr: number | null; done: boolean }[]
+  tokens: number
+  createdAt: string
+  updatedAt: string
+}
+export interface WorkbenchView {
+  version: 1
+  stream: string
+  repo: string
+  instanceId: string
+  remoteWrites: boolean
+  githubAccount: string | null
+  slots: {
+    worker: { occupied: number; limit: number; standardLimit: number }
+    design: { active: number; limit: number }
+  }
+  tokens: { main: number; worker: number; design: number }
+  models: { main: string | null; worker: string | null; design: string | null }
+  tickets: WorkbenchTicket[]
+  activeInitiatives: unknown[]
+  latestActivitySeq: number
+  latestChatSeq: number
+  faults: { owner: string; message: string }[]
+  deniedTargets: { ticketId: string; target: string }[]
 }
 type Body = Record<string, unknown>
 
@@ -106,6 +141,151 @@ export class ChatHost {
             : undefined,
         }
       }),
+    }
+  }
+  workbenchView(extras: {
+    instanceId: string
+    latestActivitySeq: number
+    deniedTargetsByTicket: ReadonlyMap<string, readonly string[]>
+    secrets: readonly string[]
+  }): WorkbenchView {
+    const { db, store } = this.domain
+    const active = new Set(
+      db
+        .prepare("SELECT DISTINCT owner FROM host_turns WHERE state='active'")
+        .all()
+        .map((r) => String(r.owner)),
+    )
+    const recovery = new Set(
+      db
+        .prepare('SELECT owner FROM host_recovery')
+        .all()
+        .map((r) => String(r.owner)),
+    )
+    const setting = (id: string) =>
+      db.prepare('SELECT value FROM host_settings WHERE id=?').get(id)?.value
+    const resolveModel = (role: 'main' | 'worker' | 'design', fallback?: string) => {
+      const saved = setting('model:' + role)
+      return saved === undefined ? (fallback ?? null) : (String(saved) || null)
+    }
+    const hasDelivery = Boolean(
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tracked_pr'").get(),
+    )
+    const hasRemoteOps = Boolean(
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='remote_ops'").get(),
+    )
+
+    const allDenied: { ticketId: string; target: string }[] = []
+    const tickets: WorkbenchTicket[] = store.tickets.list().map((t) => {
+      const pause = this.supervision.pauseCause(t.id)
+      const q = t.ended ? undefined : t.attention
+      const reportState = t.assignments.at(-1)?.report?.state
+      const status =
+        t.ended?.outcome ??
+        (pause
+          ? 'paused'
+          : active.has(t.id)
+            ? 'running'
+            : t.undelivered.length
+              ? 'queued'
+              : (reportState ?? 'queued'))
+      const denied = (extras.deniedTargetsByTicket.get(t.id) ?? []).map((target) =>
+        sanitizeSummary(target, extras.secrets),
+      )
+      for (const target of denied) allDenied.push({ ticketId: t.id, target })
+      const tests = this.supervision.tests(t.id).map((run) => ({
+        ...run,
+        command: sanitizeSummary(run.command, extras.secrets),
+        ...(run.excerpt !== null ? { excerpt: run.excerpt } : {}),
+      }))
+      const pulls = hasDelivery
+        ? db
+            .prepare('SELECT number, settled FROM tracked_pr WHERE ticket=?')
+            .all(t.id)
+            .map((r) => ({ number: Number(r.number), settled: Boolean(r.settled) }))
+        : []
+      const deliveries = hasRemoteOps
+        ? db
+            .prepare('SELECT commit_sha, push_state, pr, done FROM remote_ops WHERE ticket=? ORDER BY rowid')
+            .all(t.id)
+            .map((r) => ({
+              commit_sha: String(r.commit_sha),
+              push_state: String(r.push_state),
+              pr: r.pr === null || r.pr === undefined ? null : Number(r.pr),
+              done: Boolean(r.done),
+            }))
+        : []
+      return {
+        id: t.id,
+        title: t.title,
+        status,
+        stage: ticketStage(t),
+        canRetry:
+          !t.ended &&
+          (reportState === 'failed' || reportState === 'blocked') &&
+          canRetry(t) &&
+          !recovery.has(t.id),
+        ...(pause ? { pauseCause: pause.startsWith('question:') ? 'attention' : pause } : {}),
+        ...(q?.question ? { attention: q.question } : {}),
+        ...(q?.id
+          ? {
+              question: {
+                id: q.id,
+                text: q.question,
+                mode: pause === 'question:' + q.id ? ('continue' as const) : ('save' as const),
+              },
+            }
+          : {}),
+        mandate: t.mandate,
+        initiativeId: null,
+        deniedTargets: denied,
+        tests,
+        pulls,
+        deliveries,
+        tokens: this.supervision.usage(t.id),
+        createdAt: t.createdAt,
+        updatedAt: t.updatedAt,
+      }
+    })
+
+    const workerTokens = Number(
+      db.prepare("SELECT COALESCE(SUM(total),0) AS total FROM worker_usage WHERE role='worker'").get()!.total,
+    )
+    const faults = db
+      .prepare('SELECT owner, message FROM host_faults')
+      .all()
+      .map((r) => ({
+        owner: String(r.owner),
+        message: sanitizeSummary(String(r.message), extras.secrets),
+      }))
+
+    return {
+      version: 1,
+      stream: String(setting('chat-stream')),
+      repo: this.config.repository,
+      instanceId: extras.instanceId,
+      remoteWrites: setting('allow-write') === 'yes',
+      githubAccount: this.config.github?.account ?? null,
+      slots: {
+        worker: { occupied: this.supervision.occupied(), limit: 4, standardLimit: 3 },
+        design: { active: 0, limit: 2 },
+      },
+      tokens: {
+        main: this.supervision.usage(),
+        worker: workerTokens,
+        design: 0,
+      },
+      models: {
+        main: resolveModel('main', this.config.mainModel),
+        worker: resolveModel('worker', this.config.workerModel),
+        design: resolveModel('design'),
+      },
+      tickets,
+      activeInitiatives: [],
+      latestActivitySeq: extras.latestActivitySeq,
+      latestChatSeq: Number(db.prepare('SELECT coalesce(max(seq),0) n FROM chat_feed').get()!.n),
+      faults,
+      deniedTargets: allDenied,
     }
   }
   events(b: Body): ChatEvent[] {
