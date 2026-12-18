@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Host } from '../src/host/runtime.ts'
+import { formatVersion } from '../src/host/storage.ts'
 import { prepareTicket } from '../src/executor/workspace.ts'
 import { terminalTrigger } from '../src/domain.ts'
 
@@ -53,7 +54,7 @@ test('PRAGMA user_version stays 3 and read-only workbench commands create zero h
   t.after(() => h.close())
   const { db, engine } = h.domain
 
-  assert.equal(db.prepare('PRAGMA user_version').get()!.user_version, 3)
+  assert.equal(db.prepare('PRAGMA user_version').get()!.user_version, formatVersion)
 
   engine.receive(terminalTrigger('t-1', 'Add login check', 'me'))
   engine.evaluateDue()

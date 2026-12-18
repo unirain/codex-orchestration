@@ -23,3 +23,28 @@ test('old format has a readable consistent snapshot; a newer format blocks openi
   next.close()
   assert.throws(() => prepareStore(file), /newer/)
 })
+
+test('formatVersion is 4 and v3 database upgrades with 0600 backup while rejecting v5', (t) => {
+  assert.equal(formatVersion, 4)
+  const dir = mkdtempSync(join(tmpdir(), 'orch-store-v4-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const file = join(dir, 'v3.sqlite')
+  const db = new DatabaseSync(file)
+  db.exec('PRAGMA journal_mode=WAL; PRAGMA user_version=3; CREATE TABLE sample(id TEXT PRIMARY KEY, val TEXT); INSERT INTO sample VALUES(\'k1\', \'v1\')')
+  db.close()
+
+  const backup = prepareStore(file)
+  assert.ok(backup && backup.includes('.v3-') && backup.endsWith('.backup'))
+  assert.equal(statSync(backup).mode & 0o777, 0o600)
+
+  const upgraded = new DatabaseSync(file)
+  upgraded.exec('PRAGMA user_version=' + formatVersion)
+  assert.equal(upgraded.prepare('SELECT val FROM sample WHERE id=?').get('k1')!.val, 'v1')
+  upgraded.close()
+  assert.equal(prepareStore(file), undefined)
+
+  const v5 = new DatabaseSync(file)
+  v5.exec('PRAGMA user_version=5')
+  v5.close()
+  assert.throws(() => prepareStore(file), /newer/)
+})
