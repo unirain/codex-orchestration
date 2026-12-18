@@ -20,8 +20,7 @@ export interface ActivityInput {
   status: ActivityStatus
   summary: string
   summaryMode?: 'replace' | 'keep-existing'
-  itemId?: string
-  turnId?: string
+  stepKey?: string
   detail?: string
   detailMode?: 'replace' | 'append'
   timestamp?: number
@@ -42,8 +41,6 @@ export interface ActivitySummary {
 }
 
 export interface ActivityEntry extends ActivitySummary {
-  itemId?: string
-  turnId?: string
   detail?: string
 }
 
@@ -110,6 +107,13 @@ function toSummary(entry: ActivityEntry): ActivitySummary {
   }
 }
 
+function toEntry(entry: ActivityEntry): ActivityEntry {
+  return {
+    ...toSummary(entry),
+    ...(entry.detail !== undefined ? { detail: entry.detail } : {}),
+  }
+}
+
 export class ActivityFeed implements ReadOnlyActivityFeed {
   readonly instanceId: string
   private readonly maxPerOwner: number
@@ -118,6 +122,8 @@ export class ActivityFeed implements ReadOnlyActivityFeed {
   private readonly now: () => number
   private readonly entriesByOwner = new Map<string, ActivityEntry[]>()
   private readonly seqIndex = new Map<number, ActivityEntry>()
+  private readonly stepIndex = new Map<string, ActivityEntry>()
+  private readonly entryStepKey = new WeakMap<ActivityEntry, string>()
   private nextSeq = 0
 
   constructor(options: ActivityFeedOptions = {}) {
@@ -138,14 +144,27 @@ export class ActivityFeed implements ReadOnlyActivityFeed {
     return this.nextSeq
   }
 
+  private unbindStep(entry: ActivityEntry) {
+    const compositeKey = this.entryStepKey.get(entry)
+    if (compositeKey !== undefined) {
+      if (this.stepIndex.get(compositeKey) === entry) {
+        this.stepIndex.delete(compositeKey)
+      }
+      this.entryStepKey.delete(entry)
+    }
+  }
+
   record(input: ActivityInput): ActivityEntry {
     const owner = typeof input.owner === 'string' && input.owner.trim() ? input.owner.trim() : 'main'
     const secrets = this.secrets()
     const ts = input.timestamp ?? this.now()
     const summary = sanitizeSummary(input.summary, secrets)
-    const rawDetail = typeof input.detail === 'string' && input.detail.length > 0
-      ? input.detail.replace(ANSI_ESCAPE_RE, '').replace(/\r\n?/g, '\n').replace(DETAIL_CONTROL_RE, '')
-      : undefined
+    const rawDetail =
+      typeof input.detail === 'string' && input.detail.length > 0
+        ? input.detail.replace(ANSI_ESCAPE_RE, '').replace(/\r\n?/g, '\n').replace(DETAIL_CONTROL_RE, '')
+        : undefined
+    const stepCompositeKey =
+      typeof input.stepKey === 'string' && input.stepKey.length > 0 ? `${owner}\0${input.stepKey}` : undefined
 
     let list = this.entriesByOwner.get(owner)
     if (!list) {
@@ -153,49 +172,47 @@ export class ActivityFeed implements ReadOnlyActivityFeed {
       this.entriesByOwner.set(owner, list)
     }
 
-    const existingIndex = input.itemId
-      ? list.findIndex(
-          (entry) =>
-            entry.itemId === input.itemId &&
-            (!input.turnId || !entry.turnId || entry.turnId === input.turnId),
-        )
-      : -1
+    const candidate = stepCompositeKey ? this.stepIndex.get(stepCompositeKey) : undefined
+    const canMerge =
+      candidate !== undefined &&
+      (candidate.status === 'started' || candidate.status === 'running') &&
+      input.status !== 'started'
 
-    if (existingIndex >= 0) {
-      const existing = list[existingIndex]
-      this.seqIndex.delete(existing.seq)
+    if (canMerge) {
+      this.seqIndex.delete(candidate.seq)
       const seq = ++this.nextSeq
-      existing.seq = seq
-      existing.kind = input.kind
-      existing.status = input.status
-      if (!existing.turnId && input.turnId) existing.turnId = input.turnId
+      candidate.seq = seq
+      candidate.kind = input.kind
+      candidate.status = input.status
       if (input.summaryMode !== 'keep-existing') {
-        existing.summary = summary
+        candidate.summary = summary
       }
       if (input.status === 'completed' || input.status === 'failed' || input.status === 'info') {
-        const endedAt = Math.max(existing.startedAt, ts)
-        existing.endedAt = endedAt
-        existing.durationMs = endedAt - existing.startedAt
+        const endedAt = Math.max(candidate.startedAt, ts)
+        candidate.endedAt = endedAt
+        candidate.durationMs = endedAt - candidate.startedAt
+        this.unbindStep(candidate)
       }
       if (rawDetail !== undefined) {
         const combined =
-          input.detailMode === 'append' && existing.detail !== undefined
-            ? existing.detail + rawDetail
+          input.detailMode === 'append' && candidate.detail !== undefined
+            ? candidate.detail + rawDetail
             : rawDetail
         const redacted = redact(combined, secrets)
         const tailed = tailBytes(redacted, this.maxDetailBytes)
-        existing.detail = tailed.text
-        existing.truncated =
-          input.detailMode === 'append' ? existing.truncated || tailed.truncated : tailed.truncated
-        existing.hasDetail = existing.detail.length > 0
+        candidate.detail = tailed.text
+        candidate.truncated =
+          input.detailMode === 'append' ? candidate.truncated || tailed.truncated : tailed.truncated
+        candidate.hasDetail = candidate.detail.length > 0
       }
 
-      if (existingIndex !== list.length - 1) {
-        list.splice(existingIndex, 1)
-        list.push(existing)
+      const idx = list.indexOf(candidate)
+      if (idx >= 0 && idx !== list.length - 1) {
+        list.splice(idx, 1)
+        list.push(candidate)
       }
-      this.seqIndex.set(seq, existing)
-      return { ...existing }
+      this.seqIndex.set(seq, candidate)
+      return toEntry(candidate)
     }
 
     const seq = ++this.nextSeq
@@ -221,18 +238,24 @@ export class ActivityFeed implements ReadOnlyActivityFeed {
       ...(terminal ? { endedAt: ts, durationMs: 0 } : {}),
       hasDetail: typeof detail === 'string' && detail.length > 0,
       truncated,
-      ...(input.itemId ? { itemId: input.itemId } : {}),
-      ...(input.turnId ? { turnId: input.turnId } : {}),
       ...(detail !== undefined ? { detail } : {}),
+    }
+
+    if (stepCompositeKey && !terminal) {
+      const prior = this.stepIndex.get(stepCompositeKey)
+      if (prior) this.unbindStep(prior)
+      this.stepIndex.set(stepCompositeKey, entry)
+      this.entryStepKey.set(entry, stepCompositeKey)
     }
 
     list.push(entry)
     while (list.length > this.maxPerOwner) {
       const evicted = list.shift()!
       this.seqIndex.delete(evicted.seq)
+      this.unbindStep(evicted)
     }
     this.seqIndex.set(seq, entry)
-    return { ...entry }
+    return toEntry(entry)
   }
 
   list(options: ActivityListOptions = {}): ActivitySummary[] {
@@ -263,6 +286,6 @@ export class ActivityFeed implements ReadOnlyActivityFeed {
   detail(seq: number): ActivityEntry | undefined {
     if (!Number.isSafeInteger(seq) || seq <= 0) return undefined
     const entry = this.seqIndex.get(seq)
-    return entry ? { ...entry } : undefined
+    return entry ? toEntry(entry) : undefined
   }
 }

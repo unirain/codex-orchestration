@@ -53,8 +53,7 @@ test('ActivityFeed merges 200 same-item outputDelta updates without evicting oth
     kind: 'command',
     status: 'started',
     summary: 'Run command: npm test',
-    itemId: 'cmd-42',
-    turnId: 'turn-1',
+    stepKey: 'turn-1:cmd-42',
   })
 
   for (let i = 0; i < 200; i++) {
@@ -65,8 +64,7 @@ test('ActivityFeed merges 200 same-item outputDelta updates without evicting oth
       status: 'running',
       summary: 'Command output',
       summaryMode: 'keep-existing',
-      itemId: 'cmd-42',
-      turnId: 'turn-1',
+      stepKey: 'turn-1:cmd-42',
       detail: `块${i}:` + '中'.repeat(20) + '\n',
       detailMode: 'append',
     })
@@ -78,8 +76,7 @@ test('ActivityFeed merges 200 same-item outputDelta updates without evicting oth
     kind: 'command',
     status: 'completed',
     summary: 'Command completed: npm test (exit 0)',
-    itemId: 'cmd-42',
-    turnId: 'turn-1',
+    stepKey: 'turn-1:cmd-42',
   })
 
   const entries = feed.list({ owner: 'ticket-merge' })
@@ -100,6 +97,61 @@ test('ActivityFeed merges 200 same-item outputDelta updates without evicting oth
   assert.ok(Buffer.byteLength(full.detail, 'utf8') <= 4096)
   assert.ok(!full.detail.includes('\uFFFD'))
   assert.equal(full.truncated, true)
+  assert.equal('turnId' in full, false)
+  assert.equal('itemId' in full, false)
+  assert.equal('stepKey' in full, false)
+})
+
+test('ActivityFeed isolates new lifecycle rounds when a stepKey reaches terminal state or restarts', () => {
+  let clock = 5_000
+  const feed = new ActivityFeed({ now: () => clock })
+  feed.record({
+    owner: 'ticket-round',
+    kind: 'lifecycle',
+    status: 'started',
+    summary: 'Opening worker session',
+    stepKey: 'session-open:ticket-round',
+  })
+  clock += 500
+  const failed = feed.record({
+    owner: 'ticket-round',
+    kind: 'error',
+    status: 'failed',
+    summary: 'Session open failed: timeout',
+    detail: 'first attempt timed out',
+    stepKey: 'session-open:ticket-round',
+  })
+  assert.equal(failed.durationMs, 500)
+
+  clock += 1_000
+  feed.record({
+    owner: 'ticket-round',
+    kind: 'lifecycle',
+    status: 'started',
+    summary: 'Opening worker session',
+    stepKey: 'session-open:ticket-round',
+  })
+  clock += 200
+  const succeeded = feed.record({
+    owner: 'ticket-round',
+    kind: 'lifecycle',
+    status: 'completed',
+    summary: 'Session ready',
+    stepKey: 'session-open:ticket-round',
+  })
+
+  const rows = feed.list({ owner: 'ticket-round' })
+  assert.equal(rows.length, 2)
+  assert.equal(rows[0].seq, failed.seq)
+  assert.equal(rows[0].status, 'failed')
+  assert.equal(rows[0].durationMs, 500)
+  assert.equal(rows[1].seq, succeeded.seq)
+  assert.equal(rows[1].status, 'completed')
+  assert.equal(rows[1].startedAt, 6_500)
+  assert.equal(rows[1].endedAt, 6_700)
+  assert.equal(rows[1].durationMs, 200)
+  assert.equal(rows[1].hasDetail, false)
+  assert.equal(feed.detail(succeeded.seq)?.detail, undefined)
 })
 
 test('ActivityFeed redacts configured secrets, tokens, headers, credential URLs and strips ANSI/control chars', () => {
@@ -120,7 +172,7 @@ test('ActivityFeed redacts configured secrets, tokens, headers, credential URLs 
     kind: 'command',
     status: 'failed',
     summary: sample,
-    itemId: 'sec-1',
+    stepKey: 'sec-1',
     detail: 'A'.repeat(4150) + '\n\u001b]0;title\u0007' + sample,
   })
 
@@ -130,7 +182,7 @@ test('ActivityFeed redacts configured secrets, tokens, headers, credential URLs 
     kind: 'command',
     status: 'running',
     summary: 'Chunked output',
-    itemId: 'sec-split',
+    stepKey: 'sec-split',
     detail: 'prefix ghp_splitpart1',
     detailMode: 'append',
   })
@@ -139,7 +191,7 @@ test('ActivityFeed redacts configured secrets, tokens, headers, credential URLs 
     kind: 'command',
     status: 'completed',
     summary: 'Chunked output',
-    itemId: 'sec-split',
+    stepKey: 'sec-split',
     detail: 'part2abcdef123 suffix',
     detailMode: 'append',
   })
@@ -182,7 +234,35 @@ test('ActivityFeed incremental list supports afterSeq and limit pagination witho
 
 test('src/host/activity.ts remains Provider-agnostic with zero Codex-specific fields', () => {
   const source = readFileSync(new URL('../src/host/activity.ts', import.meta.url), 'utf8')
-  assert.doesNotMatch(source, /codex|app-server|outputDelta|patchUpdated|summaryTextDelta|item\/started/i)
+  assert.doesNotMatch(source, /codex|app-server|outputDelta|patchUpdated|summaryTextDelta|item\/started|turnId|itemId|threadId|codexErrorInfo/i)
+  const feed = new ActivityFeed()
+  const entry = feed.record({
+    owner: 'main',
+    kind: 'lifecycle',
+    status: 'started',
+    summary: 'Check keys',
+    stepKey: 'internal-key',
+    detail: 'some detail',
+  })
+  const allowedKeys = new Set([
+    'seq',
+    'instanceId',
+    'owner',
+    'kind',
+    'status',
+    'summary',
+    'startedAt',
+    'endedAt',
+    'durationMs',
+    'hasDetail',
+    'truncated',
+    'detail',
+  ])
+  for (const obj of [entry, feed.detail(entry.seq)!]) {
+    for (const k of Object.keys(obj)) {
+      assert.ok(allowedKeys.has(k), `Unexpected field on ActivityEntry: ${k}`)
+    }
+  }
 })
 
 test('Host records lifecycle activities in memory with redaction, zero host_turns growth, and clears on restart', async (t) => {

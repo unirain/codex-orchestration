@@ -83,6 +83,7 @@ export class Host {
   private observing = new Map<string, number>()
   private sleeping = new Map<string, number>()
   private activityFeed: ActivityFeed
+  private activityStepSeq = 0
   constructor(config: Config, dir: string) {
     this.config = config
     this.dir = dir
@@ -438,6 +439,8 @@ export class Host {
     const model = existing
       ? (existing.model ?? existing.requestedModel ?? undefined)
       : (override ?? (cfg.provider === 'deepseek' ? 'deepseek-flash' : undefined))
+    const openStep = `session-open:${owner}:${++this.activityStepSeq}`
+    const prepareStep = `prepare:${owner}:${++this.activityStepSeq}`
     this.recordActivity({
       owner,
       kind: 'lifecycle',
@@ -445,7 +448,7 @@ export class Host {
       summary: main
         ? (existing ? 'Resuming main session' : 'Opening main session')
         : (existing ? 'Resuming worker session' : 'Opening worker session'),
-      itemId: 'session-open:' + owner,
+      stepKey: openStep,
     })
     try {
       if (retained?.environment) {
@@ -457,7 +460,7 @@ export class Host {
           kind: 'lifecycle',
           status: 'started',
           summary: 'Preparing ticket workspace and runtime',
-          itemId: 'prepare:' + owner,
+          stepKey: prepareStep,
         })
         const gh = cfg.github
         const gitEnv = gh
@@ -491,7 +494,7 @@ export class Host {
           kind: 'lifecycle',
           status: 'completed',
           summary: 'Prepared ticket workspace and runtime',
-          itemId: 'prepare:' + owner,
+          stepKey: prepareStep,
         })
       }
       const homeEnv: NodeJS.ProcessEnv = {
@@ -527,7 +530,12 @@ export class Host {
           }
         },
         onEvent: (e) => this.event(owner, e),
-        onActivity: (activity) => this.recordActivity({ owner, ...activity }),
+        onActivity: ({ itemId, turnId, ...rest }) =>
+          this.recordActivity({
+            owner,
+            ...rest,
+            ...(itemId ? { stepKey: `${turnId ?? ''}:${itemId}` } : {}),
+          }),
       })
       const opts = {
         cwd: main ? mainCwd : '/workspace',
@@ -584,7 +592,7 @@ export class Host {
         kind: 'lifecycle',
         status: 'completed',
         summary: (existing ? 'Session resumed' : 'Session ready') + (opened.model ? ' (' + opened.model + ')' : ''),
-        itemId: 'session-open:' + owner,
+        stepKey: openStep,
       })
       return result
     } catch (e) {
@@ -594,7 +602,7 @@ export class Host {
         status: 'failed',
         summary: 'Session open failed: ' + asError(e),
         detail: asError(e),
-        itemId: 'session-open:' + owner,
+        stepKey: openStep,
       })
       await session?.close().catch(() => {})
       if (!retained) await environment?.close().catch(() => {})
@@ -663,7 +671,7 @@ export class Host {
       kind: 'command',
       status: 'started',
       summary: 'Test started: ' + command,
-      itemId: 'test:' + id,
+      stepKey: 'test:' + id,
     })
     const abort = new AbortController()
     const done = w.environment
@@ -698,7 +706,7 @@ export class Host {
             command +
             (result.code !== null && result.code !== undefined ? ' (exit ' + result.code + ')' : ''),
           detail: result.output,
-          itemId: 'test:' + id,
+          stepKey: 'test:' + id,
         })
       })
       .catch((e) => {
@@ -717,7 +725,7 @@ export class Host {
           status: 'failed',
           summary: 'Test ' + status + ': ' + command,
           detail: asError(e),
-          itemId: 'test:' + id,
+          stepKey: 'test:' + id,
         })
       })
       .finally(() => this.tests.delete(id))
@@ -807,8 +815,7 @@ export class Host {
         kind: 'lifecycle',
         status: 'info',
         summary: 'Token usage: ' + e.totalTokens,
-        turnId: e.turnId,
-        itemId: 'usage:' + e.turnId,
+        stepKey: 'usage:' + e.turnId,
       })
     } else if (e.type === 'started') {
       const r = this.db
@@ -834,8 +841,7 @@ export class Host {
         kind: 'lifecycle',
         status: 'started',
         summary: owner === MAIN ? 'Evaluating candidate' : 'Worker turn started',
-        turnId: e.turnId,
-        itemId: 'turn:' + e.turnId,
+        stepKey: 'turn:' + e.turnId,
       })
     } else if (e.type === 'completed') {
       const r = this.db
@@ -855,8 +861,7 @@ export class Host {
         kind: 'lifecycle',
         status: e.status === 'completed' ? 'completed' : 'failed',
         summary: 'Turn ' + e.status + (e.errorCode ? ' (' + e.errorCode + ')' : ''),
-        turnId: e.turnId,
-        itemId: 'turn:' + e.turnId,
+        stepKey: 'turn:' + e.turnId,
       })
     } else if (e.type === 'error') {
       this.recordActivity({
@@ -864,7 +869,6 @@ export class Host {
         kind: 'error',
         status: e.willRetry ? 'running' : 'failed',
         summary: 'Session error: ' + e.errorCode + (e.willRetry ? ' (retrying)' : ''),
-        turnId: e.turnId,
       })
     } else if (e.type === 'disconnected' && !this.stop && this.live.has(owner)) {
       this.db.prepare('INSERT OR IGNORE INTO host_recovery VALUES(?)').run(owner)
@@ -898,7 +902,7 @@ export class Host {
           Math.round(intervals[r.attempt] / 1000) +
           's): ' +
           reason,
-        itemId: 'retry:' + r.id,
+        stepKey: `retry:${r.id}:${r.attempt + 1}`,
       })
       return
     }
@@ -1124,12 +1128,13 @@ export class Host {
   private async recover(owner: string) {
     if (this.reconciling.has(owner) || this.sleeping.get(owner)! > Date.now()) return
     this.reconciling.add(owner)
+    const recoveryStep = `recovery:${owner}:${++this.activityStepSeq}`
     this.recordActivity({
       owner,
       kind: 'lifecycle',
       status: 'started',
       summary: this.disconnected.has(owner) ? 'Reconciling disconnected session' : 'Recovering session state',
-      itemId: 'recovery:' + owner,
+      stepKey: recoveryStep,
     })
     try {
       const { recoverOwner } = await import('./recovery.ts')
@@ -1153,7 +1158,7 @@ export class Host {
           kind: 'lifecycle',
           status: 'completed',
           summary: result === 'observing' ? 'Disconnected session reattached (observing)' : 'Disconnected session reconciled',
-          itemId: 'recovery:' + owner,
+          stepKey: recoveryStep,
         })
         return
       }
@@ -1175,7 +1180,7 @@ export class Host {
         kind: 'lifecycle',
         status: 'completed',
         summary: 'Session recovery completed',
-        itemId: 'recovery:' + owner,
+        stepKey: recoveryStep,
       })
     } catch (e) {
       this.fault(owner, e)
@@ -1248,7 +1253,7 @@ export class Host {
             kind: 'lifecycle',
             status: 'started',
             summary: 'Starting retry attempt ' + (r.attempt + 1),
-            itemId: 'retry:' + r.id,
+            stepKey: `retry:${r.id}:${r.attempt}`,
           })
           await this.run(r, await this.session(r.owner))
         } catch (e) {
