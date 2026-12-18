@@ -2,6 +2,7 @@ import type { StagedReviewComment } from '../types.ts'
 
 const THEME_KEY = 'orch.web.theme.v1'
 const DRAFT_PREFIX = 'orch.web.draft.v1:'
+const INIT_DRAFT_PREFIX = 'orch.web.init-draft.v1:'
 const REVIEW_PREFIX = 'orch.web.review.v1:'
 
 export type ThemeMode = 'light' | 'dark'
@@ -47,6 +48,35 @@ export function saveComposerDraft(repoKey: string, text: string): void {
       storage?.removeItem(DRAFT_PREFIX + repoKey)
     } else {
       storage?.setItem(DRAFT_PREFIX + repoKey, text)
+    }
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export function initiativeDraftStorageKey(repoKey: string, initiativeId: string): string {
+  return `${INIT_DRAFT_PREFIX}${repoKey}::${initiativeId}`
+}
+
+export function loadInitiativeDraft(repoKey: string, initiativeId: string): string {
+  if (!repoKey || !initiativeId) return ''
+  const storage = safeLocalStorage()
+  try {
+    return storage?.getItem(initiativeDraftStorageKey(repoKey, initiativeId)) ?? ''
+  } catch {
+    return ''
+  }
+}
+
+export function saveInitiativeDraft(repoKey: string, initiativeId: string, text: string): void {
+  if (!repoKey || !initiativeId) return
+  const storage = safeLocalStorage()
+  const key = initiativeDraftStorageKey(repoKey, initiativeId)
+  try {
+    if (!text) {
+      storage?.removeItem(key)
+    } else {
+      storage?.setItem(key, text)
     }
   } catch {
     // ignore quota errors

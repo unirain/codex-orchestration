@@ -4,6 +4,13 @@ import type {
   AuthExchangeResponse,
   ChatEvent,
   GrantCheckResponse,
+  InitiativeApproveResponse,
+  InitiativeArchiveResponse,
+  InitiativeDetailResponse,
+  InitiativeMessageResponse,
+  InitiativeSpawnResponse,
+  InitiativeSpawnTaskInput,
+  InitiativesListResponse,
   ReposDiscoveryResponse,
   RepoSummary,
   RetryResponse,
@@ -12,6 +19,7 @@ import type {
   ReviewReceipt,
   ReviewStrategy,
   TicketChangesResponse,
+  TraceResponse,
   WorkbenchView,
 } from '../types.ts'
 
@@ -293,9 +301,81 @@ export class WorkbenchApiClient {
     return this.get(`/api/v1/repos/${encodeURIComponent(repoKey)}/tickets/${encodeURIComponent(ticketId)}`)
   }
 
-  async getTrace(repoKey: string, triggerId: string): Promise<Record<string, unknown>> {
-    return this.get(
-      `/api/v1/repos/${encodeURIComponent(repoKey)}/trace?trigger=${encodeURIComponent(triggerId)}`,
+  async getTrace(repoKey: string, triggerId: string): Promise<TraceResponse> {
+    return this.trace(repoKey, { trigger: triggerId })
+  }
+
+  async trace(
+    repoKey: string,
+    query: { trigger?: string; ticket?: string; initiative?: string },
+  ): Promise<TraceResponse> {
+    const params = new URLSearchParams()
+    if (query.trigger) params.set('trigger', query.trigger)
+    else if (query.ticket) params.set('ticket', query.ticket)
+    else if (query.initiative) params.set('initiative', query.initiative)
+    return this.get<TraceResponse>(
+      `/api/v1/repos/${encodeURIComponent(repoKey)}/trace?${params.toString()}`,
+    )
+  }
+
+  async listInitiatives(repoKey: string): Promise<InitiativesListResponse> {
+    return this.get<InitiativesListResponse>(
+      `/api/v1/repos/${encodeURIComponent(repoKey)}/initiatives`,
+    )
+  }
+
+  async getInitiative(repoKey: string, initiativeId: string): Promise<InitiativeDetailResponse> {
+    return this.get<InitiativeDetailResponse>(
+      `/api/v1/repos/${encodeURIComponent(repoKey)}/initiatives/${encodeURIComponent(initiativeId)}`,
+    )
+  }
+
+  async sendInitiativeMessage(
+    repoKey: string,
+    initiativeId: string,
+    payload: { repository: string; id: string; text: string },
+  ): Promise<InitiativeMessageResponse> {
+    return this.post<InitiativeMessageResponse>(
+      `/api/v1/repos/${encodeURIComponent(repoKey)}/initiatives/${encodeURIComponent(initiativeId)}/message`,
+      payload,
+    )
+  }
+
+  async approveInitiativeDoc(
+    repoKey: string,
+    initiativeId: string,
+    payload: { repository: string; docPath: string; sha256: string; approver?: string },
+  ): Promise<InitiativeApproveResponse> {
+    return this.post<InitiativeApproveResponse>(
+      `/api/v1/repos/${encodeURIComponent(repoKey)}/initiatives/${encodeURIComponent(initiativeId)}/approve`,
+      payload,
+    )
+  }
+
+  async spawnInitiativeTickets(
+    repoKey: string,
+    initiativeId: string,
+    payload: {
+      repository: string
+      id: string
+      approvalId: string
+      tasks: InitiativeSpawnTaskInput[]
+    },
+  ): Promise<InitiativeSpawnResponse> {
+    return this.post<InitiativeSpawnResponse>(
+      `/api/v1/repos/${encodeURIComponent(repoKey)}/initiatives/${encodeURIComponent(initiativeId)}/spawn`,
+      payload,
+    )
+  }
+
+  async archiveInitiative(
+    repoKey: string,
+    initiativeId: string,
+    repository: string,
+  ): Promise<InitiativeArchiveResponse> {
+    return this.post<InitiativeArchiveResponse>(
+      `/api/v1/repos/${encodeURIComponent(repoKey)}/initiatives/${encodeURIComponent(initiativeId)}/archive`,
+      { repository },
     )
   }
 

@@ -7,6 +7,7 @@ export interface RepoCapabilities {
   review: boolean
   retry: boolean
   grantCheck: boolean
+  initiatives?: boolean
 }
 
 export interface RepoSummary {
@@ -94,6 +95,8 @@ export interface WorkbenchTicket {
   question?: TicketQuestion
   mandate?: TicketMandate | string
   initiativeId?: string | null
+  initiativeSlug?: string | null
+  approvalId?: string | null
   deniedTargets?: string[]
   tests?: TicketTestRun[]
   pulls?: { number: number; settled: boolean }[]
@@ -106,6 +109,26 @@ export interface WorkbenchTicket {
 export interface WorkbenchFault {
   owner: string
   message: string
+}
+
+export type InitiativeStageName =
+  | 'discovery'
+  | 'intent'
+  | 'spec'
+  | 'plan'
+  | 'awaiting_approval'
+  | 'executing'
+  | 'completed'
+  | 'archived'
+
+export interface ActiveInitiativeSummary {
+  id: string
+  title: string
+  slug: string
+  stage: InitiativeStageName | string
+  pendingApproval: boolean
+  ticketIds: string[]
+  updatedAt: number
 }
 
 export interface WorkbenchView {
@@ -125,12 +148,181 @@ export interface WorkbenchView {
   tokens?: { main: number; worker: number; design: number }
   models?: { main: string | null; worker: string | null; design: string | null }
   tickets: WorkbenchTicket[]
-  activeInitiatives: unknown[]
+  activeInitiatives: ActiveInitiativeSummary[]
   latestActivitySeq: number
   latestChatSeq?: number
   latest?: number
   faults: WorkbenchFault[]
   deniedTargets?: { ticketId: string; target: string }[]
+}
+
+export interface InitiativeListItem {
+  id: string
+  title: string
+  slug: string
+  stage: InitiativeStageName | string
+  model?: string | null
+  requestedModel?: string | null
+  createdAt: number
+  updatedAt: number
+  archivedAt: number | null
+  docCount: number
+  pendingApproval: boolean
+  ticketCount: number
+  ticketIds: string[]
+}
+
+export interface InitiativesListResponse {
+  repo: string
+  initiatives: InitiativeListItem[]
+}
+
+export interface InitiativeApproval {
+  id: string
+  initiativeId: string
+  docPath: string
+  sha256: string
+  approver: string
+  approvedAt: number
+}
+
+export type DocApprovalStatus = 'valid' | 'stale' | 'unapproved'
+
+export interface InitiativeDoc {
+  filename: string
+  path: string
+  bytes: number
+  sha256: string
+  content: string
+  approvalStatus: DocApprovalStatus
+  latestApproval?: InitiativeApproval | null
+}
+
+export interface ProposedTicket {
+  tempId?: string
+  title: string
+  scope: string
+  selected: boolean
+}
+
+export interface InitiativeLinkedTicket {
+  ticketId: string
+  taskTitle: string
+  approvalId: string
+  createdAt: number
+  title: string
+  status: string
+  stage?: TicketStage
+  mandate?: TicketMandate | string
+}
+
+export interface InitiativeTurn {
+  id: string
+  triggerId: string
+  text: string
+  state: string
+  attempt: number
+}
+
+export interface InitiativeDetailInfo {
+  id: string
+  title: string
+  slug: string
+  stage: InitiativeStageName | string
+  model?: string | null
+  requestedModel?: string | null
+  hasSession?: boolean
+  createdAt: number
+  updatedAt: number
+  archivedAt: number | null
+}
+
+export interface InitiativeDetailResponse {
+  repo: string
+  initiative: InitiativeDetailInfo
+  docs: InitiativeDoc[]
+  approvals: InitiativeApproval[]
+  proposedTickets?: ProposedTicket[]
+  tickets: InitiativeLinkedTicket[]
+  turns: InitiativeTurn[]
+}
+
+export interface InitiativeMessageResponse {
+  ok: true
+  id: string
+  initiativeId: string
+  slug: string
+  stage: string
+  turnQueueId?: string
+  messageId?: string
+  status: string
+}
+
+export interface InitiativeApproveResponse {
+  ok: true
+  initiativeId: string
+  slug: string
+  stage: string
+  approval: InitiativeApproval
+  proposedTickets?: ProposedTicket[]
+}
+
+export interface InitiativeSpawnTaskInput {
+  title: string
+  scope: string
+  selected: boolean
+}
+
+export interface InitiativeSpawnResponse {
+  ok: true
+  id: string
+  initiativeId: string
+  slug: string
+  approvalId: string
+  docSha256: string
+  stage: string
+  tickets: Array<{
+    ticketId: string
+    triggerId: string
+    title: string
+    scope: string
+    mandate: TicketMandate
+  }>
+}
+
+export interface InitiativeArchiveResponse {
+  ok: true
+  id: string
+  slug: string
+  stage: 'archived'
+  archivedAt: number
+}
+
+export interface TraceTicketInitiativeInfo {
+  initiativeId: string
+  slug: string
+  title: string
+  stage: string
+  approvalId: string
+  docPath: string
+  docSha256: string
+}
+
+export interface TraceResponse {
+  initiative?: InitiativeDetailInfo | null
+  approvals?: InitiativeApproval[]
+  tickets?: Array<{
+    id: string
+    mandate?: TicketMandate | string
+    assignments?: Array<Record<string, unknown>>
+    ended?: unknown
+    initiative?: TraceTicketInitiativeInfo | null
+    history?: unknown[]
+    deliveries?: unknown[]
+    tests?: unknown[]
+  }>
+  channel?: unknown[]
+  trigger?: Record<string, unknown>
 }
 
 export interface ChatEvent {
@@ -139,6 +331,7 @@ export interface ChatEvent {
   kind: string
   text: string
   ticket?: string
+  initiative?: string
 }
 
 export interface ActivitySummary {
@@ -309,4 +502,10 @@ export interface SSEActivityBatchPayload {
   instanceId: string
   latestSeq: number
   items: ActivitySummary[]
+}
+
+export interface SSEInitiativeUpdatePayload {
+  repoKey: string
+  repository: string
+  initiatives: ActiveInitiativeSummary[]
 }

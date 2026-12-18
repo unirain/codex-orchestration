@@ -6,8 +6,12 @@ import type {
   ChatEvent,
   ConfigWarning,
   GrantCheckResponse,
+  InitiativeDetailResponse,
+  InitiativeListItem,
+  InitiativeSpawnTaskInput,
   RepoSummary,
   TicketChangesResponse,
+  TraceResponse,
   WorkbenchView,
 } from '../types.ts'
 
@@ -67,6 +71,10 @@ export interface ContractFixtureState {
   grantCheckResponses: Record<string, GrantCheckResponse>
   grantCheckDelayMs?: number
   reviewConflictTrees?: Record<string, string>
+  initiatives?: Record<string, InitiativeDetailResponse[]>
+  traces?: Record<string, TraceResponse>
+  spawnDelayMs?: number
+  spawnStaleError?: boolean
   expectedToken?: string
   csrfToken: string
 }
@@ -372,7 +380,196 @@ export function createDefaultFixtureState(): ContractFixtureState {
       },
     },
     reviewConflictTrees: {},
+    initiatives: {},
+    traces: {},
   }
+}
+
+export function createPhaseBFixtureState(): ContractFixtureState {
+  const base = createDefaultFixtureState()
+  const demoRepo = base.repos[0]
+  demoRepo.capabilities.initiatives = true
+  demoRepo.activeInitiatives = 2
+
+  const wb = base.workbenches.org__demo
+  wb.capabilities.initiatives = true
+  wb.slots = {
+    worker: { occupied: 1, limit: 4, standardLimit: 3 },
+    design: { active: 1, limit: 2 },
+  }
+  wb.tokens = { main: 1200, worker: 4800, design: 3100 }
+  wb.models = { main: 'gpt-5.4', worker: 'gpt-5.4', design: 'deepseek-reasoner' }
+  wb.tickets[0].initiativeId = 'init-1'
+  wb.tickets[0].initiativeSlug = 'creator-kg'
+  wb.tickets[0].approvalId = 'appr-init-1'
+  wb.activeInitiatives = [
+    {
+      id: 'init-1',
+      title: '达人知识图谱',
+      slug: 'creator-kg',
+      stage: 'awaiting_approval',
+      pendingApproval: true,
+      ticketIds: ['ticket-1'],
+      updatedAt: 1797582000000,
+    },
+    {
+      id: 'init-2',
+      title: '出网监控增强',
+      slug: 'egress-audit',
+      stage: 'spec',
+      pendingApproval: false,
+      ticketIds: [],
+      updatedAt: 1797581500000,
+    },
+  ]
+
+  base.chatEvents.org__demo.push({
+    seq: 3,
+    id: 'reply-1',
+    kind: 'reply',
+    text: '当前有 1 个待批主题和 2 张工单，本次轻问答未创建新工单。',
+  })
+  base.chatEvents.org__demo.push({
+    seq: 4,
+    id: 'init-msg-1',
+    kind: 'initiative',
+    text: '已生成 `plan.md` 与 `spec.md`，请前往文档面板审阅批准。',
+    initiative: 'init-1',
+  })
+
+  base.initiatives = {
+    org__demo: [
+      {
+        repo: 'org/demo',
+        initiative: {
+          id: 'init-1',
+          title: '达人知识图谱',
+          slug: 'creator-kg',
+          stage: 'awaiting_approval',
+          model: 'deepseek-reasoner',
+          requestedModel: 'deepseek-reasoner',
+          hasSession: true,
+          createdAt: 1797581000000,
+          updatedAt: 1797582000000,
+          archivedAt: null,
+        },
+        docs: [
+          {
+            filename: 'intent.md',
+            path: 'docs/initiatives/creator-kg/intent.md',
+            bytes: 120,
+            sha256: 'sha-intent-1111111',
+            content: '# Intent\n统一达人关系图谱查询。',
+            approvalStatus: 'valid',
+            latestApproval: {
+              id: 'appr-intent-1',
+              initiativeId: 'init-1',
+              docPath: 'intent.md',
+              sha256: 'sha-intent-1111111',
+              approver: 'me',
+              approvedAt: 1797581200000,
+            },
+          },
+          {
+            filename: 'spec.md',
+            path: 'docs/initiatives/creator-kg/spec.md',
+            bytes: 210,
+            sha256: 'sha-spec-2222222',
+            content:
+              '# Spec\n\n<script>window.__docXss=true</script>\n\n[bad](javascript:alert(1)) 安全数据契约。',
+            approvalStatus: 'unapproved',
+            latestApproval: null,
+          },
+          {
+            filename: 'plan.md',
+            path: 'docs/initiatives/creator-kg/plan.md',
+            bytes: 340,
+            sha256: 'sha-plan-3333333',
+            content: '# Plan\n- [ ] Build schema\n- [ ] Sync worker\n- [ ] Optional backfill',
+            approvalStatus: 'unapproved',
+            latestApproval: null,
+          },
+        ],
+        approvals: [],
+        proposedTickets: [
+          { tempId: 'task-1', title: 'Build schema', scope: 'Create nodes and edges', selected: true },
+          { tempId: 'task-2', title: 'Sync worker', scope: 'Periodic ingestion', selected: true },
+          { tempId: 'task-3', title: 'Optional backfill', scope: 'Run dry-run backfill', selected: false },
+        ],
+        tickets: [
+          {
+            ticketId: 'ticket-1',
+            taskTitle: 'Fix address validation',
+            approvalId: 'appr-init-1',
+            createdAt: 1797581800000,
+            title: 'Fix address validation',
+            status: 'ready',
+            stage: { stage: 'person', action: 'review' },
+            mandate: { strength: 'explicit', scope: 'Validate email format' },
+          },
+        ],
+        turns: [],
+      },
+      {
+        repo: 'org/demo',
+        initiative: {
+          id: 'init-2',
+          title: '出网监控增强',
+          slug: 'egress-audit',
+          stage: 'spec',
+          model: 'deepseek-reasoner',
+          requestedModel: 'deepseek-reasoner',
+          hasSession: true,
+          createdAt: 1797581000000,
+          updatedAt: 1797581500000,
+          archivedAt: null,
+        },
+        docs: [
+          {
+            filename: 'spec.md',
+            path: 'docs/initiatives/egress-audit/spec.md',
+            bytes: 90,
+            sha256: 'sha-egress-4444444',
+            content: '# Spec\n出网代理日志规范。',
+            approvalStatus: 'stale',
+            latestApproval: {
+              id: 'appr-old',
+              initiativeId: 'init-2',
+              docPath: 'spec.md',
+              sha256: 'sha-old-0000000',
+              approver: 'me',
+              approvedAt: 1797581100000,
+            },
+          },
+        ],
+        approvals: [],
+        proposedTickets: [],
+        tickets: [],
+        turns: [],
+      },
+    ],
+  }
+
+  base.traces = {
+    'org__demo::ticket:ticket-1': {
+      tickets: [
+        {
+          id: 'ticket-1',
+          initiative: {
+            initiativeId: 'init-1',
+            slug: 'creator-kg',
+            title: '达人知识图谱',
+            stage: 'awaiting_approval',
+            approvalId: 'appr-init-1',
+            docPath: 'plan.md',
+            docSha256: 'sha-plan-3333333',
+          },
+        },
+      ],
+    },
+  }
+
+  return base
 }
 
 export function createContractHarness(state: ContractFixtureState = createDefaultFixtureState()) {
@@ -627,6 +824,192 @@ export function createContractHarness(state: ContractFixtureState = createDefaul
         retried: decodeURIComponent(retryMatch[1]),
         assignmentId: 'assignment:1',
         status: 'queued',
+      })
+    }
+
+    if (method === 'GET' && subPath === 'trace') {
+      const ticketQ = url.searchParams.get('ticket')
+      const initQ = url.searchParams.get('initiative')
+      const trigQ = url.searchParams.get('trigger')
+      const key = ticketQ
+        ? `${repoKey}::ticket:${ticketQ}`
+        : initQ
+          ? `${repoKey}::init:${initQ}`
+          : `${repoKey}::trig:${trigQ ?? ''}`
+      return jsonResponse(200, state.traces?.[key] ?? { tickets: [], channel: [] })
+    }
+
+    if (method === 'GET' && subPath === 'initiatives') {
+      if (repo.legacy || repo.capabilities.initiatives === false) {
+        return jsonResponse(422, { code: 'LEGACY_HOST', error: 'Legacy host' })
+      }
+      const list: InitiativeListItem[] = (state.initiatives?.[repoKey] ?? []).map((d) => ({
+        id: d.initiative.id,
+        title: d.initiative.title,
+        slug: d.initiative.slug,
+        stage: d.initiative.stage,
+        model: d.initiative.model,
+        requestedModel: d.initiative.requestedModel,
+        createdAt: d.initiative.createdAt,
+        updatedAt: d.initiative.updatedAt,
+        archivedAt: d.initiative.archivedAt,
+        docCount: d.docs.length,
+        pendingApproval: d.docs.some((doc) => doc.approvalStatus !== 'valid'),
+        ticketCount: d.tickets.length,
+        ticketIds: d.tickets.map((t) => t.ticketId),
+      }))
+      return jsonResponse(200, { repo: repo.repository, initiatives: list })
+    }
+
+    const initShowMatch = /^initiatives\/([^/]+)$/.exec(subPath)
+    if (method === 'GET' && initShowMatch) {
+      if (repo.legacy || repo.capabilities.initiatives === false) {
+        return jsonResponse(422, { code: 'LEGACY_HOST', error: 'Legacy host' })
+      }
+      const idOrSlug = decodeURIComponent(initShowMatch[1])
+      const detail = (state.initiatives?.[repoKey] ?? []).find(
+        (d) => d.initiative.id === idOrSlug || d.initiative.slug === idOrSlug,
+      )
+      if (!detail) return jsonResponse(404, { code: 'INITIATIVE_NOT_FOUND', error: 'Unknown initiative' })
+      return jsonResponse(200, detail)
+    }
+
+    const initMsgMatch = /^initiatives\/([^/]+)\/message$/.exec(subPath)
+    if (method === 'POST' && initMsgMatch) {
+      const idOrSlug = decodeURIComponent(initMsgMatch[1])
+      const detail = (state.initiatives?.[repoKey] ?? []).find(
+        (d) => d.initiative.id === idOrSlug || d.initiative.slug === idOrSlug,
+      )
+      if (!detail) return jsonResponse(404, { code: 'INITIATIVE_NOT_FOUND', error: 'Unknown initiative' })
+      if (detail.initiative.stage === 'archived') {
+        return jsonResponse(409, { code: 'INITIATIVE_ARCHIVED', error: 'Initiative archived' })
+      }
+      return jsonResponse(200, {
+        ok: true,
+        id: parsedBody?.id,
+        initiativeId: detail.initiative.id,
+        slug: detail.initiative.slug,
+        stage: detail.initiative.stage,
+        status: 'queued',
+      })
+    }
+
+    const initApproveMatch = /^initiatives\/([^/]+)\/approve$/.exec(subPath)
+    if (method === 'POST' && initApproveMatch) {
+      const idOrSlug = decodeURIComponent(initApproveMatch[1])
+      const detail = (state.initiatives?.[repoKey] ?? []).find(
+        (d) => d.initiative.id === idOrSlug || d.initiative.slug === idOrSlug,
+      )
+      if (!detail) return jsonResponse(404, { code: 'INITIATIVE_NOT_FOUND', error: 'Unknown initiative' })
+      if (detail.initiative.stage === 'archived') {
+        return jsonResponse(409, { code: 'INITIATIVE_ARCHIVED', error: 'Initiative archived' })
+      }
+      const docPath = String(parsedBody?.docPath ?? '')
+      const doc = detail.docs.find((d) => d.filename === docPath)
+      if (!doc) return jsonResponse(404, { code: 'DOC_NOT_FOUND', error: 'Doc not found' })
+      if (doc.sha256 !== parsedBody?.sha256) {
+        return jsonResponse(409, {
+          code: 'DOC_HASH_MISMATCH',
+          error: 'Document hash mismatch',
+          currentSha256: doc.sha256,
+        })
+      }
+      const approval = {
+        id: `appr-${docPath}-${Date.now()}`,
+        initiativeId: detail.initiative.id,
+        docPath,
+        sha256: doc.sha256,
+        approver: String(parsedBody?.approver ?? 'me'),
+        approvedAt: Date.now(),
+      }
+      doc.approvalStatus = 'valid'
+      doc.latestApproval = approval
+      detail.approvals.push(approval)
+      return jsonResponse(200, {
+        ok: true,
+        initiativeId: detail.initiative.id,
+        slug: detail.initiative.slug,
+        stage: detail.initiative.stage,
+        approval,
+        ...(docPath === 'plan.md' ? { proposedTickets: detail.proposedTickets ?? [] } : {}),
+      })
+    }
+
+    const initSpawnMatch = /^initiatives\/([^/]+)\/spawn$/.exec(subPath)
+    if (method === 'POST' && initSpawnMatch) {
+      if (state.spawnDelayMs) {
+        await new Promise((r) => setTimeout(r, state.spawnDelayMs))
+      }
+      const idOrSlug = decodeURIComponent(initSpawnMatch[1])
+      const detail = (state.initiatives?.[repoKey] ?? []).find(
+        (d) => d.initiative.id === idOrSlug || d.initiative.slug === idOrSlug,
+      )
+      if (!detail) return jsonResponse(404, { code: 'INITIATIVE_NOT_FOUND', error: 'Unknown initiative' })
+      if (state.spawnStaleError) {
+        const planDoc = detail.docs.find((d) => d.filename === 'plan.md')
+        if (planDoc) planDoc.approvalStatus = 'stale'
+        return jsonResponse(409, { code: 'APPROVAL_STALE', error: 'plan.md changed after approval' })
+      }
+      const tasks = (parsedBody?.tasks ?? []) as InitiativeSpawnTaskInput[]
+      const selected = tasks.filter((t) => t.selected)
+      detail.initiative.stage = 'executing'
+      const spawned = selected.map((t, i) => {
+        const tid = `ticket-spawn-${i + 1}`
+        detail.tickets.push({
+          ticketId: tid,
+          taskTitle: t.title,
+          approvalId: String(parsedBody?.approvalId ?? ''),
+          createdAt: Date.now(),
+          title: t.title,
+          status: 'queued',
+          stage: { stage: 'working', action: 'queued' },
+          mandate: { strength: 'explicit', scope: t.scope },
+        })
+        state.workbenches[repoKey]?.tickets.push({
+          id: tid,
+          title: t.title,
+          status: 'queued',
+          stage: { stage: 'working', action: 'queued' },
+          mandate: { strength: 'explicit', scope: t.scope },
+          initiativeId: detail.initiative.id,
+          initiativeSlug: detail.initiative.slug,
+          approvalId: String(parsedBody?.approvalId ?? ''),
+        })
+        return {
+          ticketId: tid,
+          triggerId: `spawn-trig-${i}`,
+          title: t.title,
+          scope: t.scope,
+          mandate: { strength: 'explicit', scope: t.scope, policyVersion: 'terminal-1' },
+        }
+      })
+      return jsonResponse(200, {
+        ok: true,
+        id: parsedBody?.id,
+        initiativeId: detail.initiative.id,
+        slug: detail.initiative.slug,
+        approvalId: parsedBody?.approvalId,
+        docSha256: detail.docs.find((d) => d.filename === 'plan.md')?.sha256 ?? '',
+        stage: 'executing',
+        tickets: spawned,
+      })
+    }
+
+    const initArchiveMatch = /^initiatives\/([^/]+)\/archive$/.exec(subPath)
+    if (method === 'POST' && initArchiveMatch) {
+      const idOrSlug = decodeURIComponent(initArchiveMatch[1])
+      const detail = (state.initiatives?.[repoKey] ?? []).find(
+        (d) => d.initiative.id === idOrSlug || d.initiative.slug === idOrSlug,
+      )
+      if (!detail) return jsonResponse(404, { code: 'INITIATIVE_NOT_FOUND', error: 'Unknown initiative' })
+      detail.initiative.stage = 'archived'
+      detail.initiative.archivedAt = Date.now()
+      return jsonResponse(200, {
+        ok: true,
+        id: detail.initiative.id,
+        slug: detail.initiative.slug,
+        stage: 'archived',
+        archivedAt: detail.initiative.archivedAt,
       })
     }
 

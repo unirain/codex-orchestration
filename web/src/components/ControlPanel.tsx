@@ -4,6 +4,7 @@ import type {
   ActivitySummary,
   RepoSummary,
   TicketStage,
+  TraceResponse,
   WorkbenchTicket,
   WorkbenchView,
 } from '../types.ts'
@@ -15,6 +16,8 @@ export interface ControlPanelProps {
   ticket: WorkbenchTicket | null
   activities: ActivitySummary[]
   activityDetails: Record<number, ActivityDetailEntry>
+  canUseInitiatives?: boolean
+  traceByKey?: Record<string, TraceResponse>
   onPause: (ticketId: string) => void
   onResume: (ticketId: string) => void
   onRetry: (ticketId: string) => void
@@ -23,6 +26,8 @@ export interface ControlPanelProps {
   onSetRoleModel: (role: 'main' | 'worker' | 'design', model: string) => void
   onLoadActivityDetail: (seq: number) => Promise<ActivityDetailEntry | null>
   onStartDirected: (ticketId: string) => void
+  onOpenInitiative?: (initiativeIdOrSlug: string) => void
+  onLoadTrace?: (query: { ticket: string }) => Promise<TraceResponse | null>
 }
 
 function formatStage(stage?: TicketStage): string {
@@ -66,9 +71,14 @@ export const ControlPanel: React.FC<ControlPanelProps> = React.memo(function Con
   onSetRoleModel,
   onLoadActivityDetail,
   onStartDirected,
+  canUseInitiatives = false,
+  traceByKey = {},
+  onOpenInitiative,
+  onLoadTrace,
 }) {
   const [expandedSeqs, setExpandedSeqs] = useState<Record<number, boolean>>({})
   const [loadingSeq, setLoadingSeq] = useState<number | null>(null)
+  const [loadingTrace, setLoadingTrace] = useState(false)
   const [prInput, setPrInput] = useState('')
   const [modelDrafts, setModelDrafts] = useState<{
     main?: string
@@ -212,10 +222,63 @@ export const ControlPanel: React.FC<ControlPanelProps> = React.memo(function Con
               </div>
               <div className="kv-k">Mandate</div>
               <div style={{ wordBreak: 'break-word' }}>{formatMandate(ticket.mandate)}</div>
-              {ticket.initiativeId && (
+              {(ticket.initiativeId || ticket.initiativeSlug) && (
                 <>
-                  <div className="kv-k">关联主题</div>
-                  <div className="mono">{ticket.initiativeId}</div>
+                  <div className="kv-k">溯源主题</div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                      {canUseInitiatives && onOpenInitiative ? (
+                        <button
+                          type="button"
+                          className="count-pill accent mono"
+                          onClick={() =>
+                            onOpenInitiative(ticket.initiativeId ?? ticket.initiativeSlug!)
+                          }
+                          data-testid={`jump-initiative-${ticket.initiativeId ?? ticket.initiativeSlug}`}
+                        >
+                          查看主题 {ticket.initiativeSlug ?? ticket.initiativeId} →
+                        </button>
+                      ) : (
+                        <span className="mono">{ticket.initiativeSlug ?? ticket.initiativeId}</span>
+                      )}
+                      {ticket.approvalId && (
+                        <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
+                          approval: {ticket.approvalId}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </>
+              )}
+              {onLoadTrace && !isLegacy && (
+                <>
+                  <div className="kv-k">审计追溯</div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    <div>
+                      <button
+                        type="button"
+                        className="flat-btn subtle"
+                        style={{ height: 24, padding: '0 8px', fontSize: 12 }}
+                        disabled={loadingTrace}
+                        onClick={async () => {
+                          setLoadingTrace(true)
+                          try {
+                            await onLoadTrace({ ticket: ticket.id })
+                          } finally {
+                            setLoadingTrace(false)
+                          }
+                        }}
+                        data-testid="load-ticket-trace-btn"
+                      >
+                        {loadingTrace ? '查询中…' : '查看 /trace 溯源'}
+                      </button>
+                    </div>
+                    {traceByKey[`ticket:${ticket.id}`]?.tickets?.[0]?.initiative && (
+                      <div className="detail-pre mono" data-testid="ticket-trace-info">
+                        {`doc=${traceByKey[`ticket:${ticket.id}`]!.tickets![0]!.initiative!.docPath} · sha=${traceByKey[`ticket:${ticket.id}`]!.tickets![0]!.initiative!.docSha256}`}
+                      </div>
+                    )}
+                  </div>
                 </>
               )}
               <div className="kv-k">关联 PR</div>
