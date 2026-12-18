@@ -1,0 +1,314 @@
+import React, { useCallback, useEffect, useMemo } from 'react'
+import { Composer } from './components/Composer.tsx'
+import { ControlPanel } from './components/ControlPanel.tsx'
+import { ConversationStream } from './components/ConversationStream.tsx'
+import { DiffPanel } from './components/DiffPanel.tsx'
+import { CommandPaletteModal, ConflictModal, GrantModal } from './components/Modals.tsx'
+import { Sidebar } from './components/Sidebar.tsx'
+import { Topbar } from './components/Topbar.tsx'
+import { type UseWorkbenchStoreOptions, useWorkbenchStore } from './state/useWorkbenchStore.ts'
+import { loadAllRepoReviewDraftCounts } from './utils/storage.ts'
+
+export interface AppProps {
+  storeOptions?: UseWorkbenchStoreOptions
+}
+
+export const App: React.FC<AppProps> = ({ storeOptions }) => {
+  const store = useWorkbenchStore(storeOptions)
+
+  const tickets = store.activeData.workbench?.tickets ?? []
+  const faults = store.activeData.workbench?.faults ?? []
+
+  const stagedComments = useMemo(() => {
+    if (!store.activeRepoKey || !store.activeTicket) return []
+    return store.getStagedComments(store.activeRepoKey, store.activeTicket.id)
+  }, [store])
+
+  const reviewDraftCounts = useMemo(() => {
+    if (!store.activeRepoKey) return {}
+    const ids = tickets.map((t) => t.id)
+    const fromStorage = loadAllRepoReviewDraftCounts(store.activeRepoKey, ids)
+    for (const tid of ids) {
+      const list = store.getStagedComments(store.activeRepoKey, tid)
+      if (list.length > 0) fromStorage[tid] = list.length
+      else delete fromStorage[tid]
+    }
+    return fromStorage
+  }, [store, tickets])
+
+  const reviewBusy = useMemo(() => {
+    if (!store.activeRepoKey || !store.activeTicket) return undefined
+    return store.reviewBusyByKey[`${store.activeRepoKey}::${store.activeTicket.id}`]
+  }, [store.activeRepoKey, store.activeTicket, store.reviewBusyByKey])
+
+  // Global keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        store.setCmdOpen((prev) => !prev)
+        return
+      }
+      if (e.ctrlKey && e.key.toLowerCase() === 'r') {
+        const attnTicket = tickets.find((t) => Boolean(t.question || t.attention))
+        if (attnTicket) {
+          e.preventDefault()
+          store.startDirectedReply(attnTicket.id)
+        }
+        return
+      }
+      if (e.key === 'Escape') {
+        if (store.cmdOpen) store.setCmdOpen(false)
+        if (store.grantModal.open) store.closeGrantModal()
+        if (store.conflictModal.open) store.closeConflictModal()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [store, tickets])
+
+  const handleToggleSidebar = useCallback(() => {
+    store.setSidebarOpen((prev) => !prev)
+  }, [store])
+
+  const handleToggleInspector = useCallback(() => {
+    store.setInspectorOpen((prev) => !prev)
+  }, [store])
+
+  const handleRefreshChanges = useCallback(() => {
+    if (store.activeRepo && store.activeTicket) {
+      void store.fetchTicketChanges(store.activeRepo.repoKey, store.activeTicket.id)
+    }
+  }, [store])
+
+  const handleAddComment = useCallback(
+    (comment: Parameters<typeof store.addStagedComment>[2]) => {
+      if (!store.activeRepoKey || !store.activeTicket) return
+      store.addStagedComment(store.activeRepoKey, store.activeTicket.id, comment)
+    },
+    [store],
+  )
+
+  const handleUpdateComment = useCallback(
+    (commentId: string, newText: string) => {
+      if (!store.activeRepoKey || !store.activeTicket) return
+      store.updateStagedComment(store.activeRepoKey, store.activeTicket.id, commentId, newText)
+    },
+    [store],
+  )
+
+  const handleDeleteComment = useCallback(
+    (commentId: string) => {
+      if (!store.activeRepoKey || !store.activeTicket) return
+      store.deleteStagedComment(store.activeRepoKey, store.activeTicket.id, commentId)
+    },
+    [store],
+  )
+
+  if (store.booting) {
+    return (
+      <div className="app">
+        <div style={{ margin: 'auto', display: 'flex', alignItems: 'center', gap: 10, color: 'var(--text-2)' }}>
+          <span className="spin" />
+          <span>正在连接 Local Web 工作台…</span>
+        </div>
+      </div>
+    )
+  }
+
+  if (store.authError) {
+    return (
+      <div className="app">
+        <div
+          style={{
+            margin: 'auto',
+            maxWidth: 420,
+            padding: 24,
+            borderRadius: 10,
+            border: '1px solid var(--line-strong)',
+            background: 'var(--bg-side)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 10,
+          }}
+          role="alert"
+          data-testid="auth-error-screen"
+        >
+          <div style={{ fontWeight: 600, color: 'var(--red)' }}>工作台会话未就绪</div>
+          <div style={{ fontSize: 13.5, color: 'var(--text-2)' }}>{store.authError}</div>
+        </div>
+      </div>
+    )
+  }
+
+  return (
+    <div className="app">
+      <Topbar
+        activeRepo={store.activeRepo}
+        streamState={store.streamState}
+        reconnectAttempt={store.reconnectAttempt}
+        sidebarOpen={store.sidebarOpen}
+        inspectorOpen={store.inspectorOpen}
+        theme={store.theme}
+        onToggleSidebar={handleToggleSidebar}
+        onToggleInspector={handleToggleInspector}
+        onToggleTheme={store.toggleTheme}
+        onOpenCmd={() => store.setCmdOpen(true)}
+        onOpenGrant={() => void store.openGrantFlow()}
+      />
+
+      <div className="body">
+        <Sidebar
+          open={store.sidebarOpen}
+          repos={store.repos}
+          activeRepoKey={store.activeRepoKey}
+          tickets={tickets}
+          activeTicketId={store.activeTicket?.id ?? null}
+          faults={faults}
+          configWarnings={store.configWarnings}
+          configWarningsOpen={store.configWarningsOpen}
+          reviewDraftCounts={reviewDraftCounts}
+          onSelectRepo={(rk) => void store.selectRepo(rk)}
+          onSelectTicket={(tid) => store.selectTicket(tid, true)}
+          onToggleConfigWarnings={() => store.setConfigWarningsOpen((prev) => !prev)}
+        />
+
+        <main className="center">
+          <ConversationStream
+            activeRepo={store.activeRepo}
+            chatEvents={store.activeData.chatEvents}
+            optimisticMessages={store.activeData.optimisticMessages}
+            activities={store.activeData.activities}
+            tickets={tickets}
+            activating={Boolean(
+              store.activeRepo && store.activatingRepoKey === store.activeRepo.repoKey,
+            )}
+            activationSteps={store.activationSteps}
+            onActivateRepo={(rk) => void store.activateRepo(rk)}
+            onOpenTicketArtifact={(tid) => store.selectTicket(tid, true)}
+            onPauseTicket={(tid) => void store.pauseTicket(tid)}
+            onStartDirected={store.startDirectedReply}
+          />
+
+          <Composer
+            activeRepo={store.activeRepo}
+            directedTarget={store.directedTarget}
+            onCancelDirected={store.cancelDirectedReply}
+            onSend={store.sendMessage}
+          />
+        </main>
+
+        <aside
+          className={`inspector ${store.inspectorOpen ? '' : 'collapsed'}`}
+          aria-label="右侧工作面板"
+          data-testid="inspector-panel"
+        >
+          <div className="insp-head">
+            <div className="tabs">
+              <button
+                type="button"
+                className={`tab ${store.activeTab === 'diff' ? 'active' : ''}`}
+                onClick={() => store.setActiveTab('diff')}
+                data-testid="tab-diff"
+              >
+                Diff <span className="count-pill accent">{stagedComments.length}</span>
+              </button>
+              <button
+                type="button"
+                className={`tab ${store.activeTab === 'ctrl' ? 'active' : ''}`}
+                onClick={() => store.setActiveTab('ctrl')}
+                data-testid="tab-ctrl"
+              >
+                过程
+              </button>
+            </div>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => store.setInspectorOpen(false)}
+              aria-label="收起面板"
+            >
+              ✕
+            </button>
+          </div>
+
+          <div className="insp-body">
+            {store.activeTab === 'diff' ? (
+              <DiffPanel
+                activeRepo={store.activeRepo}
+                ticket={store.activeTicket}
+                changes={store.activeChanges}
+                changesLoading={store.changesLoading}
+                fileLoading={store.fileLoading}
+                diffMode={store.diffMode}
+                activeFilePath={store.activeFilePath}
+                stagedComments={stagedComments}
+                reviewBusy={reviewBusy}
+                onToggleDiffMode={() =>
+                  store.setDiffMode((m) => (m === 'unified' ? 'split' : 'unified'))
+                }
+                onSelectFile={store.selectDiffFile}
+                onRefreshChanges={handleRefreshChanges}
+                onAddComment={handleAddComment}
+                onUpdateComment={handleUpdateComment}
+                onDeleteComment={handleDeleteComment}
+                onSubmitReview={() => void store.submitStagedReview()}
+              />
+            ) : (
+              <ControlPanel
+                activeRepo={store.activeRepo}
+                workbench={store.activeData.workbench}
+                ticket={store.activeTicket}
+                activities={store.activeData.activities}
+                activityDetails={store.activeData.activityDetails}
+                onPause={(tid) => void store.pauseTicket(tid)}
+                onResume={(tid) => void store.resumeTicket(tid)}
+                onRetry={(tid) => void store.retryTicket(tid)}
+                onClearExcerpts={(tid) => void store.clearExcerpts(tid)}
+                onTrackPr={(tid, pr) => void store.trackPr(tid, pr)}
+                onSetRoleModel={(role, model) => void store.setRoleModel(role, model)}
+                onLoadActivityDetail={store.loadActivityDetail}
+                onStartDirected={store.startDirectedReply}
+              />
+            )}
+          </div>
+        </aside>
+      </div>
+
+      <GrantModal
+        modal={store.grantModal}
+        onClose={store.closeGrantModal}
+        onConfirm={() => void store.confirmGrantAction()}
+      />
+
+      <ConflictModal
+        modal={store.conflictModal}
+        onClose={store.closeConflictModal}
+        onRefresh={() => void store.refreshAfterConflict()}
+        onForceSubmit={() => void store.forceSubmitAfterConflict()}
+        onConfirmPausedSave={() => void store.confirmPausedReviewSubmit()}
+      />
+
+      <CommandPaletteModal
+        open={store.cmdOpen}
+        repos={store.repos}
+        onClose={() => store.setCmdOpen(false)}
+        onSelectRepo={(rk) => void store.selectRepo(rk)}
+        onSwitchTab={(tab) => {
+          store.setActiveTab(tab)
+          store.setInspectorOpen(true)
+        }}
+        onToggleTheme={store.toggleTheme}
+        onOpenGrant={() => void store.openGrantFlow()}
+      />
+
+      <div className="toast-wrap" aria-live="polite">
+        {store.toasts.map((t) => (
+          <div key={t.id} className="toast">
+            {t.message}
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
