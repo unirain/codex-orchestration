@@ -18,6 +18,8 @@ coverage/
 *.db-wal
 *.db-shm
 .codex-orchestration/
+.codex/tickets/
+.archify/
 .worktrees/
 
 #日志

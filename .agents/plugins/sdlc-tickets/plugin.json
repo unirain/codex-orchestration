@@ -1,0 +1,13 @@
+{
+  "name": "sdlc-tickets",
+  "displayName": "SDLC Tickets",
+  "version": "0.1.0",
+  "repository": "https://github.com/unirain/sdlc-tickets",
+  "description": "End-to-end SDLC workflow plugin: durable Ticket ledger across sessions, worktrees, and merges, phase-gated intent/spec/plan readiness workshops with independent cold-context evaluation, dual-loop outer-ring testing, read-only implementation drift verification, atomic Git commits, and an interactive R&D kanban board.",
+  "suggestedPrompts": [
+    "Show the current Ticket kanban board and open work",
+    "Create a new feature Ticket and start intent-readiness",
+    "Run implementation-check in an independent context before marking Done",
+    "Check worktree health and ticket continuity before cleanup"
+  ]
+}

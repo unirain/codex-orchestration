@@ -1,0 +1,11 @@
+interface:
+  display_name: "Readiness Eval"
+  short_description: "Independently evaluate intent, spec, or plan in a clean context"
+  default_prompt: "Use $readiness-eval to independently evaluate the current intent.md, spec.md, or plan.md in a clean read-only context before human approval."
+policy:
+  products:
+  - chatgpt
+  - codex
+  - api
+  - atlas
+  allow_implicit_invocation: true

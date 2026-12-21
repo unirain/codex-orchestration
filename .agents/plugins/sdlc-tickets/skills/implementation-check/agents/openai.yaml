@@ -1,0 +1,11 @@
+interface:
+  display_name: "Implementation Check"
+  short_description: "Independently audit code, tests, and intent/spec/plan alignment"
+  default_prompt: "Use $implementation-check in a clean read-only context to verify test evidence, code quality, and alignment with the approved intent, spec, plan, and design decisions."
+policy:
+  products:
+  - chatgpt
+  - codex
+  - api
+  - atlas
+  allow_implicit_invocation: true
