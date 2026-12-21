@@ -29,9 +29,26 @@ export interface Completion {
   status: TurnStatus
   errorCode?: string
 }
+export interface TokenUsageBreakdown {
+  totalTokens: number
+  inputTokens?: number
+  cachedInputTokens?: number
+  cacheWriteInputTokens?: number
+  outputTokens?: number
+  reasoningOutputTokens?: number
+}
+
 export type SessionEvent = Completion
   | { type: 'started', threadId: string, turnId: string, assignmentId: string }
-  | { type: 'usage', threadId: string, turnId: string, totalTokens: number }
+  | {
+      type: 'usage'
+      threadId: string
+      turnId: string
+      totalTokens: number
+      totalUsage?: TokenUsageBreakdown
+      lastUsage?: TokenUsageBreakdown
+      modelContextWindow?: number | null
+    }
   | { type: 'error', threadId: string, turnId: string, errorCode: string, willRetry: boolean }
   | { type: 'disconnected', threadId?: string }
 
@@ -566,9 +583,45 @@ export class CodexSession {
     }
     const turnId = stringField(params, 'turnId')
     if (method === 'thread/tokenUsage/updated') {
-      const totalTokens = object(object(params.tokenUsage).total).totalTokens
-      if (typeof totalTokens === 'number' && Number.isSafeInteger(totalTokens) && totalTokens >= 0)
-        this.options.onEvent?.({ type: 'usage', threadId, turnId, totalTokens })
+      const tokenUsage = object(params.tokenUsage)
+      const parseBreakdown = (raw: unknown): TokenUsageBreakdown | undefined => {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+        const o = raw as ObjectValue
+        const totalTokens = o.totalTokens
+        if (typeof totalTokens !== 'number' || !Number.isSafeInteger(totalTokens) || totalTokens < 0) return undefined
+        const optInt = (v: unknown): number | undefined =>
+          typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : undefined
+        const inputTokens = optInt(o.inputTokens)
+        const cachedInputTokens = optInt(o.cachedInputTokens)
+        const cacheWriteInputTokens = optInt(o.cacheWriteInputTokens)
+        const outputTokens = optInt(o.outputTokens)
+        const reasoningOutputTokens = optInt(o.reasoningOutputTokens)
+        return {
+          totalTokens,
+          ...(inputTokens !== undefined ? { inputTokens } : {}),
+          ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+          ...(cacheWriteInputTokens !== undefined ? { cacheWriteInputTokens } : {}),
+          ...(outputTokens !== undefined ? { outputTokens } : {}),
+          ...(reasoningOutputTokens !== undefined ? { reasoningOutputTokens } : {}),
+        }
+      }
+      const totalUsage = parseBreakdown(tokenUsage.total)
+      const lastUsage = parseBreakdown(tokenUsage.last)
+      const modelContextWindow =
+        typeof tokenUsage.modelContextWindow === 'number' && Number.isSafeInteger(tokenUsage.modelContextWindow)
+          ? tokenUsage.modelContextWindow
+          : null
+      if (totalUsage) {
+        this.options.onEvent?.({
+          type: 'usage',
+          threadId,
+          turnId,
+          totalTokens: totalUsage.totalTokens,
+          totalUsage,
+          ...(lastUsage ? { lastUsage } : {}),
+          ...(modelContextWindow !== null ? { modelContextWindow } : {}),
+        })
+      }
     } else if (this.binding?.turnId === turnId) {
       this.options.onEvent?.({ type: 'error', threadId, turnId, errorCode: errorCode(params.error), willRetry: params.willRetry === true })
     }

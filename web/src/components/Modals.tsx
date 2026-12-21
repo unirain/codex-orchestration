@@ -1066,7 +1066,7 @@ export interface CommandPaletteProps {
   onSelectRepo: (repoKey: string) => void
   onAddProject: () => void
   onRemoveProject?: (repoKey: string) => void
-  onSwitchTab: (tab: 'doc' | 'diff' | 'ctrl') => void
+  onSwitchTab: (tab: 'doc' | 'diff' | 'ctrl' | 'trace') => void
   onOpenTrace?: () => void
   onToggleTheme: () => void
   onOpenGrant: () => void
@@ -1143,7 +1143,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteProps> = ({
         ? [
             {
               id: 'debug:trace',
-              label: '打开调试 Trace 面板（组件 / 模型 / 工具 / 参数）',
+              label: '右侧面板 · Trace 调试观测（组件 / 模型 / 工具 / 参数）',
               tag: 'Trace',
               run: onOpenTrace,
             },

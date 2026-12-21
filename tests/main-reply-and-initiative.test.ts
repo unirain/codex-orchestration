@@ -419,19 +419,36 @@ test('Main routes open initiative -> design, fast-path bugfix -> independent tic
   const view: any = await host.command('workbench-view', { repo: config.repository })
   assert.equal(view.activeInitiatives.length, 2)
 
-  // Verify Design replies carry initiative linkage while Main clarify replies stay unbound
+  // Verify Design replies carry initiative linkage + trace metrics while routing notices stay clean
   const allEvents = (await host.command('chat-events', { after: 0 })) as Array<{
+    id: string
     kind: string
     text: string
     initiative?: string
+    traceId?: string
+    metrics?: {
+      totalTokens: number
+      totalToolCalls: number
+      durationMs: number | null
+      components: string[]
+    }
   }>
   const creatorInit = view.activeInitiatives.find((i: any) => i.slug === 'creator-kg')
   const designReplyEv = allEvents.find(
     (e) => e.kind === 'reply' && e.text.includes('Design [creator-kg] received'),
   )
   assert.equal(designReplyEv?.initiative, creatorInit.id)
+  assert.equal(designReplyEv?.traceId, 'msg-1')
+  assert.equal(designReplyEv?.metrics?.totalTokens, 125)
+  assert.deepEqual(designReplyEv?.metrics?.components, ['Engine', 'Main', 'Design'])
+  const routingNoticeEv = allEvents.find(
+    (e) => e.kind === 'notice' && e.initiative === creatorInit.id && e.text.includes('已开启探索主题'),
+  )
+  assert.equal(routingNoticeEv?.metrics, undefined)
   const clarifyEv = allEvents.find((e) => e.kind === 'reply' && e.text.includes('请问你想收敛'))
   assert.equal(clarifyEv?.initiative, undefined)
+  assert.equal(clarifyEv?.traceId, 'msg-4')
+  assert.equal(clarifyEv?.metrics?.totalTokens, 25)
 
   // Verify debug-traces & debug-trace capture components, models, tools, exact request params & responses
   const traceList: any = await host.command('debug-traces', { repo: config.repository, limit: 20 })
@@ -506,4 +523,166 @@ test('RoleHandlers rejects invalid main reply/initiative payloads cleanly', asyn
     ),
     /requires initiativeId/,
   )
+})
+
+test('TraceRecorder computes per-turn token & cache deltas across multi-turn thread and attaches metrics to assistant chat events', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'orch-usage-delta-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const repoDir = join(root, 'repo')
+  const stateDir = join(root, 'state')
+  mkdirSync(repoDir, { recursive: true })
+  mkdirSync(stateDir, { recursive: true })
+
+  process.env.WB_DELTA_KEY = 'secret-delta-key'
+  t.after(() => delete process.env.WB_DELTA_KEY)
+
+  const codexBin = writeControlledCodexScript(
+    root,
+    `
+    let turnSeq = 0
+    const pending = new Map()
+    const cumulativeTotals = [
+      { totalTokens: 1200, inputTokens: 1000, cachedInputTokens: 200, cacheWriteInputTokens: 50, outputTokens: 200, reasoningOutputTokens: 40 },
+      { totalTokens: 3200, inputTokens: 2600, cachedInputTokens: 1480, cacheWriteInputTokens: 50, outputTokens: 600, reasoningOutputTokens: 140 },
+    ]
+    const lastTotals = [
+      { totalTokens: 1200, inputTokens: 1000, cachedInputTokens: 200, cacheWriteInputTokens: 50, outputTokens: 200, reasoningOutputTokens: 40 },
+      { totalTokens: 2000, inputTokens: 1600, cachedInputTokens: 1280, cacheWriteInputTokens: 0, outputTokens: 400, reasoningOutputTokens: 100 },
+    ]
+    function handleMessage(msg, send) {
+      if (msg.method === 'initialize') {
+        send({ id: msg.id, result: { userAgent: 'codex-orchestration/0.172.0 (test)' } })
+      } else if (msg.method === 'thread/start') {
+        send({ id: msg.id, result: { thread: { id: 'main-delta-thread', status: { type: 'idle' }, turns: [] }, model: 'gpt-5.4' } })
+      } else if (msg.method === 'thread/read') {
+        send({ id: msg.id, result: { thread: { id: msg.params.threadId, turns: [] } } })
+      } else if (msg.method === 'turn/start') {
+        const idx = turnSeq++
+        const turnId = 'delta-turn-' + (idx + 1)
+        const threadId = msg.params.threadId
+        send({ id: msg.id, result: { turn: { id: turnId, status: 'inProgress' } } })
+        const readCall = 500 + idx * 10
+        pending.set(readCall, { step: 'route', idx, threadId, turnId })
+        send({
+          id: readCall,
+          method: 'item/tool/call',
+          params: { threadId, turnId, callId: 'read-' + turnId, namespace: null, tool: 'orchestrator_read', arguments: {} },
+        })
+      } else if (!msg.method && msg.id && pending.has(msg.id)) {
+        const meta = pending.get(msg.id)
+        pending.delete(msg.id)
+        if (meta.step === 'route') {
+          const readData = JSON.parse(msg.result.contentItems[0].text)
+          const trigger = readData.triggers[0]
+          const routeCall = meta.idx * 10 + 501
+          pending.set(routeCall, { step: 'done', idx: meta.idx, threadId: meta.threadId, turnId: meta.turnId })
+          send({
+            id: routeCall,
+            method: 'item/tool/call',
+            params: {
+              threadId: meta.threadId,
+              turnId: meta.turnId,
+              callId: 'route-' + meta.turnId,
+              namespace: null,
+              tool: 'orchestrator_route',
+              arguments: {
+                kind: 'reply',
+                replyText: 'Answer #' + (meta.idx + 1) + ' for ' + trigger.text,
+                reason: 'Direct answer',
+              },
+            },
+          })
+        } else {
+          const total = cumulativeTotals[meta.idx] ?? cumulativeTotals[cumulativeTotals.length - 1]
+          const last = lastTotals[meta.idx] ?? lastTotals[lastTotals.length - 1]
+          send({
+            method: 'thread/tokenUsage/updated',
+            params: { threadId: meta.threadId, turnId: meta.turnId, tokenUsage: { total, last, modelContextWindow: 200000 } },
+          })
+          send({ method: 'turn/completed', params: { threadId: meta.threadId, turn: { id: meta.turnId, status: 'completed' } } })
+        }
+      }
+    }
+    `,
+  )
+
+  const host = new Host(
+    {
+      actor: 'me',
+      repository: 'org/usage-delta',
+      repoDir,
+      provider: 'openai',
+      codex: codexBin,
+      modelKeyEnv: 'WB_DELTA_KEY',
+      image: 'unused:fixture',
+    },
+    stateDir,
+  )
+  t.after(() => host.close())
+  await host.initialize()
+
+  await host.command('say', { id: 'q-delta-1', text: 'First question' })
+  await waitUntil(async () => {
+    await host.tick()
+    const trace: any = await host.command('debug-trace', { repo: 'org/usage-delta', id: 'q-delta-1' })
+    return trace.summary.status === 'completed' && trace.summary.totalTokens > 0
+  })
+
+  await host.command('say', { id: 'q-delta-2', text: 'Second question' })
+  await waitUntil(async () => {
+    await host.tick()
+    const trace: any = await host.command('debug-trace', { repo: 'org/usage-delta', id: 'q-delta-2' })
+    return trace.summary.status === 'completed' && trace.summary.totalTokens > 0
+  })
+
+  const t1: any = await host.command('debug-trace', { repo: 'org/usage-delta', id: 'q-delta-1' })
+  assert.equal(t1.summary.totalTokens, 1200)
+  assert.equal(t1.summary.usage.inputTokens, 1000)
+  assert.equal(t1.summary.usage.cachedInputTokens, 200)
+  assert.equal(t1.summary.usage.outputTokens, 200)
+  assert.equal(t1.summary.usage.reasoningOutputTokens, 40)
+  assert.equal(t1.summary.usage.cacheHitRate, 0.2)
+
+  // Turn 2 must reflect exact per-turn delta (3200 - 1200 = 2000), not thread cumulative 3200
+  const t2: any = await host.command('debug-trace', { repo: 'org/usage-delta', id: 'q-delta-2' })
+  assert.equal(t2.summary.totalTokens, 2000)
+  assert.equal(t2.summary.usage.inputTokens, 1600)
+  assert.equal(t2.summary.usage.cachedInputTokens, 1280)
+  assert.equal(t2.summary.usage.outputTokens, 400)
+  assert.equal(t2.summary.usage.reasoningOutputTokens, 100)
+  assert.equal(t2.summary.usage.cacheHitRate, 0.8)
+
+  const events = (await host.command('chat-events', { after: 0 })) as Array<{
+    id: string
+    kind: string
+    text: string
+    traceId?: string
+    metrics?: {
+      durationMs: number | null
+      totalTokens: number
+      inputTokens: number | null
+      cachedInputTokens: number | null
+      outputTokens: number | null
+      reasoningOutputTokens: number | null
+      cacheHitRate: number | null
+      totalToolCalls: number
+    }
+  }>
+  const userEv1 = events.find((e) => e.id === 'q-delta-1')
+  assert.equal(userEv1?.traceId, undefined)
+  assert.equal(userEv1?.metrics, undefined)
+
+  const replyEv1 = events.find((e) => e.kind === 'reply' && e.text.includes('Answer #1'))
+  assert.equal(replyEv1?.traceId, 'q-delta-1')
+  assert.equal(replyEv1?.metrics?.totalTokens, 1200)
+  assert.equal(replyEv1?.metrics?.cachedInputTokens, 200)
+  assert.equal(replyEv1?.metrics?.cacheHitRate, 0.2)
+  assert.equal(typeof replyEv1?.metrics?.durationMs, 'number')
+
+  const replyEv2 = events.find((e) => e.kind === 'reply' && e.text.includes('Answer #2'))
+  assert.equal(replyEv2?.traceId, 'q-delta-2')
+  assert.equal(replyEv2?.metrics?.totalTokens, 2000)
+  assert.equal(replyEv2?.metrics?.cachedInputTokens, 1280)
+  assert.equal(replyEv2?.metrics?.cacheHitRate, 0.8)
+  assert.equal(replyEv2?.metrics?.totalToolCalls, 2)
 })

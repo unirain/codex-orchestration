@@ -16,7 +16,7 @@ export interface SidebarProps {
   activeInitiativeId: string | null
   tickets: WorkbenchTicket[]
   activeTicketId: string | null
-  activeTab: 'doc' | 'diff' | 'ctrl'
+  activeTab: 'doc' | 'diff' | 'ctrl' | 'trace'
   faults: WorkbenchFault[]
   configWarnings: ConfigWarning[]
   configWarningsOpen: boolean

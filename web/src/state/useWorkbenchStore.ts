@@ -14,6 +14,8 @@ import type {
   AddRepoPayload,
   ChatEvent,
   ConfigWarning,
+  DebugTraceDetail,
+  DebugTraceSummary,
   GrantCheckResponse,
   InitiativeDetailResponse,
   InitiativeListItem,
@@ -47,7 +49,7 @@ import {
   type ThemeMode,
 } from '../utils/storage.ts'
 
-export type InspectorTab = 'doc' | 'diff' | 'ctrl'
+export type InspectorTab = 'doc' | 'diff' | 'ctrl' | 'trace'
 export type DiffViewMode = 'unified' | 'split'
 
 export interface DirectedReplyTarget {
@@ -130,6 +132,8 @@ interface RepoRuntimeData {
   initiatives: InitiativeListItem[]
   initiativeDetails: Record<string, InitiativeDetailResponse>
   traceByKey: Record<string, TraceResponse>
+  debugTraces: DebugTraceSummary[]
+  debugTraceDetails: Record<string, DebugTraceDetail>
   lastChatSeq: number
   lastActivitySeq: number
 }
@@ -145,6 +149,8 @@ function emptyRepoData(): RepoRuntimeData {
     initiatives: [],
     initiativeDetails: {},
     traceByKey: {},
+    debugTraces: [],
+    debugTraceDetails: {},
     lastChatSeq: 0,
     lastActivitySeq: 0,
   }
@@ -319,17 +325,12 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
     repository: '',
     error: null,
   })
-  const [traceModal, setTraceModal] = useState<TraceModalState>({
-    open: false,
-    repoKey: '',
-    repository: '',
-    loadingList: false,
-    loadingDetail: false,
-    traces: [],
-    selectedId: null,
-    detail: null,
-    error: null,
-  })
+  const [selectedTraceByRepo, setSelectedTraceByRepo] = useState<Record<string, string | null>>({})
+  const [traceViewMode, setTraceViewMode] = useState<'list' | 'detail'>('list')
+  const [traceListLoading, setTraceListLoading] = useState(false)
+  const [traceDetailLoading, setTraceDetailLoading] = useState(false)
+  const [traceError, setTraceError] = useState<string | null>(null)
+  const [traceFullscreenOpen, setTraceFullscreenOpen] = useState(false)
   const [cmdOpen, setCmdOpen] = useState(false)
   const [configWarningsOpen, setConfigWarningsOpen] = useState(false)
 
@@ -338,6 +339,14 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
   activeRepoKeyRef.current = activeRepoKey
   const reposRef = useRef<RepoSummary[]>([])
   reposRef.current = repos
+  const activeTabRef = useRef<InspectorTab>(activeTab)
+  activeTabRef.current = activeTab
+  const traceFullscreenOpenRef = useRef<boolean>(traceFullscreenOpen)
+  traceFullscreenOpenRef.current = traceFullscreenOpen
+  const selectedTraceByRepoRef = useRef<Record<string, string | null>>(selectedTraceByRepo)
+  selectedTraceByRepoRef.current = selectedTraceByRepo
+  const traceRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const lastTokensDigestRef = useRef<Record<string, string>>({})
 
   useEffect(() => {
     if (typeof document !== 'undefined') {
@@ -390,12 +399,13 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
         const isLegacy = Boolean(wb.legacy || repoSummary.legacy || repoSummary.state === 'legacy')
         const canInitiatives = hasInitiativesCapability(repoSummary, wb)
 
-        const [events, actRes, initRes] = await Promise.all([
+        const [events, actRes, initRes, tracesRes] = await Promise.all([
           api.getChatEvents(key, 0).catch(() => [] as ChatEvent[]),
           !isLegacy && wb.capabilities?.activity !== false
             ? api.getActivity(key, { afterSeq: 0, limit: 200 }).catch(() => null)
             : Promise.resolve(null),
           canInitiatives ? api.listInitiatives(key).catch(() => null) : Promise.resolve(null),
+          !isLegacy ? api.listDebugTraces(key, 50).catch(() => null) : Promise.resolve(null),
         ])
 
         const initiativesList: InitiativeListItem[] = initRes
@@ -433,9 +443,14 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
                   ? initiativesList
                   : cur.initiatives
                 : [],
+              debugTraces: tracesRes ? (tracesRes.traces ?? []) : cur.debugTraces,
             },
           }
         })
+
+        if (wb.tokens) {
+          lastTokensDigestRef.current[key] = `${wb.tokens.main}:${wb.tokens.worker}:${wb.tokens.design}`
+        }
 
         if (wb.tickets.length > 0) {
           setReviewDraftsByKey((prev) => {
@@ -650,7 +665,84 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
         void loadRepoData({ ...target, instanceId: reset.instanceId }, true)
       }
     }
-  }, [loadRepoData])
+
+    // Refresh debug traces in background when new chat messages, completed turns, or token updates arrive
+    const curKey = activeRepoKeyRef.current
+    if (curKey) {
+      const curRepo = reposRef.current.find((r) => r.repoKey === curKey)
+      if (curRepo && !curRepo.legacy && curRepo.state === 'connected') {
+        const hasNewChat = chatBatches.some((cb) => cb.repoKey === curKey && cb.items.length > 0)
+        const hasTurnActivity = actBatches.some(
+          (ab) =>
+            ab.repoKey === curKey &&
+            ab.items.some(
+              (it) =>
+                it.kind === 'lifecycle' &&
+                (it.status === 'completed' || it.status === 'failed' || it.status === 'info'),
+            ),
+        )
+        let tokensChanged = false
+        for (const u of wbUpdates) {
+          if (u.repoKey === curKey && u.view.tokens) {
+            const dig = `${u.view.tokens.main}:${u.view.tokens.worker}:${u.view.tokens.design}`
+            if (lastTokensDigestRef.current[curKey] !== dig) {
+              lastTokensDigestRef.current[curKey] = dig
+              tokensChanged = true
+            }
+          }
+        }
+        if (hasNewChat || hasTurnActivity || tokensChanged) {
+          if (traceRefreshTimerRef.current !== null) clearTimeout(traceRefreshTimerRef.current)
+          traceRefreshTimerRef.current = setTimeout(() => {
+            traceRefreshTimerRef.current = null
+            if (activeRepoKeyRef.current !== curKey) return
+            void api
+              .listDebugTraces(curKey, 50)
+              .then((listRes) => {
+                const traces = listRes.traces ?? []
+                setRepoData((prev) => {
+                  const cur = prev[curKey] ?? emptyRepoData()
+                  return {
+                    ...prev,
+                    [curKey]: { ...cur, debugTraces: traces },
+                  }
+                })
+                const selectedId = selectedTraceByRepoRef.current[curKey]
+                if (
+                  selectedId &&
+                  (activeTabRef.current === 'trace' || traceFullscreenOpenRef.current)
+                ) {
+                  void api
+                    .getDebugTrace(curKey, selectedId)
+                    .then((detail) => {
+                      setRepoData((prev) => {
+                        const cur = prev[curKey] ?? emptyRepoData()
+                        return {
+                          ...prev,
+                          [curKey]: {
+                            ...cur,
+                            debugTraceDetails: {
+                              ...cur.debugTraceDetails,
+                              [detail.summary.id]: detail,
+                              [selectedId]: detail,
+                            },
+                          },
+                        }
+                      })
+                    })
+                    .catch(() => {
+                      /* ignore background detail refresh error */
+                    })
+                }
+              })
+              .catch(() => {
+                /* ignore background trace list refresh error */
+              })
+          }, 300)
+        }
+      }
+    }
+  }, [api, loadRepoData])
 
   const scheduleSSEFlush = useCallback(() => {
     if (flushTimerRef.current !== null) return
@@ -761,6 +853,10 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
       if (flushTimerRef.current !== null) {
         clearTimeout(flushTimerRef.current)
         flushTimerRef.current = null
+      }
+      if (traceRefreshTimerRef.current !== null) {
+        clearTimeout(traceRefreshTimerRef.current)
+        traceRefreshTimerRef.current = null
       }
       sse.close()
     }
@@ -940,9 +1036,13 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
       setActiveRepoKey(repoKey)
       setDirectedTarget(null)
       setActiveFilePath(null)
+      setTraceFullscreenOpen(false)
+      setTraceError(null)
       const target = reposRef.current.find((r) => r.repoKey === repoKey)
       const existingData = repoData[repoKey]
       if (target && !hasInitiativesCapability(target, existingData?.workbench) && activeTab === 'doc') {
+        setActiveTab(target.legacy ? 'ctrl' : 'diff')
+      } else if (target && (target.legacy || target.state === 'stopped') && activeTab === 'trace') {
         setActiveTab(target.legacy ? 'ctrl' : 'diff')
       }
       sseRef.current?.connect({
@@ -2054,112 +2154,182 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
     [activeRepo, api, pushToast],
   )
 
-  const loadTraceDetailForModal = useCallback(
+  const loadTraceDetailForRepo = useCallback(
     async (repoKey: string, traceId: string) => {
-      setTraceModal((prev) => ({
-        ...prev,
-        selectedId: traceId,
-        loadingDetail: true,
-        error: null,
-      }))
+      setSelectedTraceByRepo((prev) => ({ ...prev, [repoKey]: traceId }))
+      setTraceDetailLoading(true)
+      setTraceError(null)
       try {
         const detail = await api.getDebugTrace(repoKey, traceId)
-        setTraceModal((prev) => {
-          if (!prev.open || prev.repoKey !== repoKey) return prev
-          const matched = prev.traces.find(
+        setRepoData((prev) => {
+          const cur = prev[repoKey] ?? emptyRepoData()
+          const exists = cur.debugTraces.some(
             (t) => t.id === detail.summary.id || t.chatMessageId === traceId,
           )
           return {
             ...prev,
-            selectedId: detail.summary.id,
-            detail,
-            loadingDetail: false,
-            error: null,
-            ...(matched ? {} : { traces: [detail.summary, ...prev.traces] }),
+            [repoKey]: {
+              ...cur,
+              debugTraces: exists
+                ? cur.debugTraces.map((t) => (t.id === detail.summary.id ? detail.summary : t))
+                : [detail.summary, ...cur.debugTraces],
+              debugTraceDetails: {
+                ...cur.debugTraceDetails,
+                [detail.summary.id]: detail,
+                [traceId]: detail,
+              },
+            },
           }
         })
+        setSelectedTraceByRepo((prev) => ({ ...prev, [repoKey]: detail.summary.id }))
       } catch (err) {
-        setTraceModal((prev) =>
-          prev.open && prev.repoKey === repoKey
-            ? {
-                ...prev,
-                loadingDetail: false,
-                error: err instanceof Error ? err.message : '读取 Trace 详情失败',
-              }
-            : prev,
-        )
+        if (activeRepoKeyRef.current === repoKey) {
+          setTraceError(err instanceof Error ? err.message : '读取 Trace 详情失败')
+        }
+      } finally {
+        if (activeRepoKeyRef.current === repoKey) {
+          setTraceDetailLoading(false)
+        }
       }
     },
     [api],
   )
 
-  const openTraceModal = useCallback(
+  const loadTracesForRepo = useCallback(
+    async (repoKey: string, focusTraceId?: string, autoLoadFirstDetail = false) => {
+      setTraceListLoading(true)
+      setTraceError(null)
+      try {
+        const listRes = await api.listDebugTraces(repoKey, 50)
+        const traces = listRes.traces ?? []
+        setRepoData((prev) => {
+          const cur = prev[repoKey] ?? emptyRepoData()
+          return {
+            ...prev,
+            [repoKey]: { ...cur, debugTraces: traces },
+          }
+        })
+        const matched = focusTraceId
+          ? traces.find(
+              (t) =>
+                t.id === focusTraceId ||
+                t.chatMessageId === focusTraceId ||
+                (Array.isArray(t.outputMessageIds) && t.outputMessageIds.includes(focusTraceId)),
+            )
+          : undefined
+        const existingSelected = selectedTraceByRepoRef.current[repoKey]
+        const keepExisting =
+          existingSelected && traces.some((t) => t.id === existingSelected)
+            ? existingSelected
+            : null
+        const targetId =
+          matched?.id ?? focusTraceId ?? (autoLoadFirstDetail ? (keepExisting ?? traces[0]?.id ?? null) : keepExisting)
+        if (targetId && (focusTraceId || autoLoadFirstDetail)) {
+          await loadTraceDetailForRepo(repoKey, targetId)
+        }
+      } catch (err) {
+        if (activeRepoKeyRef.current === repoKey) {
+          setTraceError(err instanceof Error ? err.message : '读取 Trace 列表失败')
+        }
+      } finally {
+        if (activeRepoKeyRef.current === repoKey) {
+          setTraceListLoading(false)
+        }
+      }
+    },
+    [api, loadTraceDetailForRepo],
+  )
+
+  const openTraceInPanel = useCallback(
     async (focusTraceId?: string) => {
       if (!activeRepo || activeRepo.legacy) return
       const rk = activeRepo.repoKey
-      setTraceModal({
-        open: true,
-        repoKey: rk,
-        repository: activeRepo.repository,
-        loadingList: true,
-        loadingDetail: Boolean(focusTraceId),
-        traces: [],
-        selectedId: focusTraceId ?? null,
-        detail: null,
-        error: null,
-      })
-      try {
-        const listRes = await api.listDebugTraces(rk, 50)
-        const traces = listRes.traces ?? []
-        const matched = focusTraceId
-          ? traces.find((t) => t.id === focusTraceId || t.chatMessageId === focusTraceId)
-          : undefined
-        const targetId = matched?.id ?? focusTraceId ?? traces[0]?.id ?? null
-        setTraceModal((prev) =>
-          prev.open && prev.repoKey === rk
-            ? {
-                ...prev,
-                loadingList: false,
-                traces,
-                selectedId: targetId,
-              }
-            : prev,
-        )
-        if (targetId) {
-          await loadTraceDetailForModal(rk, targetId)
-        }
-      } catch (err) {
-        setTraceModal((prev) =>
-          prev.open && prev.repoKey === rk
-            ? {
-                ...prev,
-                loadingList: false,
-                loadingDetail: false,
-                error: err instanceof Error ? err.message : '读取 Trace 列表失败',
-              }
-            : prev,
-        )
+      setActiveTab('trace')
+      setInspectorOpen(true)
+      if (focusTraceId) {
+        setTraceViewMode('detail')
+        setSelectedTraceByRepo((prev) => ({ ...prev, [rk]: focusTraceId }))
+        await loadTracesForRepo(rk, focusTraceId, true)
+      } else {
+        setTraceViewMode('list')
+        await loadTracesForRepo(rk, undefined, false)
       }
     },
-    [activeRepo, api, loadTraceDetailForModal],
+    [activeRepo, loadTracesForRepo],
   )
 
-  const closeTraceModal = useCallback(() => {
-    setTraceModal((prev) => ({ ...prev, open: false }))
+  const openTraceFullscreen = useCallback(
+    async (focusTraceId?: string) => {
+      if (!activeRepo || activeRepo.legacy) return
+      const rk = activeRepo.repoKey
+      setTraceFullscreenOpen(true)
+      await loadTracesForRepo(rk, focusTraceId, true)
+    },
+    [activeRepo, loadTracesForRepo],
+  )
+
+  const closeTraceFullscreen = useCallback(() => {
+    setTraceFullscreenOpen(false)
   }, [])
 
   const selectTrace = useCallback(
     (traceId: string) => {
-      if (!traceModal.repoKey) return
-      void loadTraceDetailForModal(traceModal.repoKey, traceId)
+      if (!activeRepoKey) return
+      void loadTraceDetailForRepo(activeRepoKey, traceId)
     },
-    [loadTraceDetailForModal, traceModal.repoKey],
+    [activeRepoKey, loadTraceDetailForRepo],
   )
 
   const refreshTraces = useCallback(() => {
-    if (!traceModal.open || !traceModal.repoKey) return
-    void openTraceModal(traceModal.selectedId ?? undefined)
-  }, [openTraceModal, traceModal.open, traceModal.repoKey, traceModal.selectedId])
+    if (!activeRepo || activeRepo.legacy) return
+    const rk = activeRepo.repoKey
+    const selectedId = selectedTraceByRepoRef.current[rk] ?? undefined
+    void loadTracesForRepo(rk, selectedId, Boolean(selectedId || traceFullscreenOpenRef.current))
+  }, [activeRepo, loadTracesForRepo])
+
+  useEffect(() => {
+    if (
+      activeTab === 'trace' &&
+      activeRepo &&
+      activeRepo.state === 'connected' &&
+      !activeRepo.legacy &&
+      activeData.debugTraces.length === 0 &&
+      !traceListLoading
+    ) {
+      void loadTracesForRepo(activeRepo.repoKey, undefined, false)
+    }
+  }, [activeTab, activeRepo, activeData.debugTraces.length, traceListLoading, loadTracesForRepo])
+
+  const activeTraceId = activeRepoKey ? (selectedTraceByRepo[activeRepoKey] ?? null) : null
+  const activeTraceDetail = useMemo(() => {
+    if (!activeTraceId) return null
+    return activeData.debugTraceDetails[activeTraceId] ?? null
+  }, [activeData.debugTraceDetails, activeTraceId])
+
+  const traceModal: TraceModalState = useMemo(
+    () => ({
+      open: traceFullscreenOpen,
+      repoKey: activeRepo?.repoKey ?? '',
+      repository: activeRepo?.repository ?? '',
+      loadingList: traceListLoading,
+      loadingDetail: traceDetailLoading,
+      traces: activeData.debugTraces,
+      selectedId: activeTraceId,
+      detail: activeTraceDetail,
+      error: traceError,
+    }),
+    [
+      activeData.debugTraces,
+      activeRepo?.repoKey,
+      activeRepo?.repository,
+      activeTraceDetail,
+      activeTraceId,
+      traceDetailLoading,
+      traceError,
+      traceFullscreenOpen,
+      traceListLoading,
+    ],
+  )
 
   return {
     booting,
@@ -2251,8 +2421,18 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
     closeRemoveProjectModal,
     confirmRemoveProject,
     traceModal,
-    openTraceModal,
-    closeTraceModal,
+    traceViewMode,
+    setTraceViewMode,
+    activeTraceId,
+    activeTraceDetail,
+    traceListLoading,
+    traceDetailLoading,
+    traceError,
+    openTraceInPanel,
+    openTraceModal: openTraceFullscreen,
+    openTraceFullscreen,
+    closeTraceModal: closeTraceFullscreen,
+    closeTraceFullscreen,
     selectTrace,
     refreshTraces,
     cmdOpen,

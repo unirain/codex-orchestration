@@ -175,7 +175,9 @@ export class Host {
       supervision: this.supervision,
       secrets,
     })
-    this.chat = new ChatHost(this.domain, this.supervision, config)
+    this.chat = new ChatHost(this.domain, this.supervision, config, (events) =>
+      this.traces.resolveForChatEvents(events),
+    )
     this.changes = new ChangesInspector(this.domain, dir, secrets)
     this.review = new ReviewHost(this.domain, this.supervision, config, this.changes, (input) =>
       this.recordActivity(input),
@@ -345,6 +347,8 @@ export class Host {
     this.db
       .prepare('INSERT OR IGNORE INTO host_message_initiatives VALUES(?,?)')
       .run(messageId, initiativeId)
+    const initTurn = this.initiatives.getTurn(ctx.assignmentId)
+    this.traces.linkMessageTrace(messageId, initTurn?.triggerId ?? ctx.assignmentId)
     this.recordActivity({
       owner: initiativeOwner(initiativeId),
       kind: 'message',
@@ -441,6 +445,7 @@ export class Host {
       this.db
         .prepare('INSERT OR IGNORE INTO host_message_initiatives VALUES(?,?)')
         .run(noticeId, initiative.id)
+      this.traces.linkMessageTrace(noticeId, triggerId)
       this.recordActivity({
         owner: initiativeOwner(initiative.id),
         kind: 'lifecycle',
@@ -2061,7 +2066,12 @@ export class Host {
           turnId: e.turnId,
           total: e.totalTokens,
         })
-        this.traces.recordTurnUsage(owner, e.turnId, e.totalTokens)
+        this.traces.recordTurnUsage(owner, e.turnId, {
+          threadId: e.threadId,
+          totalTokens: e.totalTokens,
+          totalUsage: e.totalUsage,
+          lastUsage: e.lastUsage,
+        })
         this.recordActivity({
           owner,
           kind: 'lifecycle',
@@ -2130,7 +2140,12 @@ export class Host {
         turnId: e.turnId,
         total: e.totalTokens,
       })
-      this.traces.recordTurnUsage(owner, e.turnId, e.totalTokens)
+      this.traces.recordTurnUsage(owner, e.turnId, {
+        threadId: e.threadId,
+        totalTokens: e.totalTokens,
+        totalUsage: e.totalUsage,
+        lastUsage: e.lastUsage,
+      })
       this.recordActivity({
         owner,
         kind: 'lifecycle',

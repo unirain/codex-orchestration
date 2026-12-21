@@ -6,6 +6,7 @@ import { terminalTrigger, type Domain } from '../domain.ts'
 import { sanitizeSummary } from './activity.ts'
 import type { Config } from './config.ts'
 import type { Supervision, TestRun } from './supervision.ts'
+import type { ChatEventMetrics } from './trace.ts'
 
 export type AnswerMode = 'continue' | 'save'
 export interface Question {
@@ -36,7 +37,13 @@ export interface ChatEvent {
   text: string
   ticket?: string
   initiative?: string
+  traceId?: string
+  metrics?: ChatEventMetrics
 }
+
+export type ChatEventTraceResolver = (
+  events: readonly ChatEvent[],
+) => Map<string, { traceId: string; metrics: ChatEventMetrics }>
 export interface WorkbenchInitiativeSummary {
   id: string
   title: string
@@ -89,10 +96,17 @@ export class ChatHost {
   private domain: Domain
   private supervision: Supervision
   private config: Config
-  constructor(domain: Domain, supervision: Supervision, config: Config) {
+  private resolveMessageTraces?: ChatEventTraceResolver
+  constructor(
+    domain: Domain,
+    supervision: Supervision,
+    config: Config,
+    resolveMessageTraces?: ChatEventTraceResolver,
+  ) {
     this.domain = domain
     this.supervision = supervision
     this.config = config
+    this.resolveMessageTraces = resolveMessageTraces
     domain.store.atomic(() => {
       const db = domain.db
       db.exec(`CREATE TABLE IF NOT EXISTS chat_feed(seq INTEGER PRIMARY KEY, source TEXT, ref TEXT, UNIQUE(source,ref));
@@ -315,7 +329,7 @@ export class ChatHost {
     const after = Number(b.after ?? 0)
     if (!Number.isSafeInteger(after) || after < 0) throw Error('无效的消息位置')
     const { db, store } = this.domain
-    return db
+    const items: ChatEvent[] = db
       .prepare(
         `SELECT f.seq,f.ref,f.source,m.text,m.ticket,m.kind,mi.initiativeId,
         json_extract(t.value,'$.text') userText,json_extract(t.value,'$.meta.ticketId') answerTicket
@@ -339,6 +353,18 @@ export class ChatHost {
           kind: r.source === 'user' ? 'user' : accepted ? 'accepted' : String(r.kind),
         }
       })
+    if (!this.resolveMessageTraces || items.length === 0) return items
+    const resolved = this.resolveMessageTraces(items)
+    if (resolved.size === 0) return items
+    return items.map((item) => {
+      const link = resolved.get(item.id)
+      if (!link) return item
+      return {
+        ...item,
+        traceId: link.traceId,
+        metrics: link.metrics,
+      }
+    })
   }
   receipt(b: Body) {
     const id = String(b.id ?? '')

@@ -284,11 +284,39 @@ describe('Local Web Workbench — Project Onboarding & Binding Management', () =
     expect(clearCall?.body).toMatchObject({ repository: 'org/demo', owner: 'main' })
   })
 
-  it('opens Trace Inspector from question bubble and Topbar showing components, models, tools, and request/response params', async () => {
+  it('displays clickable reply metrics under assistant answer, opens Trace tab in inspector panel, and expands to fullscreen modal', async () => {
     const state = createDefaultFixtureState()
     state.chatEvents['org__demo'] = [
       { seq: 1, id: 'q-trace-1', kind: 'user', text: '分析数据采集是否存在优化空间' },
-      { seq: 2, id: 'r-trace-1', kind: 'reply', text: '已完成分析。' },
+      {
+        seq: 2,
+        id: 'notice-trace-1',
+        kind: 'notice',
+        initiative: 'init-1',
+        text: '已继续探索主题「梳理当前工程结构与架构」(project-architecture-overview)。',
+      },
+      {
+        seq: 3,
+        id: 'r-trace-1',
+        kind: 'reply',
+        initiative: 'init-1',
+        text: '已完成分析。',
+        traceId: 'q-trace-1',
+        metrics: {
+          durationMs: 2450,
+          totalTokens: 18420,
+          inputTokens: 15000,
+          cachedInputTokens: 11700,
+          cacheWriteInputTokens: 0,
+          outputTokens: 3420,
+          reasoningOutputTokens: 920,
+          cacheHitRate: 0.78,
+          totalToolCalls: 3,
+          components: ['Engine', 'Main', 'Design'],
+          models: ['deepseek-flash'],
+          status: 'completed',
+        },
+      },
     ]
     state.debugTraces = {
       org__demo: [
@@ -297,6 +325,7 @@ describe('Local Web Workbench — Project Onboarding & Binding Management', () =
           summary: {
             id: 'q-trace-1',
             chatMessageId: 'q-trace-1',
+            outputMessageIds: ['r-trace-1'],
             source: 'chat',
             question: '分析数据采集是否存在优化空间',
             createdAt: 1797830000000,
@@ -323,6 +352,15 @@ describe('Local Web Workbench — Project Onboarding & Binding Management', () =
             },
             totalToolCalls: 3,
             totalTokens: 18420,
+            usage: {
+              totalTokens: 18420,
+              inputTokens: 15000,
+              cachedInputTokens: 11700,
+              cacheWriteInputTokens: 0,
+              outputTokens: 3420,
+              reasoningOutputTokens: 920,
+              cacheHitRate: 0.78,
+            },
             errorCount: 0,
             hasRecordedSpans: true,
           },
@@ -350,6 +388,15 @@ describe('Local Web Workbench — Project Onboarding & Binding Management', () =
               endedAt: 1797830000800,
               durationMs: 800,
               tokens: 2100,
+              usage: {
+                totalTokens: 2100,
+                inputTokens: 1800,
+                cachedInputTokens: 900,
+                cacheWriteInputTokens: 0,
+                outputTokens: 300,
+                reasoningOutputTokens: 0,
+                cacheHitRate: 0.5,
+              },
               assignmentId: 'eval-1',
               initiativeId: 'init-1',
               ticketId: null,
@@ -413,6 +460,15 @@ describe('Local Web Workbench — Project Onboarding & Binding Management', () =
               endedAt: 1797830002450,
               durationMs: 1550,
               tokens: 16320,
+              usage: {
+                totalTokens: 16320,
+                inputTokens: 13200,
+                cachedInputTokens: 10800,
+                cacheWriteInputTokens: 0,
+                outputTokens: 3120,
+                reasoningOutputTokens: 920,
+                cacheHitRate: 10800 / 13200,
+              },
               assignmentId: 'it-1',
               initiativeId: 'init-1',
               ticketId: null,
@@ -443,7 +499,7 @@ describe('Local Web Workbench — Project Onboarding & Binding Management', () =
               ],
             },
           ],
-          outputs: [],
+          outputs: [{ id: 'r-trace-1', seq: 3, kind: 'reply', text: '已完成分析。', initiative: 'init-1' }],
           tests: [],
           faults: [],
         },
@@ -453,21 +509,49 @@ describe('Local Web Workbench — Project Onboarding & Binding Management', () =
     const harness = createContractHarness(state)
     render(<App storeOptions={{ apiClient: harness.apiClient, eventSourceFactory: harness.eventSourceFactory, batchWindowMs: 5 }} />)
 
-    // Click inline Trace link under user's question
-    const inlineTraceBtn = await screen.findByTestId('msg-trace-btn-q-trace-1')
-    fireEvent.click(inlineTraceBtn)
+    // User question bubble & Topbar no longer render standalone Trace buttons
+    const replyMetricsBtn = await screen.findByTestId('reply-metrics-r-trace-1')
+    expect(screen.queryByTestId('msg-trace-btn-q-trace-1')).toBeNull()
+    expect(screen.queryByTestId('topbar-trace-btn')).toBeNull()
+    expect(screen.queryByTestId('reply-metrics-notice-trace-1')).toBeNull()
 
+    // Assistant reply displays compact duration, token total, cache hit rate, and tools
+    expect(replyMetricsBtn).toHaveTextContent('2.5s')
+    expect(replyMetricsBtn).toHaveTextContent('18.4k tokens')
+    expect(replyMetricsBtn).toHaveTextContent('缓存 78%')
+    expect(replyMetricsBtn).toHaveTextContent('3 tools')
+    expect(replyMetricsBtn.getAttribute('title')).toContain('输入 15,000')
+    expect(replyMetricsBtn.getAttribute('title')).toContain('缓存命中 11,700 (78%)')
+
+    // Clicking the reply metrics bar opens the right inspector panel on the Trace tab
+    fireEvent.click(replyMetricsBtn)
+    await screen.findByTestId('trace-panel')
+    await waitFor(() => {
+      expect(screen.getByTestId('trace-panel-components')).toHaveTextContent('Engine')
+      expect(screen.getByTestId('trace-panel-components')).toHaveTextContent('Main')
+      expect(screen.getByTestId('trace-panel-components')).toHaveTextContent('Design')
+      expect(screen.getByTestId('trace-panel-models')).toHaveTextContent('deepseek/deepseek-flash')
+      expect(screen.getByTestId('trace-panel-usage')).toHaveTextContent('缓存 78%')
+    })
+
+    // Expand tool inline in the 500px panel to inspect arguments & response
+    const panelToolBtn = screen.getByTestId('trace-panel-tool-initiative_read_file-0')
+    fireEvent.click(panelToolBtn)
+    await waitFor(() => {
+      expect(screen.getByTestId('trace-panel-inspector-request')).toHaveTextContent(
+        'packages/backend/src/sources/collect.ts',
+      )
+      expect(screen.getByTestId('trace-panel-inspector-response')).toHaveTextContent('"totalLines": 240')
+    })
+
+    // Expand to fullscreen 3-column Trace modal from inside the panel
+    fireEvent.click(screen.getByTestId('trace-expand-btn'))
     await screen.findByTestId('trace-modal')
     await waitFor(() => {
-      expect(screen.getByTestId('trace-components')).toHaveTextContent('Engine')
-      expect(screen.getByTestId('trace-components')).toHaveTextContent('Main')
       expect(screen.getByTestId('trace-components')).toHaveTextContent('Design')
       expect(screen.getByTestId('trace-models')).toHaveTextContent('deepseek/deepseek-flash')
     })
-
-    // Click Design tool call and inspect its request arguments & response
-    const readToolBtn = screen.getByTestId('trace-tool-initiative_read_file-0')
-    fireEvent.click(readToolBtn)
+    fireEvent.click(screen.getByTestId('trace-tool-initiative_read_file-0'))
     await waitFor(() => {
       expect(screen.getByTestId('trace-inspector-request')).toHaveTextContent(
         'packages/backend/src/sources/collect.ts',
@@ -475,12 +559,12 @@ describe('Local Web Workbench — Project Onboarding & Binding Management', () =
       expect(screen.getByTestId('trace-inspector-response')).toHaveTextContent('"totalLines": 240')
     })
 
-    // Close and re-open from Topbar Trace button
+    // Close fullscreen modal and return to list view inside the inspector panel
     fireEvent.click(screen.getByTestId('trace-close-btn'))
     await waitFor(() => {
       expect(screen.queryByTestId('trace-modal')).toBeNull()
     })
-    fireEvent.click(screen.getByTestId('topbar-trace-btn'))
-    await screen.findByTestId('trace-modal')
+    fireEvent.click(screen.getByTestId('trace-panel-back'))
+    await screen.findByTestId('trace-panel-item-q-trace-1')
   })
 })

@@ -409,6 +409,21 @@ export interface TraceResponse {
   trigger?: Record<string, unknown>
 }
 
+export interface ChatEventMetrics {
+  durationMs: number | null
+  totalTokens: number
+  inputTokens: number | null
+  cachedInputTokens: number | null
+  cacheWriteInputTokens: number | null
+  outputTokens: number | null
+  reasoningOutputTokens: number | null
+  cacheHitRate: number | null
+  totalToolCalls: number
+  components: string[]
+  models: string[]
+  status: DebugTraceStatus
+}
+
 export interface ChatEvent {
   seq: number
   id: string
@@ -416,6 +431,8 @@ export interface ChatEvent {
   text: string
   ticket?: string
   initiative?: string
+  traceId?: string
+  metrics?: ChatEventMetrics
 }
 
 export interface ActivitySummary {
@@ -604,9 +621,20 @@ export interface DebugTraceModelSummary {
   model: string
 }
 
+export interface DebugTraceUsage {
+  totalTokens: number
+  inputTokens: number | null
+  cachedInputTokens: number | null
+  cacheWriteInputTokens: number | null
+  outputTokens: number | null
+  reasoningOutputTokens: number | null
+  cacheHitRate: number | null
+}
+
 export interface DebugTraceSummary {
   id: string
   chatMessageId?: string | null
+  outputMessageIds?: string[]
   source: 'chat' | 'initiative_followup' | 'answer'
   question: string
   createdAt: number
@@ -621,6 +649,7 @@ export interface DebugTraceSummary {
   toolCounts: Record<string, number>
   totalToolCalls: number
   totalTokens: number
+  usage?: DebugTraceUsage | null
   errorCount: number
   hasRecordedSpans: boolean
 }
@@ -666,6 +695,7 @@ export interface DebugTraceTurnGroup {
   endedAt: number | null
   durationMs: number | null
   tokens: number | null
+  usage?: DebugTraceUsage | null
   assignmentId: string | null
   initiativeId: string | null
   ticketId: string | null

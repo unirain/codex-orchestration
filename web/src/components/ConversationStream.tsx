@@ -2,6 +2,8 @@ import React, { useEffect, useMemo, useState } from 'react'
 import type {
   ActivitySummary,
   ChatEvent,
+  ChatEventMetrics,
+  DebugTraceSummary,
   InitiativeListItem,
   OptimisticMessage,
   RepoSummary,
@@ -9,6 +11,14 @@ import type {
 } from '../types.ts'
 import { formatClockTime, formatDurationSec } from '../utils/id.ts'
 import { renderSafeMarkdown } from '../utils/markdown.ts'
+import {
+  computeCacheHitRate,
+  formatCachePct,
+  formatMs,
+  formatReplyMetricsTooltip,
+  formatTokens,
+  summaryToMetrics,
+} from '../utils/traceFormat.ts'
 
 export interface ConversationStreamProps {
   activeRepo: RepoSummary | null
@@ -16,6 +26,7 @@ export interface ConversationStreamProps {
   chatEvents: ChatEvent[]
   optimisticMessages: OptimisticMessage[]
   activities: ActivitySummary[]
+  debugTraces?: DebugTraceSummary[]
   tickets: WorkbenchTicket[]
   initiatives: InitiativeListItem[]
   activating: boolean
@@ -71,6 +82,7 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
     chatEvents,
     optimisticMessages,
     activities,
+    debugTraces = [],
     tickets,
     initiatives,
     activating,
@@ -101,6 +113,20 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
       }
       return m
     }, [initiatives])
+
+    const { traceById, traceByOutputMsgId } = useMemo(() => {
+      const byId = new Map<string, DebugTraceSummary>()
+      const byMsg = new Map<string, DebugTraceSummary>()
+      for (const tr of debugTraces) {
+        byId.set(tr.id, tr)
+        if (Array.isArray(tr.outputMessageIds)) {
+          for (const mid of tr.outputMessageIds) {
+            if (!byMsg.has(mid)) byMsg.set(mid, tr)
+          }
+        }
+      }
+      return { traceById: byId, traceByOutputMsgId: byMsg }
+    }, [debugTraces])
 
     const activityGroups = useMemo(() => {
       if (!activities.length) return []
@@ -271,19 +297,6 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
             return (
               <div key={`${ev.seq}-${ev.id}`} className="turn user">
                 <div className="user-msg">{ev.text}</div>
-                {onOpenMessageTrace && !activeRepo.legacy && (
-                  <div className="user-msg-meta">
-                    <button
-                      type="button"
-                      className="msg-trace-btn mono"
-                      onClick={() => onOpenMessageTrace(ev.id)}
-                      title="查看该问题的执行 Trace（组件 / 模型 / 工具 / 参数）"
-                      data-testid={`msg-trace-btn-${ev.id}`}
-                    >
-                      Trace ↗
-                    </button>
-                  </div>
-                )}
               </div>
             )
           }
@@ -307,6 +320,53 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
           const initNeedsApproval = Boolean(
             linkedInit?.pendingApproval || linkedInit?.stage === 'awaiting_approval',
           )
+
+          const isInitiativeRoutingNotice = ev.kind === 'notice' && Boolean(ev.initiative)
+          const matchedTrace = !isInitiativeRoutingNotice
+            ? ((ev.traceId ? traceById.get(ev.traceId) : undefined) ?? traceByOutputMsgId.get(ev.id))
+            : undefined
+          const resolvedTraceId = !isInitiativeRoutingNotice
+            ? (matchedTrace?.id ?? ev.traceId ?? null)
+            : null
+          const resolvedMetrics: ChatEventMetrics | null = !isInitiativeRoutingNotice
+            ? (matchedTrace ? summaryToMetrics(matchedTrace) : (ev.metrics ?? null))
+            : null
+
+          const cachePct = resolvedMetrics
+            ? formatCachePct(
+                computeCacheHitRate(
+                  resolvedMetrics.inputTokens,
+                  resolvedMetrics.cachedInputTokens,
+                  resolvedMetrics.cacheHitRate,
+                ),
+              )
+            : null
+          const metricSegments: string[] = []
+          if (resolvedMetrics) {
+            if (typeof resolvedMetrics.durationMs === 'number') {
+              metricSegments.push(formatMs(resolvedMetrics.durationMs, true))
+            }
+            if (resolvedMetrics.totalTokens > 0) {
+              metricSegments.push(`${formatTokens(resolvedMetrics.totalTokens, true)} tokens`)
+            }
+            if (cachePct) {
+              metricSegments.push(`缓存 ${cachePct}`)
+            }
+            if (resolvedMetrics.totalToolCalls > 0) {
+              metricSegments.push(`${resolvedMetrics.totalToolCalls} tools`)
+            }
+          }
+          const canOpenTrace = Boolean(resolvedTraceId && onOpenMessageTrace && !activeRepo.legacy)
+          const showFooter =
+            !isInitiativeRoutingNotice &&
+            (metricSegments.length > 0 ||
+              resolvedMetrics?.status === 'running' ||
+              canOpenTrace)
+          const metricsTooltip = resolvedMetrics
+            ? formatReplyMetricsTooltip(resolvedMetrics, canOpenTrace)
+            : canOpenTrace
+              ? '点击在右侧面板查看 Trace'
+              : ''
 
           return (
             <div key={`${ev.seq}-${ev.id}`} className="turn">
@@ -359,6 +419,43 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
                     打开 →
                   </span>
                 </button>
+              )}
+              {showFooter && (
+                <div className="reply-metrics-wrap">
+                  <button
+                    type="button"
+                    className={`reply-metrics-bar mono ${canOpenTrace ? 'clickable' : ''}`}
+                    onClick={() => {
+                      if (canOpenTrace && resolvedTraceId && onOpenMessageTrace) {
+                        onOpenMessageTrace(resolvedTraceId)
+                      }
+                    }}
+                    disabled={!canOpenTrace}
+                    title={metricsTooltip}
+                    data-testid={`reply-metrics-${ev.id}`}
+                  >
+                    <span className="reply-metrics-items">
+                      {resolvedMetrics?.status === 'running' && <span className="spin" />}
+                      {metricSegments.length > 0 ? (
+                        metricSegments.map((seg, i) => (
+                          <React.Fragment key={seg}>
+                            {i > 0 && <span className="reply-metrics-sep">·</span>}
+                            <span className={seg.startsWith('缓存 ') ? 'reply-metrics-cache' : undefined}>
+                              {seg}
+                            </span>
+                          </React.Fragment>
+                        ))
+                      ) : resolvedMetrics?.status === 'running' ? (
+                        <span>统计更新中…</span>
+                      ) : (
+                        <span>执行轨迹</span>
+                      )}
+                    </span>
+                    {canOpenTrace && (
+                      <span className="reply-metrics-hint">查看 Trace ↗</span>
+                    )}
+                  </button>
+                </div>
               )}
             </div>
           )

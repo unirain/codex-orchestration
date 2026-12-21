@@ -1,12 +1,23 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import type {
   DebugTraceDetail,
-  DebugTraceStatus,
   DebugTraceSummary,
   DebugTraceToolSpan,
   DebugTraceTurnGroup,
 } from '../types.ts'
 import { formatClockTime } from '../utils/id.ts'
+import {
+  computeCacheHitRate,
+  formatCachePct,
+  formatJson,
+  formatMs,
+  formatTokens,
+  formatUsageBreakdown,
+  sourceLabel,
+  statusDot,
+  statusLabel,
+  summarizeToolArgs,
+} from '../utils/traceFormat.ts'
 
 export interface TraceModalState {
   open: boolean
@@ -33,93 +44,6 @@ type SelectedRecord =
   | { kind: 'turn'; turn: DebugTraceTurnGroup }
   | { kind: 'tool'; turn: DebugTraceTurnGroup; tool: DebugTraceToolSpan }
   | null
-
-function statusDot(status: DebugTraceStatus): string {
-  if (status === 'completed') return 'green'
-  if (status === 'running') return 'accent'
-  if (status === 'failed') return 'red'
-  if (status === 'queued' || status === 'interrupted') return 'amber'
-  return 'dim'
-}
-
-function statusLabel(status: DebugTraceStatus): string {
-  if (status === 'completed') return '完成'
-  if (status === 'running') return '运行中'
-  if (status === 'failed') return '失败'
-  if (status === 'queued') return '排队中'
-  if (status === 'interrupted') return '已中断'
-  return status
-}
-
-function sourceLabel(source: DebugTraceSummary['source']): string {
-  if (source === 'initiative_followup') return '主题追问'
-  if (source === 'answer') return '定向答复'
-  return '对话提问'
-}
-
-function formatMs(ms: number | null | undefined): string {
-  if (typeof ms !== 'number' || !Number.isFinite(ms)) return '—'
-  if (ms < 1000) return `${Math.round(ms)}ms`
-  if (ms < 60_000) return `${(ms / 1000).toFixed(2)}s`
-  const min = Math.floor(ms / 60_000)
-  const sec = ((ms % 60_000) / 1000).toFixed(1)
-  return `${min}m ${sec}s`
-}
-
-function formatTokens(n: number | null | undefined): string {
-  if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) return '0'
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`
-  if (n >= 10_000) return `${(n / 1_000).toFixed(1)}k`
-  return n.toLocaleString()
-}
-
-function formatJson(value: unknown): string {
-  if (value === null || value === undefined) return '（无数据）'
-  if (typeof value === 'string') return value
-  try {
-    return JSON.stringify(value, null, 2)
-  } catch {
-    return String(value)
-  }
-}
-
-function summarizeToolArgs(tool: DebugTraceToolSpan): string {
-  const req = tool.request
-  if (req && typeof req === 'object' && !Array.isArray(req)) {
-    const o = req as Record<string, unknown>
-    if (typeof o.path === 'string') {
-      const range =
-        typeof o.startLine === 'number' || typeof o.endLine === 'number'
-          ? `:${o.startLine ?? 1}-${o.endLine ?? ''}`
-          : ''
-      return `${o.path}${range}`
-    }
-    if (typeof o.query === 'string') return `"${o.query}"`
-    if (typeof o.kind === 'string') {
-      const extra = [o.mode, o.slug, o.title, o.ticketId].filter((v) => typeof v === 'string' && v).join(' · ')
-      return extra ? `${o.kind} (${extra})` : o.kind
-    }
-    if (typeof o.command === 'string') return o.command
-    if (typeof o.stage === 'string') return `stage=${o.stage}`
-    if (typeof o.dir === 'string') return o.dir
-    if (typeof o.prefix === 'string') return o.prefix
-    const keys = Object.keys(o)
-    if (keys.length > 0) {
-      return keys
-        .slice(0, 3)
-        .map((k) => `${k}=${typeof o[k] === 'string' ? String(o[k]).slice(0, 32) : JSON.stringify(o[k])}`)
-        .join(', ')
-    }
-  }
-  const resp = tool.response
-  if (resp && typeof resp === 'object' && !Array.isArray(resp)) {
-    const r = resp as Record<string, unknown>
-    if (typeof r.path === 'string') return r.path
-    if (Array.isArray(r.files)) return `${r.files.length} files`
-    if (typeof r.query === 'string' && Array.isArray(r.matches)) return `"${r.query}" → ${r.matches.length} hits`
-  }
-  return ''
-}
 
 export const TraceModal: React.FC<TraceModalProps> = ({
   modal,
@@ -439,40 +363,59 @@ export const TraceModal: React.FC<TraceModalProps> = ({
                     </div>
 
                     <div className="trace-kv-k">资源消耗</div>
-                    <div className="mono" style={{ fontSize: 12, color: 'var(--text-2)' }}>
-                      {detail.summary.totalToolCalls} 次工具调用 ·{' '}
-                      {detail.summary.totalTokens.toLocaleString()} tokens
-                      {detail.summary.initiative && onOpenInitiative && (
-                        <>
-                          {' · '}
-                          <button
-                            type="button"
-                            className="trace-link-btn"
-                            onClick={() => {
-                              onClose()
-                              onOpenInitiative(detail.summary.initiative!.id)
-                            }}
-                          >
-                            打开主题 {detail.summary.initiative.slug} →
-                          </button>
-                        </>
-                      )}
-                      {detail.summary.ticketIds.map((tid) =>
-                        onOpenTicket ? (
-                          <React.Fragment key={tid}>
-                            {' · '}
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                      <div className="mono" style={{ fontSize: 12, color: 'var(--text-2)', display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <span>
+                          {detail.summary.totalToolCalls} 次工具调用 ·{' '}
+                          {detail.summary.totalTokens.toLocaleString()} tokens
+                        </span>
+                        {(() => {
+                          const pct = formatCachePct(
+                            computeCacheHitRate(
+                              detail.summary.usage?.inputTokens,
+                              detail.summary.usage?.cachedInputTokens,
+                              detail.summary.usage?.cacheHitRate,
+                            ),
+                          )
+                          return pct ? <span className="count-pill green">缓存 {pct}</span> : null
+                        })()}
+                        {detail.summary.initiative && onOpenInitiative && (
+                          <>
+                            <span>·</span>
                             <button
                               type="button"
                               className="trace-link-btn"
                               onClick={() => {
                                 onClose()
-                                onOpenTicket(tid)
+                                onOpenInitiative(detail.summary.initiative!.id)
                               }}
                             >
-                              打开工单 {tid} →
+                              打开主题 {detail.summary.initiative.slug} →
                             </button>
-                          </React.Fragment>
-                        ) : null,
+                          </>
+                        )}
+                        {detail.summary.ticketIds.map((tid) =>
+                          onOpenTicket ? (
+                            <React.Fragment key={tid}>
+                              <span>·</span>
+                              <button
+                                type="button"
+                                className="trace-link-btn"
+                                onClick={() => {
+                                  onClose()
+                                  onOpenTicket(tid)
+                                }}
+                              >
+                                打开工单 {tid} →
+                              </button>
+                            </React.Fragment>
+                          ) : null,
+                        )}
+                      </div>
+                      {formatUsageBreakdown(detail.summary.usage) && (
+                        <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
+                          {formatUsageBreakdown(detail.summary.usage)}
+                        </div>
                       )}
                     </div>
                   </div>
@@ -529,6 +472,16 @@ export const TraceModal: React.FC<TraceModalProps> = ({
                               {turn.tokens !== null && (
                                 <span>{formatTokens(turn.tokens)} tok</span>
                               )}
+                              {(() => {
+                                const pct = formatCachePct(
+                                  computeCacheHitRate(
+                                    turn.usage?.inputTokens,
+                                    turn.usage?.cachedInputTokens,
+                                    turn.usage?.cacheHitRate,
+                                  ),
+                                )
+                                return pct ? <span style={{ color: 'var(--green)' }}>缓存 {pct}</span> : null
+                              })()}
                               <span>{formatMs(turn.durationMs)}</span>
                             </div>
                           </button>
@@ -745,6 +698,11 @@ export const TraceModal: React.FC<TraceModalProps> = ({
                     {selectedRecord.turn.tokens !== null
                       ? selectedRecord.turn.tokens.toLocaleString()
                       : '—'}
+                    {formatUsageBreakdown(selectedRecord.turn.usage) && (
+                      <div style={{ fontSize: 11, color: 'var(--text-3)', marginTop: 2 }}>
+                        {formatUsageBreakdown(selectedRecord.turn.usage)}
+                      </div>
+                    )}
                   </div>
                   <div className="trace-kv-k">工具调用数</div>
                   <div className="mono">{selectedRecord.turn.tools.length} 次</div>

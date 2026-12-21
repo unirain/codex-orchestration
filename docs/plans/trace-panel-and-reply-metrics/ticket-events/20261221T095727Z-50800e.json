@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "id": "20261221T095727Z-50800e",
+  "ticket": "trace-panel-and-reply-metrics",
+  "type": "created",
+  "at": "2026-12-21T09:57:27Z",
+  "seq": 1797847047155763000,
+  "branch": "master",
+  "data": {
+    "kind": "fix",
+    "title": "Trace panel tab and assistant reply metrics",
+    "parent": null,
+    "goal": "Move Trace entry into inspector panel tab with fullscreen popout, remove Topbar and user-bubble Trace buttons, and display clickable duration/token/cache metrics under assistant replies."
+  }
+}

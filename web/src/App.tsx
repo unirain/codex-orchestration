@@ -15,6 +15,7 @@ import {
 import { Sidebar } from './components/Sidebar.tsx'
 import { Topbar } from './components/Topbar.tsx'
 import { TraceModal } from './components/TraceModal.tsx'
+import { TracePanel } from './components/TracePanel.tsx'
 import { type UseWorkbenchStoreOptions, useWorkbenchStore } from './state/useWorkbenchStore.ts'
 import { loadAllRepoReviewDraftCounts } from './utils/storage.ts'
 
@@ -168,7 +169,6 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
         onToggleSidebar={handleToggleSidebar}
         onToggleInspector={handleToggleInspector}
         onToggleTheme={store.toggleTheme}
-        onOpenTrace={() => void store.openTraceModal()}
         onOpenCmd={() => store.setCmdOpen(true)}
         onOpenGrant={() => void store.openGrantFlow()}
       />
@@ -207,6 +207,7 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
             chatEvents={store.activeData.chatEvents}
             optimisticMessages={store.activeData.optimisticMessages}
             activities={store.activeData.activities}
+            debugTraces={store.activeData.debugTraces}
             tickets={tickets}
             initiatives={initiatives}
             activating={Boolean(
@@ -219,7 +220,7 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
             manageDisabledReason={store.manageDisabledReason}
             onOpenTicketArtifact={(tid) => store.selectTicket(tid, true)}
             onOpenInitiativeArtifact={(id) => store.selectInitiative(id, true)}
-            onOpenMessageTrace={(traceId) => void store.openTraceModal(traceId)}
+            onOpenMessageTrace={(traceId) => void store.openTraceInPanel(traceId)}
             onPauseTicket={(tid) => void store.pauseTicket(tid)}
             onStartDirected={store.startDirectedReply}
           />
@@ -270,6 +271,26 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
               >
                 过程
               </button>
+              {store.activeRepo && !store.activeRepo.legacy && (
+                <button
+                  type="button"
+                  className={`tab ${store.activeTab === 'trace' ? 'active' : ''}`}
+                  onClick={() => {
+                    store.setActiveTab('trace')
+                    if (store.activeData.debugTraces.length === 0) {
+                      void store.openTraceInPanel()
+                    }
+                  }}
+                  data-testid="tab-trace"
+                >
+                  Trace{' '}
+                  {store.activeData.debugTraces.some((t) => t.status === 'running') ? (
+                    <span className="count-pill accent">运行</span>
+                  ) : store.activeData.debugTraces.length > 0 ? (
+                    <span className="count-pill">{store.activeData.debugTraces.length}</span>
+                  ) : null}
+                </button>
+              )}
             </div>
             <button
               type="button"
@@ -317,6 +338,25 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
                 onUpdateComment={handleUpdateComment}
                 onDeleteComment={handleDeleteComment}
                 onSubmitReview={() => void store.submitStagedReview()}
+              />
+            ) : store.activeTab === 'trace' ? (
+              <TracePanel
+                activeRepo={store.activeRepo}
+                traces={store.activeData.debugTraces}
+                selectedId={store.activeTraceId}
+                detail={store.activeTraceDetail}
+                loadingList={store.traceListLoading}
+                loadingDetail={store.traceDetailLoading}
+                error={store.traceError}
+                viewMode={store.traceViewMode}
+                onViewModeChange={store.setTraceViewMode}
+                onSelectTrace={store.selectTrace}
+                onRefresh={store.refreshTraces}
+                onExpandFullscreen={() =>
+                  void store.openTraceFullscreen(store.activeTraceId ?? undefined)
+                }
+                onOpenInitiative={(id) => store.selectInitiative(id, true)}
+                onOpenTicket={(tid) => store.selectTicket(tid, true)}
               />
             ) : (
               <ControlPanel
@@ -402,7 +442,7 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
         }}
         onOpenTrace={
           store.activeRepo && !store.activeRepo.legacy && store.activeRepo.state !== 'stopped'
-            ? () => void store.openTraceModal()
+            ? () => void store.openTraceInPanel()
             : undefined
         }
         onToggleTheme={store.toggleTheme}

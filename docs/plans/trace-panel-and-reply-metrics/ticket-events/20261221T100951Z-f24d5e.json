@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20261221T100951Z-f24d5e",
+  "ticket": "trace-panel-and-reply-metrics",
+  "type": "phase",
+  "at": "2026-12-21T10:09:51Z",
+  "seq": 1797847791632173000,
+  "branch": "master",
+  "data": {
+    "phase": "Done",
+    "reason": ""
+  }
+}

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
+import type { TokenUsageBreakdown } from '../codex/session.ts'
 import { key } from '../core/ids.ts'
 import type { Domain } from '../domain.ts'
 import type { Config } from './config.ts'
@@ -62,9 +63,42 @@ export interface TraceModelSummary {
   model: string
 }
 
+export interface TraceUsage {
+  totalTokens: number
+  inputTokens: number | null
+  cachedInputTokens: number | null
+  cacheWriteInputTokens: number | null
+  outputTokens: number | null
+  reasoningOutputTokens: number | null
+  cacheHitRate: number | null
+}
+
+export interface ChatEventMetrics {
+  durationMs: number | null
+  totalTokens: number
+  inputTokens: number | null
+  cachedInputTokens: number | null
+  cacheWriteInputTokens: number | null
+  outputTokens: number | null
+  reasoningOutputTokens: number | null
+  cacheHitRate: number | null
+  totalToolCalls: number
+  components: string[]
+  models: string[]
+  status: TraceStatus
+}
+
+export interface RecordTurnUsageInput {
+  threadId?: string | null
+  totalTokens: number
+  totalUsage?: TokenUsageBreakdown
+  lastUsage?: TokenUsageBreakdown
+}
+
 export interface QuestionTraceSummary {
   id: string
   chatMessageId?: string | null
+  outputMessageIds: string[]
   source: 'chat' | 'initiative_followup' | 'answer'
   question: string
   createdAt: number
@@ -79,6 +113,7 @@ export interface QuestionTraceSummary {
   toolCounts: Record<string, number>
   totalToolCalls: number
   totalTokens: number
+  usage: TraceUsage | null
   errorCount: number
   hasRecordedSpans: boolean
 }
@@ -118,6 +153,7 @@ export interface TraceTurnGroup {
   endedAt: number | null
   durationMs: number | null
   tokens: number | null
+  usage: TraceUsage | null
   assignmentId: string | null
   initiativeId: string | null
   ticketId: string | null
@@ -174,6 +210,7 @@ interface SpanRow {
   endedAt: number | null
   durationMs: number | null
   tokens: number | null
+  usageJson: string | null
   requestJson: string | null
   responseJson: string | null
   error: string | null
@@ -317,6 +354,161 @@ function normalizeStatus(raw: string | null | undefined): TraceStatus {
   return 'completed'
 }
 
+function calcCacheHitRate(inputTokens: number | null, cachedInputTokens: number | null): number | null {
+  if (inputTokens === null || inputTokens <= 0 || cachedInputTokens === null) return null
+  return Math.min(1, Math.max(0, cachedInputTokens / inputTokens))
+}
+
+function breakdownToTraceUsage(b: TokenUsageBreakdown): TraceUsage {
+  const inputTokens = typeof b.inputTokens === 'number' ? b.inputTokens : null
+  const cachedInputTokens = typeof b.cachedInputTokens === 'number' ? b.cachedInputTokens : null
+  const cacheWriteInputTokens = typeof b.cacheWriteInputTokens === 'number' ? b.cacheWriteInputTokens : null
+  const outputTokens = typeof b.outputTokens === 'number' ? b.outputTokens : null
+  const reasoningOutputTokens = typeof b.reasoningOutputTokens === 'number' ? b.reasoningOutputTokens : null
+  return {
+    totalTokens: b.totalTokens,
+    inputTokens,
+    cachedInputTokens,
+    cacheWriteInputTokens,
+    outputTokens,
+    reasoningOutputTokens,
+    cacheHitRate: calcCacheHitRate(inputTokens, cachedInputTokens),
+  }
+}
+
+function parseStoredBreakdown(raw: string | null): TokenUsageBreakdown | null {
+  if (!raw) return null
+  try {
+    const o = JSON.parse(raw) as Record<string, unknown>
+    if (!o || typeof o !== 'object' || typeof o.totalTokens !== 'number') return null
+    return {
+      totalTokens: o.totalTokens,
+      ...(typeof o.inputTokens === 'number' ? { inputTokens: o.inputTokens } : {}),
+      ...(typeof o.cachedInputTokens === 'number' ? { cachedInputTokens: o.cachedInputTokens } : {}),
+      ...(typeof o.cacheWriteInputTokens === 'number' ? { cacheWriteInputTokens: o.cacheWriteInputTokens } : {}),
+      ...(typeof o.outputTokens === 'number' ? { outputTokens: o.outputTokens } : {}),
+      ...(typeof o.reasoningOutputTokens === 'number' ? { reasoningOutputTokens: o.reasoningOutputTokens } : {}),
+    }
+  } catch {
+    return null
+  }
+}
+
+function parseStoredTraceUsage(raw: string | null): TraceUsage | null {
+  if (!raw) return null
+  try {
+    const o = JSON.parse(raw) as Record<string, unknown>
+    if (!o || typeof o !== 'object' || typeof o.totalTokens !== 'number') return null
+    const optNum = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null)
+    const inputTokens = optNum(o.inputTokens)
+    const cachedInputTokens = optNum(o.cachedInputTokens)
+    return {
+      totalTokens: o.totalTokens,
+      inputTokens,
+      cachedInputTokens,
+      cacheWriteInputTokens: optNum(o.cacheWriteInputTokens),
+      outputTokens: optNum(o.outputTokens),
+      reasoningOutputTokens: optNum(o.reasoningOutputTokens),
+      cacheHitRate: calcCacheHitRate(inputTokens, cachedInputTokens),
+    }
+  } catch {
+    return null
+  }
+}
+
+function computeTurnUsageDelta(
+  curr: TokenUsageBreakdown,
+  base: TokenUsageBreakdown | null,
+  lastUsage?: TokenUsageBreakdown,
+): TraceUsage {
+  if (!base) return breakdownToTraceUsage(curr)
+  if (curr.totalTokens > base.totalTokens) {
+    const diffOpt = (c?: number, b?: number): number | null => {
+      if (typeof c !== 'number') return null
+      const prev = typeof b === 'number' ? b : 0
+      return c >= prev ? c - prev : c
+    }
+    const inputTokens = diffOpt(curr.inputTokens, base.inputTokens)
+    const cachedInputTokens = diffOpt(curr.cachedInputTokens, base.cachedInputTokens)
+    const cacheWriteInputTokens = diffOpt(curr.cacheWriteInputTokens, base.cacheWriteInputTokens)
+    const outputTokens = diffOpt(curr.outputTokens, base.outputTokens)
+    const reasoningOutputTokens = diffOpt(curr.reasoningOutputTokens, base.reasoningOutputTokens)
+    return {
+      totalTokens: curr.totalTokens - base.totalTokens,
+      inputTokens,
+      cachedInputTokens,
+      cacheWriteInputTokens,
+      outputTokens,
+      reasoningOutputTokens,
+      cacheHitRate: calcCacheHitRate(inputTokens, cachedInputTokens),
+    }
+  }
+  if (curr.totalTokens === base.totalTokens && lastUsage) {
+    return {
+      totalTokens: 0,
+      inputTokens: curr.inputTokens !== undefined ? 0 : null,
+      cachedInputTokens: curr.cachedInputTokens !== undefined ? 0 : null,
+      cacheWriteInputTokens: curr.cacheWriteInputTokens !== undefined ? 0 : null,
+      outputTokens: curr.outputTokens !== undefined ? 0 : null,
+      reasoningOutputTokens: curr.reasoningOutputTokens !== undefined ? 0 : null,
+      cacheHitRate: null,
+    }
+  }
+  return breakdownToTraceUsage(lastUsage && lastUsage.totalTokens > 0 ? lastUsage : curr)
+}
+
+function aggregateTraceUsage(usages: Array<TraceUsage | null>, totalTokens: number): TraceUsage | null {
+  const present = usages.filter((u): u is TraceUsage => u !== null)
+  if (present.length === 0 && totalTokens <= 0) return null
+  const sumField = (pick: (u: TraceUsage) => number | null): number | null => {
+    let any = false
+    let acc = 0
+    for (const u of present) {
+      const v = pick(u)
+      if (v !== null) {
+        any = true
+        acc += v
+      }
+    }
+    return any ? acc : null
+  }
+  const inputTokens = sumField((u) => u.inputTokens)
+  const cachedInputTokens = sumField((u) => u.cachedInputTokens)
+  const cacheWriteInputTokens = sumField((u) => u.cacheWriteInputTokens)
+  const outputTokens = sumField((u) => u.outputTokens)
+  const reasoningOutputTokens = sumField((u) => u.reasoningOutputTokens)
+  return {
+    totalTokens,
+    inputTokens,
+    cachedInputTokens,
+    cacheWriteInputTokens,
+    outputTokens,
+    reasoningOutputTokens,
+    cacheHitRate: calcCacheHitRate(inputTokens, cachedInputTokens),
+  }
+}
+
+function summaryToChatMetrics(summary: QuestionTraceSummary): ChatEventMetrics {
+  const models: string[] = []
+  for (const m of summary.models) {
+    if (m.model && !models.includes(m.model)) models.push(m.model)
+  }
+  return {
+    durationMs: summary.durationMs,
+    totalTokens: summary.totalTokens,
+    inputTokens: summary.usage?.inputTokens ?? null,
+    cachedInputTokens: summary.usage?.cachedInputTokens ?? null,
+    cacheWriteInputTokens: summary.usage?.cacheWriteInputTokens ?? null,
+    outputTokens: summary.usage?.outputTokens ?? null,
+    reasoningOutputTokens: summary.usage?.reasoningOutputTokens ?? null,
+    cacheHitRate: summary.usage?.cacheHitRate ?? null,
+    totalToolCalls: summary.totalToolCalls,
+    components: summary.components,
+    models,
+    status: summary.status,
+  }
+}
+
 export class TraceRecorder {
   private readonly db: DatabaseSync
   private readonly domain: Domain
@@ -361,13 +553,28 @@ export class TraceRecorder {
       endedAt INTEGER,
       durationMs INTEGER,
       tokens INTEGER,
+      usageJson TEXT,
       requestJson TEXT,
       responseJson TEXT,
       error TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_host_trace_spans_trigger ON host_trace_spans(triggerId, seq);
     CREATE INDEX IF NOT EXISTS idx_host_trace_spans_assignment ON host_trace_spans(assignmentId, seq);
-    CREATE INDEX IF NOT EXISTS idx_host_trace_spans_run ON host_trace_spans(runRef, seq);`)
+    CREATE INDEX IF NOT EXISTS idx_host_trace_spans_run ON host_trace_spans(runRef, seq);
+    CREATE TABLE IF NOT EXISTS host_trace_thread_usage(
+      threadId TEXT PRIMARY KEY,
+      lastTurnId TEXT,
+      baseJson TEXT,
+      latestJson TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS host_message_traces(
+      messageId TEXT PRIMARY KEY,
+      traceId TEXT NOT NULL
+    );`)
+    const spanCols = this.db.prepare('PRAGMA table_info(host_trace_spans)').all() as Array<{ name?: string }>
+    if (!spanCols.some((c) => c.name === 'usageJson')) {
+      this.db.exec('ALTER TABLE host_trace_spans ADD COLUMN usageJson TEXT')
+    }
     const row = this.db.prepare('SELECT COALESCE(MAX(seq), 0) AS n FROM host_trace_spans').get() as {
       n: number
     }
@@ -446,12 +653,68 @@ export class TraceRecorder {
       .run(sessionRef, runRef, model ?? null, row.id)
   }
 
-  recordTurnUsage(owner: string, runRef: string, totalTokens: number) {
+  linkMessageTrace(messageId: string, traceId: string) {
+    if (!messageId || !traceId) return
+    this.db
+      .prepare('INSERT OR REPLACE INTO host_message_traces(messageId, traceId) VALUES(?,?)')
+      .run(messageId, traceId)
+  }
+
+  recordTurnUsage(owner: string, runRef: string, input: number | RecordTurnUsageInput) {
+    const normalized: RecordTurnUsageInput =
+      typeof input === 'number'
+        ? { totalTokens: input, totalUsage: { totalTokens: input } }
+        : input
     const row = this.db
-      .prepare("SELECT id FROM host_trace_spans WHERE kind='turn' AND owner=? AND runRef=? ORDER BY seq DESC LIMIT 1")
-      .get(owner, runRef) as { id: string } | undefined
+      .prepare(
+        "SELECT id, sessionRef FROM host_trace_spans WHERE kind='turn' AND owner=? AND runRef=? ORDER BY seq DESC LIMIT 1",
+      )
+      .get(owner, runRef) as { id: string; sessionRef: string | null } | undefined
+    const curr: TokenUsageBreakdown = normalized.totalUsage ?? { totalTokens: normalized.totalTokens }
+    const threadId = normalized.threadId ?? row?.sessionRef ?? null
+    let turnUsage: TraceUsage
+    if (threadId) {
+      const prev = this.db
+        .prepare('SELECT lastTurnId, baseJson, latestJson FROM host_trace_thread_usage WHERE threadId=?')
+        .get(threadId) as
+        | { lastTurnId: string | null; baseJson: string | null; latestJson: string }
+        | undefined
+      let base: TokenUsageBreakdown | null = null
+      if (!prev) {
+        this.db
+          .prepare('INSERT INTO host_trace_thread_usage(threadId, lastTurnId, baseJson, latestJson) VALUES(?,?,NULL,?)')
+          .run(threadId, runRef, JSON.stringify(curr))
+      } else if (prev.lastTurnId === runRef) {
+        base = parseStoredBreakdown(prev.baseJson)
+        this.db
+          .prepare('UPDATE host_trace_thread_usage SET latestJson=? WHERE threadId=?')
+          .run(JSON.stringify(curr), threadId)
+      } else {
+        const prevLatest = parseStoredBreakdown(prev.latestJson)
+        if (
+          prevLatest &&
+          (curr.totalTokens > prevLatest.totalTokens ||
+            (curr.totalTokens === prevLatest.totalTokens && Boolean(normalized.lastUsage)))
+        ) {
+          base = prevLatest
+          this.db
+            .prepare('UPDATE host_trace_thread_usage SET lastTurnId=?, baseJson=?, latestJson=? WHERE threadId=?')
+            .run(runRef, JSON.stringify(prevLatest), JSON.stringify(curr), threadId)
+        } else {
+          base = null
+          this.db
+            .prepare('UPDATE host_trace_thread_usage SET lastTurnId=?, baseJson=NULL, latestJson=? WHERE threadId=?')
+            .run(runRef, JSON.stringify(curr), threadId)
+        }
+      }
+      turnUsage = computeTurnUsageDelta(curr, base, normalized.lastUsage)
+    } else {
+      turnUsage = breakdownToTraceUsage(curr)
+    }
     if (!row) return
-    this.db.prepare('UPDATE host_trace_spans SET tokens=? WHERE id=?').run(totalTokens, row.id)
+    this.db
+      .prepare('UPDATE host_trace_spans SET tokens=?, usageJson=? WHERE id=?')
+      .run(turnUsage.totalTokens, JSON.stringify(turnUsage), row.id)
   }
 
   finishTurnByRun(owner: string, runRef: string, input: RecordSpanFinishInput) {
@@ -671,7 +934,24 @@ export class TraceRecorder {
     const provider = turnRow?.provider ?? this.config.provider
     const model = turnRow?.model ?? params.fallbackModel
     const requestedModel = turnRow?.requestedModel ?? params.fallbackRequestedModel
-    const tokens = turnRow?.tokens ?? this.lookupUsageTokens(params.role, turnRow?.runRef ?? params.runRef)
+    const storedUsage = parseStoredTraceUsage(turnRow?.usageJson ?? null)
+    const tokens =
+      storedUsage?.totalTokens ??
+      turnRow?.tokens ??
+      this.lookupUsageTokens(params.role, turnRow?.runRef ?? params.runRef)
+    const usage: TraceUsage | null =
+      storedUsage ??
+      (tokens !== null
+        ? {
+            totalTokens: tokens,
+            inputTokens: null,
+            cachedInputTokens: null,
+            cacheWriteInputTokens: null,
+            outputTokens: null,
+            reasoningOutputTokens: null,
+            cacheHitRate: null,
+          }
+        : null)
 
     let tools: TraceToolSpan[]
     if (toolRows.length > 0) {
@@ -728,6 +1008,7 @@ export class TraceRecorder {
       endedAt: turnRow?.endedAt ?? null,
       durationMs: turnRow?.durationMs ?? null,
       tokens,
+      usage,
       assignmentId: params.assignmentId,
       initiativeId: params.initiativeId,
       ticketId: params.ticketId,
@@ -930,6 +1211,11 @@ export class TraceRecorder {
 
     // Collect outputs produced for this question (direct reply / clarify / initiative notice & reply / ticket acks)
     const outputIds = new Set<string>()
+    for (const linked of this.db
+      .prepare('SELECT messageId FROM host_message_traces WHERE traceId=?')
+      .all(triggerId) as Array<{ messageId: string }>) {
+      outputIds.add(String(linked.messageId))
+    }
     if (evalId) {
       outputIds.add(key('reply-direct', evalId, triggerId))
       outputIds.add(key('clarify', evalId, triggerId))
@@ -1075,6 +1361,7 @@ export class TraceRecorder {
       summary: {
         id: trigger.id,
         chatMessageId: trigger.id,
+        outputMessageIds: outputs.map((o) => o.id),
         source,
         question: redact(trigger.text, secrets),
         createdAt,
@@ -1096,6 +1383,10 @@ export class TraceRecorder {
         toolCounts,
         totalToolCalls,
         totalTokens,
+        usage: aggregateTraceUsage(
+          turns.map((t) => t.usage),
+          totalTokens,
+        ),
         errorCount,
         hasRecordedSpans,
       },
@@ -1187,11 +1478,58 @@ export class TraceRecorder {
       }>
     ).map((f) => ({ owner: f.owner, message: sanitizeSummary(f.message, secrets) }))
 
+    const outputIds = new Set<string>()
+    for (const linked of this.db
+      .prepare('SELECT messageId FROM host_message_traces WHERE traceId=?')
+      .all(turn.id) as Array<{ messageId: string }>) {
+      outputIds.add(String(linked.messageId))
+    }
+    for (const tool of group.tools) {
+      if (tool.tool === 'initiative_reply' && tool.response && typeof tool.response === 'object') {
+        const mid = (tool.response as Record<string, unknown>).messageId
+        if (typeof mid === 'string') outputIds.add(mid)
+      }
+    }
+    const outputs: QuestionTraceDetail['outputs'] = []
+    if (outputIds.size > 0) {
+      const allMessages = this.db
+        .prepare(
+          `SELECT f.seq, m.id, m.kind, m.text, m.ticket, mi.initiativeId
+           FROM chat_feed f
+           JOIN host_messages m ON f.source='message' AND f.ref=m.id
+           LEFT JOIN host_message_initiatives mi ON mi.messageId=m.id
+           ORDER BY f.seq ASC`,
+        )
+        .all() as Array<{
+        seq: number
+        id: string
+        kind: string
+        text: string
+        ticket: string | null
+        initiativeId: string | null
+      }>
+      for (const m of allMessages) {
+        if (outputIds.has(m.id)) {
+          outputs.push({
+            id: m.id,
+            seq: Number(m.seq),
+            kind: m.kind,
+            text: redact(m.text, secrets),
+            ticket: m.ticket,
+            initiative: m.initiativeId,
+          })
+        }
+      }
+    }
+
+    const totalTokens = group.tokens ?? 0
+
     return {
       repo: this.config.repository,
       summary: {
         id: turn.id,
         chatMessageId,
+        outputMessageIds: outputs.map((o) => o.id),
         source: 'initiative_followup',
         question: redact(turn.text, secrets),
         createdAt,
@@ -1207,13 +1545,14 @@ export class TraceRecorder {
         models,
         toolCounts,
         totalToolCalls: group.tools.length,
-        totalTokens: group.tokens ?? 0,
+        totalTokens,
+        usage: aggregateTraceUsage([group.usage], totalTokens),
         errorCount,
         hasRecordedSpans: !group.inferred || group.tools.some((t) => !t.inferred),
       },
       decision: null,
       turns: [group],
-      outputs: [],
+      outputs,
       tests: [],
       faults,
     }
@@ -1271,6 +1610,24 @@ export class TraceRecorder {
       return this.buildInitiativeFollowupTrace(byTurn, secrets)
     }
 
+    // Resolve via explicit assistant message -> trace link
+    const linkedRow = this.db
+      .prepare('SELECT traceId FROM host_message_traces WHERE messageId=?')
+      .get(ref) as { traceId?: string } | undefined
+    if (linkedRow?.traceId) {
+      const target = String(linkedRow.traceId)
+      const linkedTrigger = this.buildTriggerTrace(target, secrets)
+      if (linkedTrigger) return linkedTrigger
+      const linkedTurn = this.initiatives.getTurn(target)
+      if (linkedTurn) {
+        if (linkedTurn.triggerId) {
+          const parent = this.buildTriggerTrace(linkedTurn.triggerId, secrets)
+          if (parent) return parent
+        }
+        return this.buildInitiativeFollowupTrace(linkedTurn, secrets)
+      }
+    }
+
     // Resolve via initiative-message chatMessageId
     const receiptRows = this.db
       .prepare('SELECT receipt FROM host_initiative_messages')
@@ -1288,5 +1645,121 @@ export class TraceRecorder {
     }
 
     throw Error('Unknown trace: ' + ref)
+  }
+
+  resolveForChatEvents(
+    events: readonly { id: string; kind: string; ticket?: string; initiative?: string }[],
+  ): Map<string, { traceId: string; metrics: ChatEventMetrics }> {
+    const result = new Map<string, { traceId: string; metrics: ChatEventMetrics }>()
+    const candidates = events.filter(
+      (ev) => ev.kind !== 'user' && ev.kind !== 'answer' && !(ev.kind === 'notice' && Boolean(ev.initiative)),
+    )
+    if (candidates.length === 0) return result
+
+    const secrets = this.secrets()
+    const explicitLinks = new Map<string, string>()
+    for (const row of this.db.prepare('SELECT messageId, traceId FROM host_message_traces').all() as Array<{
+      messageId: string
+      traceId: string
+    }>) {
+      explicitLinks.set(String(row.messageId), String(row.traceId))
+    }
+
+    let decisionMessageToTrigger: Map<string, string> | null = null
+    const ensureDecisionLookup = () => {
+      if (decisionMessageToTrigger) return decisionMessageToTrigger
+      decisionMessageToTrigger = new Map<string, string>()
+      for (const d of this.domain.store.decisions.byThread('terminal:default')) {
+        if (!d.evalId) continue
+        for (const tid of d.triggerIds) {
+          decisionMessageToTrigger.set(key('reply-direct', d.evalId, tid), tid)
+          decisionMessageToTrigger.set(key('clarify', d.evalId, tid), tid)
+          decisionMessageToTrigger.set(key('init-route', d.evalId, tid), tid)
+        }
+      }
+      return decisionMessageToTrigger
+    }
+
+    let initiativeReplyToTrace: Map<string, string> | null = null
+    const ensureInitReplyLookup = () => {
+      if (initiativeReplyToTrace) return initiativeReplyToTrace
+      initiativeReplyToTrace = new Map<string, string>()
+      const spans = this.db
+        .prepare(
+          "SELECT assignmentId, triggerId, responseJson FROM host_trace_spans WHERE kind='tool' AND name='initiative_reply' AND responseJson IS NOT NULL",
+        )
+        .all() as Array<{ assignmentId: string | null; triggerId: string | null; responseJson: string }>
+      for (const sp of spans) {
+        try {
+          const resp = JSON.parse(sp.responseJson) as { messageId?: string }
+          if (typeof resp.messageId === 'string') {
+            const turn = sp.assignmentId ? this.initiatives.getTurn(sp.assignmentId) : undefined
+            const traceId = turn?.triggerId ?? sp.triggerId ?? sp.assignmentId
+            if (traceId) initiativeReplyToTrace.set(resp.messageId, traceId)
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+      return initiativeReplyToTrace
+    }
+
+    const detailCache = new Map<string, QuestionTraceDetail | null>()
+    const loadDetail = (traceId: string): QuestionTraceDetail | null => {
+      if (detailCache.has(traceId)) return detailCache.get(traceId) ?? null
+      let detail: QuestionTraceDetail | null = null
+      try {
+        detail = this.getTrace(traceId)
+      } catch {
+        detail = null
+      }
+      detailCache.set(traceId, detail)
+      return detail
+    }
+
+    for (const ev of candidates) {
+      let traceId: string | undefined = explicitLinks.get(ev.id)
+      if (!traceId) {
+        traceId = ensureDecisionLookup().get(ev.id)
+      }
+      if (!traceId && ev.initiative) {
+        traceId = ensureInitReplyLookup().get(ev.id)
+      }
+      if (!traceId && ev.ticket) {
+        const ticket = this.domain.store.tickets.get(ev.ticket)
+        if (ticket?.origin.triggerId) traceId = ticket.origin.triggerId
+      }
+      if (!traceId) continue
+      const detail = loadDetail(traceId)
+      if (!detail) continue
+      result.set(ev.id, {
+        traceId: detail.summary.id,
+        metrics: summaryToChatMetrics(detail.summary),
+      })
+    }
+
+    // Fallback: if any initiative reply from legacy DB wasn't in spans yet, check recent traces' outputs
+    if (candidates.some((ev) => !result.has(ev.id) && Boolean(ev.initiative))) {
+      const recent = this.listTraces(50).traces
+      const byOutput = new Map<string, QuestionTraceSummary>()
+      for (const s of recent) {
+        for (const mid of s.outputMessageIds) {
+          if (!byOutput.has(mid)) byOutput.set(mid, s)
+        }
+      }
+      for (const ev of candidates) {
+        if (result.has(ev.id)) continue
+        const summary = byOutput.get(ev.id)
+        if (summary) {
+          result.set(ev.id, {
+            traceId: summary.id,
+            metrics: summaryToChatMetrics(summary),
+          })
+        }
+      }
+    }
+
+    void secrets
+    return result
   }
 }

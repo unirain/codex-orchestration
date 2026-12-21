@@ -252,7 +252,7 @@ export const ControlPanel: React.FC<ControlPanelProps> = React.memo(function Con
               )}
               {onLoadTrace && !isLegacy && (
                 <>
-                  <div className="kv-k">审计追溯</div>
+                  <div className="kv-k">文档审批溯源</div>
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                     <div>
                       <button
@@ -270,7 +270,7 @@ export const ControlPanel: React.FC<ControlPanelProps> = React.memo(function Con
                         }}
                         data-testid="load-ticket-trace-btn"
                       >
-                        {loadingTrace ? '查询中…' : '查看 /trace 溯源'}
+                        {loadingTrace ? '查询中…' : '查看文档审批溯源'}
                       </button>
                     </div>
                     {traceByKey[`ticket:${ticket.id}`]?.tickets?.[0]?.initiative && (
