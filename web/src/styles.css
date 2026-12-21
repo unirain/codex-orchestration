@@ -297,7 +297,7 @@ select {
 }
 
 .sidebar {
-  width: 248px;
+  width: var(--sidebar-w, 248px);
   flex-shrink: 0;
   background: var(--bg-side);
   border-right: 1px solid var(--line);
@@ -309,6 +309,45 @@ select {
 .sidebar.collapsed {
   width: 0;
   border-right: none;
+}
+
+.pane-resizer {
+  width: 7px;
+  margin: 0 -3px;
+  flex-shrink: 0;
+  position: relative;
+  z-index: 12;
+  cursor: col-resize;
+  outline: none;
+  background: transparent;
+}
+
+.pane-resizer::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 3px;
+  width: 2px;
+  background: transparent;
+  transition: background 0.12s ease;
+}
+
+.pane-resizer:hover::after,
+.pane-resizer:focus-visible::after {
+  background: var(--accent);
+  opacity: 0.55;
+}
+
+.pane-resizer.dragging::after {
+  background: var(--accent);
+  opacity: 1;
+}
+
+body.resizing,
+body.resizing * {
+  cursor: col-resize !important;
+  user-select: none !important;
 }
 
 .side-scroll {
@@ -813,8 +852,8 @@ select {
 
 /* ================= RIGHT INSPECTOR ================= */
 .inspector {
-  width: 500px;
-  max-width: 46vw;
+  width: var(--inspector-w, 500px);
+  max-width: calc(100vw - 300px);
   flex-shrink: 0;
   background: var(--bg-panel);
   border-left: 1px solid var(--line);
@@ -2175,6 +2214,9 @@ select {
 }
 
 @media (max-width: 1060px) {
+  .pane-resizer {
+    display: none;
+  }
   .sidebar:not(.collapsed) {
     position: fixed;
     top: 48px;

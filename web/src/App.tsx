@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Composer } from './components/Composer.tsx'
 import { ControlPanel } from './components/ControlPanel.tsx'
 import { ConversationStream } from './components/ConversationStream.tsx'
@@ -17,7 +17,17 @@ import { Topbar } from './components/Topbar.tsx'
 import { TraceModal } from './components/TraceModal.tsx'
 import { TracePanel } from './components/TracePanel.tsx'
 import { type UseWorkbenchStoreOptions, useWorkbenchStore } from './state/useWorkbenchStore.ts'
-import { loadAllRepoReviewDraftCounts } from './utils/storage.ts'
+import {
+  DEFAULT_INSPECTOR_WIDTH,
+  DEFAULT_SIDEBAR_WIDTH,
+  loadAllRepoReviewDraftCounts,
+  loadPanelWidths,
+  MAX_SIDEBAR_WIDTH,
+  MIN_CENTER_WIDTH,
+  MIN_INSPECTOR_WIDTH,
+  MIN_SIDEBAR_WIDTH,
+  savePanelWidths,
+} from './utils/storage.ts'
 
 export interface AppProps {
   storeOptions?: UseWorkbenchStoreOptions
@@ -25,6 +35,137 @@ export interface AppProps {
 
 export const App: React.FC<AppProps> = ({ storeOptions }) => {
   const store = useWorkbenchStore(storeOptions)
+
+  const [panelWidths, setPanelWidths] = useState(() => loadPanelWidths())
+  const [viewportWidth, setViewportWidth] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1440,
+  )
+  const [draggingPane, setDraggingPane] = useState<'sidebar' | 'inspector' | null>(null)
+  const panelWidthsRef = useRef(panelWidths)
+  panelWidthsRef.current = panelWidths
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onResize = () => setViewportWidth(window.innerWidth)
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
+
+  const maxSidebarWidth = useMemo(() => {
+    const reserved = MIN_CENTER_WIDTH + (store.inspectorOpen ? MIN_INSPECTOR_WIDTH : 0)
+    return Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, viewportWidth - reserved))
+  }, [store.inspectorOpen, viewportWidth])
+
+  const effectiveSidebarWidth = useMemo(
+    () => Math.max(MIN_SIDEBAR_WIDTH, Math.min(maxSidebarWidth, panelWidths.sidebarWidth)),
+    [maxSidebarWidth, panelWidths.sidebarWidth],
+  )
+
+  const maxInspectorWidth = useMemo(() => {
+    const reserved = MIN_CENTER_WIDTH + (store.sidebarOpen ? effectiveSidebarWidth : 0)
+    return Math.max(MIN_INSPECTOR_WIDTH, viewportWidth - reserved)
+  }, [effectiveSidebarWidth, store.sidebarOpen, viewportWidth])
+
+  const effectiveInspectorWidth = useMemo(
+    () => Math.max(MIN_INSPECTOR_WIDTH, Math.min(maxInspectorWidth, panelWidths.inspectorWidth)),
+    [maxInspectorWidth, panelWidths.inspectorWidth],
+  )
+
+  const startResize = useCallback(
+    (pane: 'sidebar' | 'inspector', e: React.MouseEvent) => {
+      if (e.button !== 0) return
+      e.preventDefault()
+      const startX = e.clientX
+      const initialWidth =
+        pane === 'sidebar' ? effectiveSidebarWidth : effectiveInspectorWidth
+      const vw = typeof window !== 'undefined' ? window.innerWidth : viewportWidth
+      setDraggingPane(pane)
+      document.body.classList.add('resizing')
+
+      const onMove = (ev: MouseEvent) => {
+        if (pane === 'sidebar') {
+          const maxW = Math.max(
+            MIN_SIDEBAR_WIDTH,
+            Math.min(
+              MAX_SIDEBAR_WIDTH,
+              vw - MIN_CENTER_WIDTH - (store.inspectorOpen ? MIN_INSPECTOR_WIDTH : 0),
+            ),
+          )
+          const next = Math.max(
+            MIN_SIDEBAR_WIDTH,
+            Math.min(maxW, Math.round(initialWidth + (ev.clientX - startX))),
+          )
+          setPanelWidths((prev) => ({ ...prev, sidebarWidth: next }))
+        } else {
+          const curSide = store.sidebarOpen ? panelWidthsRef.current.sidebarWidth : 0
+          const maxW = Math.max(MIN_INSPECTOR_WIDTH, vw - MIN_CENTER_WIDTH - curSide)
+          const next = Math.max(
+            MIN_INSPECTOR_WIDTH,
+            Math.min(maxW, Math.round(initialWidth + (startX - ev.clientX))),
+          )
+          setPanelWidths((prev) => ({ ...prev, inspectorWidth: next }))
+        }
+      }
+
+      const onUp = () => {
+        window.removeEventListener('mousemove', onMove)
+        window.removeEventListener('mouseup', onUp)
+        document.body.classList.remove('resizing')
+        setDraggingPane(null)
+        savePanelWidths(panelWidthsRef.current)
+      }
+
+      window.addEventListener('mousemove', onMove)
+      window.addEventListener('mouseup', onUp)
+    },
+    [effectiveInspectorWidth, effectiveSidebarWidth, store.inspectorOpen, store.sidebarOpen, viewportWidth],
+  )
+
+  const resetPaneWidth = useCallback((pane: 'sidebar' | 'inspector') => {
+    setPanelWidths((prev) => {
+      const next =
+        pane === 'sidebar'
+          ? { ...prev, sidebarWidth: DEFAULT_SIDEBAR_WIDTH }
+          : { ...prev, inspectorWidth: DEFAULT_INSPECTOR_WIDTH }
+      savePanelWidths(next)
+      return next
+    })
+  }, [])
+
+  const handleResizerKeyDown = useCallback(
+    (pane: 'sidebar' | 'inspector', e: React.KeyboardEvent) => {
+      if (e.key === 'Home' || e.key === 'Enter') {
+        e.preventDefault()
+        resetPaneWidth(pane)
+        return
+      }
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
+      e.preventDefault()
+      const step = e.shiftKey ? 48 : 24
+      const delta = e.key === 'ArrowRight' ? step : -step
+      setPanelWidths((prev) => {
+        const next =
+          pane === 'sidebar'
+            ? {
+                ...prev,
+                sidebarWidth: Math.max(
+                  MIN_SIDEBAR_WIDTH,
+                  Math.min(maxSidebarWidth, prev.sidebarWidth + delta),
+                ),
+              }
+            : {
+                ...prev,
+                inspectorWidth: Math.max(
+                  MIN_INSPECTOR_WIDTH,
+                  Math.min(maxInspectorWidth, prev.inspectorWidth - delta),
+                ),
+              }
+        savePanelWidths(next)
+        return next
+      })
+    },
+    [maxInspectorWidth, maxSidebarWidth, resetPaneWidth],
+  )
 
   const tickets = store.activeData.workbench?.tickets ?? []
   const initiatives = store.activeData.initiatives ?? []
@@ -173,7 +314,16 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
         onOpenGrant={() => void store.openGrantFlow()}
       />
 
-      <div className="body">
+      <div
+        className="body"
+        style={
+          {
+            '--sidebar-w': `${effectiveSidebarWidth}px`,
+            '--inspector-w': `${effectiveInspectorWidth}px`,
+          } as React.CSSProperties
+        }
+        data-testid="workbench-body"
+      >
         <Sidebar
           open={store.sidebarOpen}
           repos={store.repos}
@@ -199,6 +349,24 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
           onClearFault={(owner) => void store.clearFault(owner)}
           onToggleConfigWarnings={() => store.setConfigWarningsOpen((prev) => !prev)}
         />
+
+        {store.sidebarOpen && (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="调整左侧边栏宽度（双击恢复默认）"
+            aria-valuemin={MIN_SIDEBAR_WIDTH}
+            aria-valuemax={maxSidebarWidth}
+            aria-valuenow={effectiveSidebarWidth}
+            tabIndex={0}
+            title="拖动调整侧栏宽度 · 双击恢复默认"
+            className={`pane-resizer ${draggingPane === 'sidebar' ? 'dragging' : ''}`}
+            data-testid="resizer-sidebar"
+            onMouseDown={(e) => startResize('sidebar', e)}
+            onDoubleClick={() => resetPaneWidth('sidebar')}
+            onKeyDown={(e) => handleResizerKeyDown('sidebar', e)}
+          />
+        )}
 
         <main className="center">
           <ConversationStream
@@ -232,6 +400,24 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
             onSend={store.sendMessage}
           />
         </main>
+
+        {store.inspectorOpen && (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="调整右侧面板宽度（双击恢复默认）"
+            aria-valuemin={MIN_INSPECTOR_WIDTH}
+            aria-valuemax={maxInspectorWidth}
+            aria-valuenow={effectiveInspectorWidth}
+            tabIndex={0}
+            title="拖动调整面板宽度 · 双击恢复默认"
+            className={`pane-resizer ${draggingPane === 'inspector' ? 'dragging' : ''}`}
+            data-testid="resizer-inspector"
+            onMouseDown={(e) => startResize('inspector', e)}
+            onDoubleClick={() => resetPaneWidth('inspector')}
+            onKeyDown={(e) => handleResizerKeyDown('inspector', e)}
+          />
+        )}
 
         <aside
           className={`inspector ${store.inspectorOpen ? '' : 'collapsed'}`}

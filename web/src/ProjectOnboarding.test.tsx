@@ -616,4 +616,40 @@ describe('Local Web Workbench — Project Onboarding & Binding Management', () =
     expect(bar).toHaveTextContent('28.5k tokens')
     expect(bar).toHaveTextContent('49 tools')
   })
+
+  it('supports drag-resizing sidebar and right inspector panel with bounds, keyboard nudge, and double-click reset', async () => {
+    Object.defineProperty(window, 'innerWidth', { value: 1440, writable: true, configurable: true })
+    const state = createDefaultFixtureState()
+    const harness = createContractHarness(state)
+    render(<App storeOptions={{ apiClient: harness.apiClient, eventSourceFactory: harness.eventSourceFactory, batchWindowMs: 5 }} />)
+
+    const body = await screen.findByTestId('workbench-body')
+    const sideResizer = screen.getByTestId('resizer-sidebar')
+    const inspResizer = screen.getByTestId('resizer-inspector')
+
+    expect(body.style.getPropertyValue('--sidebar-w')).toBe('248px')
+    expect(body.style.getPropertyValue('--inspector-w')).toBe('500px')
+
+    // Drag right inspector handle left by 180px -> widens inspector to 680px
+    fireEvent.mouseDown(inspResizer, { button: 0, clientX: 940 })
+    fireEvent.mouseMove(window, { clientX: 760 })
+    fireEvent.mouseUp(window)
+    expect(body.style.getPropertyValue('--inspector-w')).toBe('680px')
+
+    // Drag sidebar handle right by 72px -> widens sidebar to 320px
+    fireEvent.mouseDown(sideResizer, { button: 0, clientX: 248 })
+    fireEvent.mouseMove(window, { clientX: 320 })
+    fireEvent.mouseUp(window)
+    expect(body.style.getPropertyValue('--sidebar-w')).toBe('320px')
+
+    // Keyboard ArrowLeft on inspector widens by 24px
+    fireEvent.keyDown(inspResizer, { key: 'ArrowLeft' })
+    expect(body.style.getPropertyValue('--inspector-w')).toBe('704px')
+
+    // Double-click resets each panel back to its default width
+    fireEvent.doubleClick(inspResizer)
+    expect(body.style.getPropertyValue('--inspector-w')).toBe('500px')
+    fireEvent.doubleClick(sideResizer)
+    expect(body.style.getPropertyValue('--sidebar-w')).toBe('248px')
+  })
 })

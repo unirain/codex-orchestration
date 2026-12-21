@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20261221T102539Z-a05eb9",
+  "ticket": "resizable-workbench-panels",
+  "type": "phase",
+  "at": "2026-12-21T10:25:39Z",
+  "seq": 1797848739259635000,
+  "branch": "master",
+  "data": {
+    "phase": "Done",
+    "reason": ""
+  }
+}

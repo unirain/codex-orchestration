@@ -1,9 +1,23 @@
 import type { StagedReviewComment } from '../types.ts'
 
 const THEME_KEY = 'orch.web.theme.v1'
+const LAYOUT_KEY = 'orch.web.layout.v1'
 const DRAFT_PREFIX = 'orch.web.draft.v1:'
 const INIT_DRAFT_PREFIX = 'orch.web.init-draft.v1:'
 const REVIEW_PREFIX = 'orch.web.review.v1:'
+
+export const DEFAULT_SIDEBAR_WIDTH = 248
+export const MIN_SIDEBAR_WIDTH = 180
+export const MAX_SIDEBAR_WIDTH = 440
+
+export const DEFAULT_INSPECTOR_WIDTH = 500
+export const MIN_INSPECTOR_WIDTH = 320
+export const MIN_CENTER_WIDTH = 300
+
+export interface PanelWidths {
+  sidebarWidth: number
+  inspectorWidth: number
+}
 
 export type ThemeMode = 'light' | 'dark'
 
@@ -25,6 +39,52 @@ export function saveTheme(theme: ThemeMode): void {
   const storage = safeLocalStorage()
   try {
     storage?.setItem(THEME_KEY, theme)
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export function loadPanelWidths(): PanelWidths {
+  const storage = safeLocalStorage()
+  try {
+    const raw = storage?.getItem(LAYOUT_KEY)
+    if (!raw) {
+      return {
+        sidebarWidth: DEFAULT_SIDEBAR_WIDTH,
+        inspectorWidth: DEFAULT_INSPECTOR_WIDTH,
+      }
+    }
+    const parsed = JSON.parse(raw) as Partial<PanelWidths> | null
+    const sidebarWidth =
+      typeof parsed?.sidebarWidth === 'number' && Number.isFinite(parsed.sidebarWidth)
+        ? Math.round(parsed.sidebarWidth)
+        : DEFAULT_SIDEBAR_WIDTH
+    const inspectorWidth =
+      typeof parsed?.inspectorWidth === 'number' && Number.isFinite(parsed.inspectorWidth)
+        ? Math.round(parsed.inspectorWidth)
+        : DEFAULT_INSPECTOR_WIDTH
+    return {
+      sidebarWidth: Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, sidebarWidth)),
+      inspectorWidth: Math.max(MIN_INSPECTOR_WIDTH, inspectorWidth),
+    }
+  } catch {
+    return {
+      sidebarWidth: DEFAULT_SIDEBAR_WIDTH,
+      inspectorWidth: DEFAULT_INSPECTOR_WIDTH,
+    }
+  }
+}
+
+export function savePanelWidths(widths: PanelWidths): void {
+  const storage = safeLocalStorage()
+  try {
+    storage?.setItem(
+      LAYOUT_KEY,
+      JSON.stringify({
+        sidebarWidth: Math.round(widths.sidebarWidth),
+        inspectorWidth: Math.round(widths.inspectorWidth),
+      }),
+    )
   } catch {
     // ignore quota errors
   }

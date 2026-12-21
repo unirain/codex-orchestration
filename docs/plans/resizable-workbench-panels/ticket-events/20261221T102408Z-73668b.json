@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "id": "20261221T102408Z-73668b",
+  "ticket": "resizable-workbench-panels",
+  "type": "created",
+  "at": "2026-12-21T10:24:08Z",
+  "seq": 1797848648758154000,
+  "branch": "master",
+  "data": {
+    "kind": "fix",
+    "title": "Add draggable resize handles for sidebar and inspector panels",
+    "parent": null,
+    "goal": "Allow users to drag-resize the left sidebar and right inspector panel widths with sensible min/max bounds, double-click reset, keyboard support, and localStorage persistence."
+  }
+}
