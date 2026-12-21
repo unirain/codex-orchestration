@@ -1,7 +1,11 @@
 import { sanitizeSummary } from '../host/activity.ts'
 import {
+  ConfigWriteError,
   discoverBindings,
+  inspectWritableBindingTarget,
   instanceDir,
+  removeBinding,
+  saveBinding,
   type Config,
   type ConfigWarning,
   type DiscoveredBinding,
@@ -165,6 +169,7 @@ function mapHostRejection(message: string): GatewayError {
     return new GatewayError(409, 'IDEMPOTENCY_CONFLICT', message)
   }
   if (/unknown initiative/i.test(message)) return new GatewayError(404, 'INITIATIVE_NOT_FOUND', message)
+  if (/unknown trace/i.test(message)) return new GatewayError(404, 'TRACE_NOT_FOUND', message)
   if (/document not found|ENOENT/i.test(message)) return new GatewayError(404, 'DOC_NOT_FOUND', message)
   if (/illegal initiative stage transition|unknown initiative stage|non-execution initiative stages|INVALID_STAGE/i.test(message)) {
     return new GatewayError(400, 'INVALID_STAGE', message)
@@ -220,10 +225,151 @@ export class RepoPool {
     }
   }
 
-  listRepos(): { repos: RepoSummary[]; configWarnings: ConfigWarning[] } {
+  listRepos(): {
+    repos: RepoSummary[]
+    configWarnings: ConfigWarning[]
+    canManageBindings: boolean
+    manageDisabledReason?: string
+  } {
+    const writable = inspectWritableBindingTarget(this.options.configPath)
     return {
       repos: this.orderedKeys.map((k) => this.toSummary(this.entries.get(k)!)),
       configWarnings: this.configWarnings.map((w) => ({ ...w })),
+      canManageBindings: writable.writable,
+      ...(writable.reason ? { manageDisabledReason: writable.reason } : {}),
+    }
+  }
+
+  getExistingConfigs(): Config[] {
+    return this.orderedKeys.map((k) => this.entries.get(k)!.config)
+  }
+
+  getConfigPath(): string | undefined {
+    return this.options.configPath
+  }
+
+  private emitReposSnapshot() {
+    const snapshot = this.listRepos()
+    for (const client of this.clients.values()) {
+      client.send('repos.snapshot', snapshot)
+    }
+  }
+
+  private mapConfigWriteError(err: unknown): GatewayError {
+    if (err instanceof GatewayError) return err
+    if (err instanceof ConfigWriteError) {
+      if (err.code === 'REPO_ALREADY_EXISTS' || err.code === 'CONFIG_READONLY') {
+        return new GatewayError(409, err.code, err.message)
+      }
+      if (err.code === 'CONFIG_UNTRUSTED') {
+        return new GatewayError(403, err.code, err.message)
+      }
+      if (err.code === 'NOT_FOUND') {
+        return new GatewayError(404, 'REPO_NOT_FOUND', err.message)
+      }
+      return new GatewayError(400, err.code, err.message)
+    }
+    return new GatewayError(500, 'INTERNAL_ERROR', sanitizeMessage(err))
+  }
+
+  async addRepo(input: Config): Promise<{
+    repo: RepoSummary
+    repos: RepoSummary[]
+    configWarnings: ConfigWarning[]
+    canManageBindings: boolean
+  }> {
+    let saved: { binding: DiscoveredBinding; warnings: ConfigWarning[] }
+    try {
+      saved = saveBinding(input, this.options.configPath)
+    } catch (err) {
+      throw this.mapConfigWriteError(err)
+    }
+
+    this.configWarnings = saved.warnings.map((w) => ({
+      path: w.path,
+      reason: sanitizeMessage(w.reason),
+    }))
+
+    const binding: DiscoveredBinding = {
+      ...saved.binding,
+      defaultSelected: this.orderedKeys.length === 0,
+    }
+    const entry = this.createEntry(binding)
+    this.entries.set(binding.repoKey, entry)
+    this.orderedKeys.push(binding.repoKey)
+
+    try {
+      const endpoint = await connectHost(entry.config)
+      if (endpoint) {
+        await this.attachEndpoint(entry, endpoint)
+      }
+    } catch (err) {
+      entry.state = 'error'
+      entry.lastError = sanitizeMessage(err, entry.config)
+    }
+
+    this.emitReposSnapshot()
+    const snapshot = this.listRepos()
+    return {
+      repo: this.toSummary(entry),
+      repos: snapshot.repos,
+      configWarnings: snapshot.configWarnings,
+      canManageBindings: snapshot.canManageBindings,
+    }
+  }
+
+  async removeRepo(
+    repoKey: string,
+    confirmRepository: string,
+  ): Promise<{
+    removed: string
+    repos: RepoSummary[]
+    configWarnings: ConfigWarning[]
+    canManageBindings: boolean
+  }> {
+    const entry = this.requireEntry(repoKey)
+    if (confirmRepository !== entry.repository) {
+      throw new GatewayError(
+        400,
+        'BAD_REQUEST',
+        '移除确认必须与目标仓库名称完全一致',
+      )
+    }
+
+    try {
+      removeBinding(entry.configFile, this.options.configPath)
+    } catch (err) {
+      throw this.mapConfigWriteError(err)
+    }
+
+    this.entries.delete(repoKey)
+    const idx = this.orderedKeys.indexOf(repoKey)
+    if (idx >= 0) this.orderedKeys.splice(idx, 1)
+    if (entry.defaultSelected && this.orderedKeys.length > 0) {
+      const first = this.entries.get(this.orderedKeys[0])
+      if (first) first.defaultSelected = true
+    }
+
+    for (const client of this.clients.values()) {
+      client.afterSeq.delete(repoKey)
+      client.afterChat.delete(repoKey)
+      client.lastViewDigest.delete(repoKey)
+      client.lastInitiativesDigest.delete(repoKey)
+    }
+
+    const refreshed = discoverBindings(this.options.configPath)
+    this.configWarnings = refreshed.warnings.map((w) => ({
+      path: w.path,
+      reason: sanitizeMessage(w.reason),
+    }))
+
+    this.emitReposSnapshot()
+    const snapshot = this.listRepos()
+    return {
+      removed: entry.repository,
+      repos: snapshot.repos,
+      configWarnings: snapshot.configWarnings,
+      canManageBindings: snapshot.canManageBindings,
     }
   }
 
@@ -525,6 +671,12 @@ export class RepoPool {
     options: { notifyAfter?: boolean; autoStart?: boolean } = {},
   ): Promise<Record<string, unknown>> {
     const entry = this.requireEntry(repoKey)
+    if (
+      entry.legacy &&
+      (action === 'clear-fault' || action === 'debug-traces' || action === 'debug-trace')
+    ) {
+      throw new GatewayError(422, 'LEGACY_HOST', 'Connected host does not support this workbench command')
+    }
     if (entry.legacy && WORKBENCH_ONLY_ACTIONS.has(action)) {
       if (action === 'workbench-view') {
         const endpoint = await this.ensureEndpoint(entry, options.autoStart)

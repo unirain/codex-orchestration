@@ -6,10 +6,12 @@ import {
   WorkbenchApiClient,
 } from '../api/client.ts'
 import { type EventSourceFactory, WorkbenchSSEClient } from '../api/sse.ts'
+import type { TraceModalState } from '../components/TraceModal.tsx'
 import type {
   ActiveInitiativeSummary,
   ActivityDetailEntry,
   ActivitySummary,
+  AddRepoPayload,
   ChatEvent,
   ConfigWarning,
   GrantCheckResponse,
@@ -17,6 +19,8 @@ import type {
   InitiativeListItem,
   InitiativeSpawnTaskInput,
   OptimisticMessage,
+  ProjectDefaults,
+  ProjectProbeResult,
   ReposDiscoveryResponse,
   RepoSummary,
   ReviewConflict,
@@ -97,6 +101,25 @@ export interface SpawnModalState {
   error: string | null
 }
 
+export interface AddProjectModalState {
+  open: boolean
+  loadingDefaults: boolean
+  picking: boolean
+  probing: boolean
+  submitting: boolean
+  defaults: ProjectDefaults | null
+  probe: ProjectProbeResult | null
+  error: string | null
+}
+
+export interface RemoveProjectModalState {
+  open: boolean
+  submitting: boolean
+  repoKey: string
+  repository: string
+  error: string | null
+}
+
 interface RepoRuntimeData {
   workbench: WorkbenchView | null
   chatEvents: ChatEvent[]
@@ -156,7 +179,8 @@ function activeSummariesToListItems(
       createdAt: prev?.createdAt ?? a.updatedAt,
       updatedAt: a.updatedAt,
       archivedAt: a.stage === 'archived' ? (prev?.archivedAt ?? a.updatedAt) : null,
-      docCount: prev?.docCount ?? 0,
+      docCount: a.docCount ?? prev?.docCount ?? 0,
+      running: a.running ?? prev?.running ?? false,
       pendingApproval: a.pendingApproval,
       ticketCount: a.ticketIds.length,
       ticketIds: a.ticketIds,
@@ -181,7 +205,12 @@ function mergeActivities(existing: ActivitySummary[], incoming: ActivitySummary[
   }
   const bySeq = new Map<number, ActivitySummary>()
   for (const item of existing) bySeq.set(item.seq, item)
-  for (const item of incoming) bySeq.set(item.seq, item)
+  for (const item of incoming) {
+    if (typeof item.replacesSeq === 'number') {
+      bySeq.delete(item.replacesSeq)
+    }
+    bySeq.set(item.seq, item)
+  }
   const allSorted = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq)
 
   const perOwner = new Map<string, ActivitySummary[]>()
@@ -213,6 +242,8 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
   const [theme, setThemeState] = useState<ThemeMode>(() => loadTheme())
   const [repos, setRepos] = useState<RepoSummary[]>([])
   const [configWarnings, setConfigWarnings] = useState<ConfigWarning[]>([])
+  const [canManageBindings, setCanManageBindings] = useState(true)
+  const [manageDisabledReason, setManageDisabledReason] = useState<string | null>(null)
   const [activeRepoKey, setActiveRepoKey] = useState<string | null>(null)
   const [selectedTicketByRepo, setSelectedTicketByRepo] = useState<Record<string, string | null>>({})
   const [selectedInitiativeByRepo, setSelectedInitiativeByRepo] = useState<Record<string, string | null>>({})
@@ -269,6 +300,34 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
     docSha256: '',
     idempotencyId: '',
     tasks: [],
+    error: null,
+  })
+  const [addProjectModal, setAddProjectModal] = useState<AddProjectModalState>({
+    open: false,
+    loadingDefaults: false,
+    picking: false,
+    probing: false,
+    submitting: false,
+    defaults: null,
+    probe: null,
+    error: null,
+  })
+  const [removeProjectModal, setRemoveProjectModal] = useState<RemoveProjectModalState>({
+    open: false,
+    submitting: false,
+    repoKey: '',
+    repository: '',
+    error: null,
+  })
+  const [traceModal, setTraceModal] = useState<TraceModalState>({
+    open: false,
+    repoKey: '',
+    repository: '',
+    loadingList: false,
+    loadingDetail: false,
+    traces: [],
+    selectedId: null,
+    detail: null,
     error: null,
   })
   const [cmdOpen, setCmdOpen] = useState(false)
@@ -434,7 +493,20 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
 
     if (snapshot) {
       setRepos(snapshot.repos)
+      reposRef.current = snapshot.repos
       setConfigWarnings(snapshot.configWarnings ?? [])
+      if (snapshot.canManageBindings !== undefined) {
+        setCanManageBindings(Boolean(snapshot.canManageBindings))
+      }
+      setManageDisabledReason(snapshot.manageDisabledReason ?? null)
+      const currentKey = activeRepoKeyRef.current
+      if (currentKey && !snapshot.repos.some((r) => r.repoKey === currentKey)) {
+        const fallback = snapshot.repos[0]?.repoKey ?? null
+        setActiveRepoKey(fallback)
+      } else if (!currentKey && snapshot.repos.length > 0) {
+        const first = snapshot.repos.find((r) => r.defaultSelected) ?? snapshot.repos[0]
+        setActiveRepoKey(first.repoKey)
+      }
     }
 
     if (repoStates.length > 0) {
@@ -639,12 +711,19 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
         if (launchToken) {
           await api.exchangeToken(launchToken)
           clearLaunchTokenFromUrl()
+        } else if (!api.getCsrfToken()) {
+          await api.fetchSession()
         }
 
         const discovery = await api.listRepos()
         if (cancelled) return
         setRepos(discovery.repos)
+        reposRef.current = discovery.repos
         setConfigWarnings(discovery.configWarnings ?? [])
+        if (discovery.canManageBindings !== undefined) {
+          setCanManageBindings(Boolean(discovery.canManageBindings))
+        }
+        setManageDisabledReason(discovery.manageDisabledReason ?? null)
 
         const initial =
           discovery.repos.find((r) => r.defaultSelected) ?? discovery.repos[0] ?? null
@@ -1750,6 +1829,338 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
     setDirectedTarget(null)
   }, [])
 
+  const openAddProjectModal = useCallback(async () => {
+    setAddProjectModal({
+      open: true,
+      loadingDefaults: true,
+      picking: false,
+      probing: false,
+      submitting: false,
+      defaults: null,
+      probe: null,
+      error: null,
+    })
+    try {
+      const res = await api.probeProject()
+      setAddProjectModal((prev) => ({
+        ...prev,
+        loadingDefaults: false,
+        defaults: res.defaults,
+        error: res.defaults.canManageBindings
+          ? null
+          : (res.defaults.manageDisabledReason ?? '当前配置模式不可写'),
+      }))
+    } catch (err) {
+      setAddProjectModal((prev) => ({
+        ...prev,
+        loadingDefaults: false,
+        error: err instanceof Error ? err.message : '读取默认配置失败',
+      }))
+    }
+  }, [api])
+
+  const closeAddProjectModal = useCallback(() => {
+    setAddProjectModal((prev) => (prev.submitting ? prev : { ...prev, open: false }))
+  }, [])
+
+  const probeProjectDir = useCallback(
+    async (repoDir: string) => {
+      const trimmed = repoDir.trim()
+      if (!trimmed) {
+        setAddProjectModal((prev) => ({ ...prev, probe: null, error: null }))
+        return null
+      }
+      setAddProjectModal((prev) => ({ ...prev, probing: true, error: null }))
+      try {
+        const res = await api.probeProject(trimmed)
+        setAddProjectModal((prev) => ({
+          ...prev,
+          probing: false,
+          defaults: res.defaults,
+          probe: res.probe ?? null,
+          error: res.probe && !res.probe.valid ? (res.probe.error ?? '目录校验失败') : null,
+        }))
+        return res
+      } catch (err) {
+        setAddProjectModal((prev) => ({
+          ...prev,
+          probing: false,
+          error: err instanceof Error ? err.message : '目录探测失败',
+        }))
+        return null
+      }
+    },
+    [api],
+  )
+
+  const pickProjectDirectory = useCallback(async (): Promise<string | null> => {
+    setAddProjectModal((prev) => ({ ...prev, picking: true, error: null }))
+    try {
+      const res = await api.pickDirectory()
+      setAddProjectModal((prev) => ({
+        ...prev,
+        picking: false,
+        error: res.error ?? null,
+      }))
+      if (res.path) {
+        await probeProjectDir(res.path)
+        return res.path
+      }
+      return null
+    } catch (err) {
+      setAddProjectModal((prev) => ({
+        ...prev,
+        picking: false,
+        error: err instanceof Error ? err.message : '打开系统文件夹选择器失败',
+      }))
+      return null
+    }
+  }, [api, probeProjectDir])
+
+  const submitAddProject = useCallback(
+    async (payload: AddRepoPayload, activateNow: boolean) => {
+      setAddProjectModal((prev) => ({ ...prev, submitting: true, error: null }))
+      try {
+        const res = await api.addRepo(payload)
+        setRepos(res.repos)
+        reposRef.current = res.repos
+        setConfigWarnings(res.configWarnings ?? [])
+        setAddProjectModal({
+          open: false,
+          loadingDefaults: false,
+          picking: false,
+          probing: false,
+          submitting: false,
+          defaults: null,
+          probe: null,
+          error: null,
+        })
+        setActiveRepoKey(res.repo.repoKey)
+        activeRepoKeyRef.current = res.repo.repoKey
+        setDirectedTarget(null)
+        setActiveFilePath(null)
+        sseRef.current?.connect({
+          repoKey: res.repo.repoKey,
+          afterSeq: 0,
+          afterChat: 0,
+        })
+        pushToast(`已添加项目 ${res.repo.repository}`)
+        if (res.repo.state === 'connected' || res.repo.state === 'legacy') {
+          await loadRepoData(res.repo, true)
+        } else if (activateNow) {
+          void activateRepo(res.repo.repoKey)
+        }
+      } catch (err) {
+        setAddProjectModal((prev) => ({
+          ...prev,
+          submitting: false,
+          error: err instanceof Error ? err.message : '保存项目绑定失败',
+        }))
+      }
+    },
+    [activateRepo, api, loadRepoData, pushToast],
+  )
+
+  const openRemoveProjectModal = useCallback((repoKey: string) => {
+    const target = reposRef.current.find((r) => r.repoKey === repoKey)
+    if (!target) return
+    setRemoveProjectModal({
+      open: true,
+      submitting: false,
+      repoKey: target.repoKey,
+      repository: target.repository,
+      error: null,
+    })
+  }, [])
+
+  const closeRemoveProjectModal = useCallback(() => {
+    setRemoveProjectModal((prev) => (prev.submitting ? prev : { ...prev, open: false }))
+  }, [])
+
+  const confirmRemoveProject = useCallback(async () => {
+    const { repoKey, repository } = removeProjectModal
+    if (!repoKey || !repository) return
+    setRemoveProjectModal((prev) => ({ ...prev, submitting: true, error: null }))
+    try {
+      const res = await api.removeRepo(repoKey, repository, repository)
+      setRepos(res.repos)
+      reposRef.current = res.repos
+      setConfigWarnings(res.configWarnings ?? [])
+      setRemoveProjectModal({
+        open: false,
+        submitting: false,
+        repoKey: '',
+        repository: '',
+        error: null,
+      })
+      if (activeRepoKeyRef.current === repoKey) {
+        const nextRepo = res.repos[0] ?? null
+        setActiveRepoKey(nextRepo?.repoKey ?? null)
+        activeRepoKeyRef.current = nextRepo?.repoKey ?? null
+        setDirectedTarget(null)
+        setActiveFilePath(null)
+        if (nextRepo) {
+          sseRef.current?.connect({
+            repoKey: nextRepo.repoKey,
+            afterSeq: 0,
+            afterChat: 0,
+          })
+          if (nextRepo.state === 'connected' || nextRepo.state === 'legacy') {
+            void loadRepoData(nextRepo)
+          }
+        }
+      }
+      pushToast(`已移除绑定 ${res.removed}（代码目录未删除）`)
+    } catch (err) {
+      setRemoveProjectModal((prev) => ({
+        ...prev,
+        submitting: false,
+        error: err instanceof Error ? err.message : '移除绑定失败',
+      }))
+    }
+  }, [api, loadRepoData, pushToast, removeProjectModal])
+
+  const clearFault = useCallback(
+    async (owner: string) => {
+      if (!activeRepo) return
+      const rk = activeRepo.repoKey
+      try {
+        await api.clearFault(rk, activeRepo.repository, owner)
+        setRepoData((prev) => {
+          const cur = prev[rk]
+          if (!cur?.workbench) return prev
+          const nextFaults = cur.workbench.faults.filter((f) => f.owner !== owner)
+          return {
+            ...prev,
+            [rk]: {
+              ...cur,
+              workbench: {
+                ...cur.workbench,
+                faults: nextFaults,
+              },
+            },
+          }
+        })
+        setRepos((prev) =>
+          prev.map((r) =>
+            r.repoKey === rk ? { ...r, faultCount: Math.max(0, r.faultCount - 1) } : r,
+          ),
+        )
+        pushToast(`已消除 ${owner} 异常提醒`)
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : '消除异常提醒失败')
+      }
+    },
+    [activeRepo, api, pushToast],
+  )
+
+  const loadTraceDetailForModal = useCallback(
+    async (repoKey: string, traceId: string) => {
+      setTraceModal((prev) => ({
+        ...prev,
+        selectedId: traceId,
+        loadingDetail: true,
+        error: null,
+      }))
+      try {
+        const detail = await api.getDebugTrace(repoKey, traceId)
+        setTraceModal((prev) => {
+          if (!prev.open || prev.repoKey !== repoKey) return prev
+          const matched = prev.traces.find(
+            (t) => t.id === detail.summary.id || t.chatMessageId === traceId,
+          )
+          return {
+            ...prev,
+            selectedId: detail.summary.id,
+            detail,
+            loadingDetail: false,
+            error: null,
+            ...(matched ? {} : { traces: [detail.summary, ...prev.traces] }),
+          }
+        })
+      } catch (err) {
+        setTraceModal((prev) =>
+          prev.open && prev.repoKey === repoKey
+            ? {
+                ...prev,
+                loadingDetail: false,
+                error: err instanceof Error ? err.message : '读取 Trace 详情失败',
+              }
+            : prev,
+        )
+      }
+    },
+    [api],
+  )
+
+  const openTraceModal = useCallback(
+    async (focusTraceId?: string) => {
+      if (!activeRepo || activeRepo.legacy) return
+      const rk = activeRepo.repoKey
+      setTraceModal({
+        open: true,
+        repoKey: rk,
+        repository: activeRepo.repository,
+        loadingList: true,
+        loadingDetail: Boolean(focusTraceId),
+        traces: [],
+        selectedId: focusTraceId ?? null,
+        detail: null,
+        error: null,
+      })
+      try {
+        const listRes = await api.listDebugTraces(rk, 50)
+        const traces = listRes.traces ?? []
+        const matched = focusTraceId
+          ? traces.find((t) => t.id === focusTraceId || t.chatMessageId === focusTraceId)
+          : undefined
+        const targetId = matched?.id ?? focusTraceId ?? traces[0]?.id ?? null
+        setTraceModal((prev) =>
+          prev.open && prev.repoKey === rk
+            ? {
+                ...prev,
+                loadingList: false,
+                traces,
+                selectedId: targetId,
+              }
+            : prev,
+        )
+        if (targetId) {
+          await loadTraceDetailForModal(rk, targetId)
+        }
+      } catch (err) {
+        setTraceModal((prev) =>
+          prev.open && prev.repoKey === rk
+            ? {
+                ...prev,
+                loadingList: false,
+                loadingDetail: false,
+                error: err instanceof Error ? err.message : '读取 Trace 列表失败',
+              }
+            : prev,
+        )
+      }
+    },
+    [activeRepo, api, loadTraceDetailForModal],
+  )
+
+  const closeTraceModal = useCallback(() => {
+    setTraceModal((prev) => ({ ...prev, open: false }))
+  }, [])
+
+  const selectTrace = useCallback(
+    (traceId: string) => {
+      if (!traceModal.repoKey) return
+      void loadTraceDetailForModal(traceModal.repoKey, traceId)
+    },
+    [loadTraceDetailForModal, traceModal.repoKey],
+  )
+
+  const refreshTraces = useCallback(() => {
+    if (!traceModal.open || !traceModal.repoKey) return
+    void openTraceModal(traceModal.selectedId ?? undefined)
+  }, [openTraceModal, traceModal.open, traceModal.repoKey, traceModal.selectedId])
+
   return {
     booting,
     authError,
@@ -1757,6 +2168,8 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
     toggleTheme,
     repos,
     configWarnings,
+    canManageBindings,
+    manageDisabledReason,
     configWarningsOpen,
     setConfigWarningsOpen,
     activeRepoKey,
@@ -1823,9 +2236,25 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
     resumeTicket,
     retryTicket,
     clearExcerpts,
+    clearFault,
     trackPr,
     setRoleModel,
     loadActivityDetail,
+    addProjectModal,
+    openAddProjectModal,
+    closeAddProjectModal,
+    pickProjectDirectory,
+    probeProjectDir,
+    submitAddProject,
+    removeProjectModal,
+    openRemoveProjectModal,
+    closeRemoveProjectModal,
+    confirmRemoveProject,
+    traceModal,
+    openTraceModal,
+    closeTraceModal,
+    selectTrace,
+    refreshTraces,
     cmdOpen,
     setCmdOpen,
     toasts,

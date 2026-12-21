@@ -35,12 +35,15 @@ export interface ChatEvent {
   kind: string
   text: string
   ticket?: string
+  initiative?: string
 }
 export interface WorkbenchInitiativeSummary {
   id: string
   title: string
   slug: string
   stage: string
+  docCount?: number
+  running?: boolean
   pendingApproval: boolean
   ticketIds: string[]
   updatedAt: number
@@ -94,7 +97,8 @@ export class ChatHost {
       const db = domain.db
       db.exec(`CREATE TABLE IF NOT EXISTS chat_feed(seq INTEGER PRIMARY KEY, source TEXT, ref TEXT, UNIQUE(source,ref));
         CREATE TABLE IF NOT EXISTS chat_answer(id TEXT PRIMARY KEY, ticket TEXT, question TEXT, mode TEXT, text TEXT, receipt TEXT,
-          UNIQUE(ticket,question));`)
+          UNIQUE(ticket,question));
+        CREATE TABLE IF NOT EXISTS host_message_initiatives(messageId TEXT PRIMARY KEY, initiativeId TEXT NOT NULL);`)
       if (!db.prepare("SELECT 1 FROM host_settings WHERE id='chat-stream'").get()) {
         // Existing terminals persisted the highest visible receipt when a Trigger arrived.
         // For older inputs without this metadata, keep input order and the original outbound receipt order.
@@ -313,9 +317,10 @@ export class ChatHost {
     const { db, store } = this.domain
     return db
       .prepare(
-        `SELECT f.seq,f.ref,f.source,m.text,m.ticket,m.kind,
+        `SELECT f.seq,f.ref,f.source,m.text,m.ticket,m.kind,mi.initiativeId,
         json_extract(t.value,'$.text') userText,json_extract(t.value,'$.meta.ticketId') answerTicket
       FROM chat_feed f LEFT JOIN host_messages m ON f.source='message' AND f.ref=m.id
+      LEFT JOIN host_message_initiatives mi ON f.source='message' AND f.ref=mi.messageId
       LEFT JOIN domain_trigger t ON f.source='user' AND f.ref=t.id
       WHERE f.seq>? ORDER BY f.seq LIMIT 100`,
       )
@@ -324,11 +329,13 @@ export class ChatHost {
         const ticket = r.ticket ? store.tickets.get(String(r.ticket)) : undefined
         const accepted =
           ticket && r.kind === 'acknowledgement' && r.ref === key('ack', ticket.origin.triggerId)
+        const initiative = r.initiativeId ? String(r.initiativeId) : undefined
         return {
           seq: Number(r.seq),
           id: String(r.ref),
           text: String(r.userText ?? r.text ?? ''),
           ticket: ticket?.id ?? (r.answerTicket ? String(r.answerTicket) : undefined),
+          ...(initiative ? { initiative } : {}),
           kind: r.source === 'user' ? 'user' : accepted ? 'accepted' : String(r.kind),
         }
       })

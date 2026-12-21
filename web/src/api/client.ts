@@ -1,8 +1,12 @@
 import type {
   ActivityDetailResponse,
   ActivityListResponse,
+  AddRepoPayload,
+  AddRepoResponse,
   AuthExchangeResponse,
   ChatEvent,
+  DebugTraceDetail,
+  DebugTracesListResponse,
   GrantCheckResponse,
   InitiativeApproveResponse,
   InitiativeArchiveResponse,
@@ -11,6 +15,9 @@ import type {
   InitiativeSpawnResponse,
   InitiativeSpawnTaskInput,
   InitiativesListResponse,
+  PickDirectoryResult,
+  ProjectProbeResponse,
+  RemoveRepoResponse,
   ReposDiscoveryResponse,
   RepoSummary,
   RetryResponse,
@@ -81,6 +88,8 @@ export type FetchLike = typeof fetch
 export class WorkbenchApiClient {
   private csrfToken: string | null = null
   private readonly fetchImpl: FetchLike
+  private inflightExchange = new Map<string, Promise<AuthExchangeResponse>>()
+  private inflightSession: Promise<AuthExchangeResponse | null> | null = null
 
   constructor(fetchImpl?: FetchLike) {
     this.fetchImpl = fetchImpl ?? ((input, init) => globalThis.fetch(input, init))
@@ -95,23 +104,93 @@ export class WorkbenchApiClient {
   }
 
   async exchangeToken(token: string): Promise<AuthExchangeResponse> {
-    const res = await this.fetchImpl('/auth/exchange', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token }),
-    })
-    const data = await this.parseJson(res)
-    if (!res.ok) {
-      throw this.toApiError(res.status, data)
+    const existing = this.inflightExchange.get(token)
+    if (existing) return existing
+    const promise = (async () => {
+      const res = await this.fetchImpl('/auth/exchange', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token }),
+      })
+      const data = await this.parseJson(res)
+      if (!res.ok) {
+        throw this.toApiError(res.status, data)
+      }
+      const payload = data as unknown as AuthExchangeResponse
+      this.csrfToken = payload.csrfToken
+      return payload
+    })()
+    this.inflightExchange.set(token, promise)
+    try {
+      return await promise
+    } finally {
+      this.inflightExchange.delete(token)
     }
-    const payload = data as unknown as AuthExchangeResponse
-    this.csrfToken = payload.csrfToken
-    return payload
+  }
+
+  async fetchSession(): Promise<AuthExchangeResponse | null> {
+    if (this.inflightSession) return this.inflightSession
+    const promise = (async () => {
+      const res = await this.fetchImpl('/api/v1/session', {
+        method: 'GET',
+        credentials: 'same-origin',
+      })
+      const data = await this.parseJson(res)
+      if (res.status === 404) {
+        return null
+      }
+      if (!res.ok) {
+        throw this.toApiError(res.status, data)
+      }
+      const payload = data as unknown as AuthExchangeResponse
+      if (payload.csrfToken) {
+        this.csrfToken = payload.csrfToken
+      }
+      return payload
+    })()
+    this.inflightSession = promise
+    try {
+      return await promise
+    } finally {
+      this.inflightSession = null
+    }
+  }
+
+  private async ensureCsrfToken(): Promise<void> {
+    if (this.csrfToken) return
+    try {
+      await this.fetchSession()
+    } catch {
+      /* let the upcoming POST surface the exact server error */
+    }
   }
 
   async listRepos(): Promise<ReposDiscoveryResponse> {
     return this.get<ReposDiscoveryResponse>('/api/v1/repos')
+  }
+
+  async pickDirectory(): Promise<PickDirectoryResult> {
+    return this.post<PickDirectoryResult>('/api/v1/system/pick-directory', {})
+  }
+
+  async probeProject(repoDir?: string): Promise<ProjectProbeResponse> {
+    return this.post<ProjectProbeResponse>('/api/v1/repos/probe', repoDir ? { repoDir } : {})
+  }
+
+  async addRepo(payload: AddRepoPayload): Promise<AddRepoResponse> {
+    return this.post<AddRepoResponse>('/api/v1/repos', payload as unknown as Record<string, unknown>)
+  }
+
+  async removeRepo(
+    repoKey: string,
+    repository: string,
+    confirmRepository: string,
+  ): Promise<RemoveRepoResponse> {
+    return this.post<RemoveRepoResponse>(`/api/v1/repos/${encodeURIComponent(repoKey)}/remove`, {
+      repository,
+      confirmRepository,
+    })
   }
 
   async activateRepo(repoKey: string, repository: string): Promise<{ repo: RepoSummary }> {
@@ -173,22 +252,35 @@ export class WorkbenchApiClient {
       comments: ReviewCommentPayload[]
     },
   ): Promise<{ kind: 'receipt'; receipt: ReviewReceipt } | { kind: 'conflict'; conflict: ReviewConflict }> {
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
+    const attempt = async () => {
+      await this.ensureCsrfToken()
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      }
+      if (this.csrfToken) {
+        headers['X-CSRF-Token'] = this.csrfToken
+      }
+      const res = await this.fetchImpl(
+        `/api/v1/repos/${encodeURIComponent(repoKey)}/tickets/${encodeURIComponent(ticketId)}/review`,
+        {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers,
+          body: JSON.stringify(payload),
+        },
+      )
+      const data = await this.parseJson(res)
+      return { res, data }
     }
-    if (this.csrfToken) {
-      headers['X-CSRF-Token'] = this.csrfToken
+
+    let { res, data } = await attempt()
+    if (res.status === 403 && data.code === 'INVALID_CSRF') {
+      this.csrfToken = null
+      const refreshed = await this.fetchSession().catch(() => null)
+      if (refreshed?.csrfToken) {
+        ;({ res, data } = await attempt())
+      }
     }
-    const res = await this.fetchImpl(
-      `/api/v1/repos/${encodeURIComponent(repoKey)}/tickets/${encodeURIComponent(ticketId)}/review`,
-      {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers,
-        body: JSON.stringify(payload),
-      },
-    )
-    const data = await this.parseJson(res)
     if (res.status === 409 && data.code === 'BASE_TREE_CONFLICT') {
       return {
         kind: 'conflict',
@@ -297,6 +389,17 @@ export class WorkbenchApiClient {
     })
   }
 
+  async clearFault(
+    repoKey: string,
+    repository: string,
+    owner: string,
+  ): Promise<{ ok: boolean; owner: string; cleared: boolean }> {
+    return this.post(`/api/v1/repos/${encodeURIComponent(repoKey)}/faults/clear`, {
+      repository,
+      owner,
+    })
+  }
+
   async getTicketDetail(repoKey: string, ticketId: string): Promise<Record<string, unknown>> {
     return this.get(`/api/v1/repos/${encodeURIComponent(repoKey)}/tickets/${encodeURIComponent(ticketId)}`)
   }
@@ -315,6 +418,18 @@ export class WorkbenchApiClient {
     else if (query.initiative) params.set('initiative', query.initiative)
     return this.get<TraceResponse>(
       `/api/v1/repos/${encodeURIComponent(repoKey)}/trace?${params.toString()}`,
+    )
+  }
+
+  async listDebugTraces(repoKey: string, limit = 50): Promise<DebugTracesListResponse> {
+    return this.get<DebugTracesListResponse>(
+      `/api/v1/repos/${encodeURIComponent(repoKey)}/traces?limit=${encodeURIComponent(String(limit))}`,
+    )
+  }
+
+  async getDebugTrace(repoKey: string, traceId: string): Promise<DebugTraceDetail> {
+    return this.get<DebugTraceDetail>(
+      `/api/v1/repos/${encodeURIComponent(repoKey)}/traces/${encodeURIComponent(traceId)}`,
     )
   }
 
@@ -384,6 +499,10 @@ export class WorkbenchApiClient {
       method: 'GET',
       credentials: 'same-origin',
     })
+    const headerCsrf = res.headers?.get?.('x-csrf-token')
+    if (headerCsrf && !this.csrfToken) {
+      this.csrfToken = headerCsrf
+    }
     const data = await this.parseJson(res)
     if (!res.ok) {
       throw this.toApiError(res.status, data)
@@ -392,19 +511,32 @@ export class WorkbenchApiClient {
   }
 
   private async post<T>(url: string, body: Record<string, unknown>): Promise<T> {
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
+    const attempt = async () => {
+      await this.ensureCsrfToken()
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      }
+      if (this.csrfToken) {
+        headers['X-CSRF-Token'] = this.csrfToken
+      }
+      const res = await this.fetchImpl(url, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers,
+        body: JSON.stringify(body),
+      })
+      const data = await this.parseJson(res)
+      return { res, data }
     }
-    if (this.csrfToken) {
-      headers['X-CSRF-Token'] = this.csrfToken
+
+    let { res, data } = await attempt()
+    if (res.status === 403 && data.code === 'INVALID_CSRF') {
+      this.csrfToken = null
+      const refreshed = await this.fetchSession().catch(() => null)
+      if (refreshed?.csrfToken) {
+        ;({ res, data } = await attempt())
+      }
     }
-    const res = await this.fetchImpl(url, {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers,
-      body: JSON.stringify(body),
-    })
-    const data = await this.parseJson(res)
     if (!res.ok) {
       throw this.toApiError(res.status, data)
     }

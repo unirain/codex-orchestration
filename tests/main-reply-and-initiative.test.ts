@@ -418,6 +418,43 @@ test('Main routes open initiative -> design, fast-path bugfix -> independent tic
 
   const view: any = await host.command('workbench-view', { repo: config.repository })
   assert.equal(view.activeInitiatives.length, 2)
+
+  // Verify Design replies carry initiative linkage while Main clarify replies stay unbound
+  const allEvents = (await host.command('chat-events', { after: 0 })) as Array<{
+    kind: string
+    text: string
+    initiative?: string
+  }>
+  const creatorInit = view.activeInitiatives.find((i: any) => i.slug === 'creator-kg')
+  const designReplyEv = allEvents.find(
+    (e) => e.kind === 'reply' && e.text.includes('Design [creator-kg] received'),
+  )
+  assert.equal(designReplyEv?.initiative, creatorInit.id)
+  const clarifyEv = allEvents.find((e) => e.kind === 'reply' && e.text.includes('请问你想收敛'))
+  assert.equal(clarifyEv?.initiative, undefined)
+
+  // Verify debug-traces & debug-trace capture components, models, tools, exact request params & responses
+  const traceList: any = await host.command('debug-traces', { repo: config.repository, limit: 20 })
+  assert.ok(traceList.traces.length >= 5)
+  const msg1Trace: any = await host.command('debug-trace', { repo: config.repository, id: 'msg-1' })
+  assert.equal(msg1Trace.summary.id, 'msg-1')
+  assert.deepEqual(msg1Trace.summary.components, ['Engine', 'Main', 'Design'])
+  assert.ok(msg1Trace.summary.models.some((m: any) => m.component === 'Main' && m.model === 'fixture-model'))
+  assert.ok(msg1Trace.summary.models.some((m: any) => m.component === 'Design' && m.model === 'fixture-model'))
+  assert.equal(msg1Trace.summary.totalTokens, 125)
+  assert.equal(msg1Trace.turns.length, 2)
+  assert.equal(msg1Trace.turns[0].component, 'Main')
+  assert.equal(msg1Trace.turns[0].inferred, false)
+  const routeTool = msg1Trace.turns[0].tools.find((tool: any) => tool.tool === 'orchestrator_route')
+  assert.ok(routeTool)
+  assert.equal(routeTool.request.kind, 'initiative')
+  assert.equal(routeTool.request.mode, 'create')
+  assert.equal(routeTool.request.slug, 'creator-kg')
+  assert.equal(msg1Trace.turns[1].component, 'Design')
+  const replyTool = msg1Trace.turns[1].tools.find((tool: any) => tool.tool === 'initiative_reply')
+  assert.ok(replyTool)
+  assert.equal(replyTool.request.stage, 'intent')
+  assert.ok(String(replyTool.request.text).includes('Design [creator-kg] received'))
   assert.equal(view.tickets.length, 1)
   assert.ok(view.tokens.main > 0)
   assert.ok(view.tokens.design > 0)

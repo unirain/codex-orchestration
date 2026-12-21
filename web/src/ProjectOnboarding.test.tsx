@@ -1,0 +1,486 @@
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, describe, expect, it } from 'vitest'
+import { App } from './App.tsx'
+import { createContractHarness, createDefaultFixtureState } from './test/contractFixture.ts'
+
+afterEach(() => {
+  cleanup()
+  localStorage.clear()
+})
+
+describe('Local Web Workbench — Project Onboarding & Binding Management', () => {
+  it('shows empty onboarding CTA with 0 repos, picks & probes directory, adds project and auto-activates', async () => {
+    const state = createDefaultFixtureState()
+    state.repos = []
+    state.pickedDirectoryPath = '/Users/demo/workspace/my-service'
+    const harness = createContractHarness(state)
+
+    render(<App storeOptions={{ apiClient: harness.apiClient, eventSourceFactory: harness.eventSourceFactory, batchWindowMs: 5 }} />)
+
+    const emptyAddBtn = await screen.findByTestId('empty-add-project-btn')
+    fireEvent.click(emptyAddBtn)
+
+    await screen.findByTestId('add-project-modal')
+    await waitFor(() => {
+      expect((screen.getByTestId('add-repo-codex-input') as HTMLInputElement).value).toBe('/opt/homebrew/bin/codex')
+    })
+
+    // Click native directory picker -> triggers probe -> fills repository automatically
+    fireEvent.click(screen.getByTestId('pick-dir-btn'))
+
+    await waitFor(() => {
+      expect((screen.getByTestId('add-repo-dir-input') as HTMLInputElement).value).toBe('/Users/demo/workspace/my-service')
+      expect((screen.getByTestId('add-repo-name-input') as HTMLInputElement).value).toBe('acme/my-service')
+      expect(screen.getByTestId('probe-result-badge')).toHaveTextContent('Git 仓库')
+    })
+
+    // Submit form -> saves binding & switches to new repo
+    fireEvent.click(screen.getByTestId('add-project-submit-btn'))
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('add-project-modal')).toBeNull()
+    })
+
+    const addCall = harness.calls.find((c) => c.method === 'POST' && c.url === '/api/v1/repos')
+    expect(addCall).toBeTruthy()
+    expect(addCall?.body?.repository).toBe('acme/my-service')
+    expect(addCall?.body?.repoDir).toBe('/Users/demo/workspace/my-service')
+
+    // Auto-activation requested after save
+    await waitFor(() => {
+      const actCall = harness.calls.find((c) => c.method === 'POST' && c.url.includes('/acme__my-service/activate'))
+      expect(actCall).toBeTruthy()
+    })
+  })
+
+  it('allows removing a project binding with explicit confirmation without touching code', async () => {
+    const state = createDefaultFixtureState()
+    const harness = createContractHarness(state)
+
+    render(<App storeOptions={{ apiClient: harness.apiClient, eventSourceFactory: harness.eventSourceFactory, batchWindowMs: 5 }} />)
+
+    await screen.findByTestId('repo-nav-org__demo')
+    fireEvent.click(screen.getByTestId('repo-remove-org__demo'))
+
+    const modal = await screen.findByTestId('remove-project-modal')
+    expect(modal).toHaveTextContent('仅删除对应的本地绑定配置文件')
+    fireEvent.click(screen.getByTestId('remove-project-confirm-btn'))
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('remove-project-modal')).toBeNull()
+      expect(screen.queryByTestId('repo-nav-org__demo')).toBeNull()
+    })
+
+    const removeCall = harness.calls.find((c) => c.method === 'POST' && c.url === '/api/v1/repos/org__demo/remove')
+    expect(removeCall?.body).toEqual({
+      repository: 'org/demo',
+      confirmRepository: 'org/demo',
+    })
+  })
+
+  it('rehydrates CSRF token from /api/v1/session on page reload without URL launch token', async () => {
+    const state = createDefaultFixtureState()
+    state.repos = []
+    const harness = createContractHarness(state)
+    // Simulate a reloaded page where the cookie persists but in-memory csrfToken starts null
+    harness.apiClient.setCsrfToken(null)
+
+    render(<App storeOptions={{ apiClient: harness.apiClient, eventSourceFactory: harness.eventSourceFactory, batchWindowMs: 5 }} />)
+
+    const emptyAddBtn = await screen.findByTestId('empty-add-project-btn')
+    fireEvent.click(emptyAddBtn)
+    await screen.findByTestId('add-project-modal')
+
+    const probeCall = harness.calls.find((c) => c.method === 'POST' && c.url === '/api/v1/repos/probe')
+    expect(probeCall?.headers?.['X-CSRF-Token']).toBe(state.csrfToken)
+  })
+
+  it('replaces started activity step via replacesSeq and shows failed timeline instead of spinning forever', async () => {
+    const state = createDefaultFixtureState()
+    state.activities['org__demo'] = []
+    const harness = createContractHarness(state)
+
+    render(<App storeOptions={{ apiClient: harness.apiClient, eventSourceFactory: harness.eventSourceFactory, batchWindowMs: 5 }} />)
+    await screen.findByTestId('conversation-stream')
+    await waitFor(() => expect(harness.sockets.length).toBeGreaterThan(0))
+
+    const sock = harness.sockets[harness.sockets.length - 1]
+    sock.emit('activity.batch', {
+      repoKey: 'org__demo',
+      repository: 'org/demo',
+      instanceId: 'inst-demo-1',
+      latestSeq: 1,
+      items: [
+        {
+          seq: 1,
+          instanceId: 'inst-demo-1',
+          owner: 'main',
+          kind: 'lifecycle',
+          status: 'started',
+          summary: 'Opening main session',
+          startedAt: Date.now() - 1000,
+          hasDetail: false,
+          truncated: false,
+        },
+      ],
+    })
+
+    const timeline = await screen.findByTestId('sse-timeline-main')
+    expect(timeline).toHaveTextContent('Main 正在评估路由…')
+    expect(timeline).toHaveTextContent('Opening main session')
+
+    sock.emit('activity.batch', {
+      repoKey: 'org__demo',
+      repository: 'org/demo',
+      instanceId: 'inst-demo-1',
+      latestSeq: 2,
+      items: [
+        {
+          seq: 2,
+          replacesSeq: 1,
+          instanceId: 'inst-demo-1',
+          owner: 'main',
+          kind: 'error',
+          status: 'failed',
+          summary: 'Session open failed: bad version',
+          startedAt: Date.now() - 1000,
+          endedAt: Date.now(),
+          durationMs: 1000,
+          hasDetail: true,
+          truncated: false,
+        },
+      ],
+    })
+
+    await waitFor(() => {
+      const updated = screen.getByTestId('sse-timeline-main')
+      expect(updated).toHaveTextContent('Main 执行异常')
+      expect(updated).toHaveTextContent('Session open failed: bad version')
+      expect(updated).not.toHaveTextContent('Opening main session')
+    })
+  })
+
+  it('disables add button with clear reason in read-only single-file --config mode', async () => {
+    const state = createDefaultFixtureState()
+    state.repos = []
+    state.canManageBindings = false
+    state.manageDisabledReason = '当前以单文件 --config 模式启动'
+    const harness = createContractHarness(state)
+
+    render(<App storeOptions={{ apiClient: harness.apiClient, eventSourceFactory: harness.eventSourceFactory, batchWindowMs: 5 }} />)
+
+    const emptyAddBtn = await screen.findByTestId('empty-add-project-btn')
+    expect(emptyAddBtn).toBeDisabled()
+    expect(screen.getByTestId('sidebar-add-project-btn')).toBeDisabled()
+    expect(screen.getByText('当前以单文件 --config 模式启动')).toBeInTheDocument()
+  })
+
+  it('renders idle discovery initiative without false spinner/待批, labels Design reply as 主题, and dismisses faults', async () => {
+    const state = createDefaultFixtureState()
+    const repo = state.repos[0]
+    repo.capabilities.initiatives = true
+    repo.faultCount = 1
+    state.workbenches['org__demo'].capabilities.initiatives = true
+    state.workbenches['org__demo'].faults = [
+      { owner: 'main', message: 'Missing or invalid initiativeId' },
+    ]
+    state.workbenches['org__demo'].activeInitiatives = [
+      {
+        id: 'init-arch',
+        title: '梳理当前工程结构与架构',
+        slug: 'project-architecture-overview',
+        stage: 'discovery',
+        docCount: 1,
+        running: false,
+        pendingApproval: false,
+        ticketIds: [],
+        updatedAt: Date.now(),
+      },
+    ]
+    state.initiatives = {
+      org__demo: [
+        {
+          repo: 'org/demo',
+          initiative: {
+            id: 'init-arch',
+            title: '梳理当前工程结构与架构',
+            slug: 'project-architecture-overview',
+            stage: 'discovery',
+            hasSession: true,
+            running: false,
+            createdAt: Date.now() - 5000,
+            updatedAt: Date.now(),
+            archivedAt: null,
+          },
+          docs: [
+            {
+              filename: 'architecture-overview.md',
+              path: 'docs/initiatives/project-architecture-overview/architecture-overview.md',
+              bytes: 1200,
+              sha256: 'abc1234567890',
+              content: '# Architecture',
+              approvalStatus: 'unapproved',
+            },
+          ],
+          approvals: [],
+          tickets: [],
+          turns: [],
+        },
+      ],
+    }
+    state.chatEvents['org__demo'] = [
+      {
+        seq: 1,
+        id: 'u-1',
+        kind: 'user',
+        text: '梳理下这个工程',
+      },
+      {
+        seq: 2,
+        id: 'n-1',
+        kind: 'notice',
+        initiative: 'init-arch',
+        text: '已开启探索主题「梳理当前工程结构与架构」(project-architecture-overview)。',
+      },
+      {
+        seq: 3,
+        id: 'r-1',
+        kind: 'reply',
+        initiative: 'init-arch',
+        text: '已完成工程结构与架构梳理。',
+      },
+      {
+        seq: 4,
+        id: 'r-2',
+        kind: 'reply',
+        text: '这是一条普通轻问答回复。',
+      },
+    ]
+
+    const harness = createContractHarness(state)
+    render(<App storeOptions={{ apiClient: harness.apiClient, eventSourceFactory: harness.eventSourceFactory, batchWindowMs: 5 }} />)
+
+    const navItem = await screen.findByTestId('initiative-nav-init-arch')
+    expect(navItem).toHaveTextContent('1文档')
+    expect(navItem).not.toHaveTextContent('待批')
+    expect(navItem.querySelector('.spin')).toBeNull()
+    expect(navItem.querySelector('.dot')).not.toBeNull()
+
+    const stream = screen.getByTestId('conversation-stream')
+    expect(stream).toHaveTextContent('主题 · 梳理当前工程结构与架构')
+    expect(stream).toHaveTextContent('轻问答 · 直接回复')
+    const artifactButtons = screen.getAllByTestId('artifact-init-init-arch')
+    expect(artifactButtons.length).toBe(1)
+    expect(artifactButtons[0]).toHaveTextContent('查看主题「梳理当前工程结构与架构」文档')
+    expect(artifactButtons[0]).not.toHaveTextContent('文档与审批')
+
+    // Dismiss stale fault
+    const dismissBtn = screen.getByTestId('fault-dismiss-main')
+    fireEvent.click(dismissBtn)
+    await waitFor(() => {
+      expect(screen.queryByTestId('faults-section')).toBeNull()
+    })
+    const clearCall = harness.calls.find((c) => c.url.endsWith('/faults/clear'))
+    expect(clearCall?.body).toMatchObject({ repository: 'org/demo', owner: 'main' })
+  })
+
+  it('opens Trace Inspector from question bubble and Topbar showing components, models, tools, and request/response params', async () => {
+    const state = createDefaultFixtureState()
+    state.chatEvents['org__demo'] = [
+      { seq: 1, id: 'q-trace-1', kind: 'user', text: '分析数据采集是否存在优化空间' },
+      { seq: 2, id: 'r-trace-1', kind: 'reply', text: '已完成分析。' },
+    ]
+    state.debugTraces = {
+      org__demo: [
+        {
+          repo: 'org/demo',
+          summary: {
+            id: 'q-trace-1',
+            chatMessageId: 'q-trace-1',
+            source: 'chat',
+            question: '分析数据采集是否存在优化空间',
+            createdAt: 1797830000000,
+            status: 'completed',
+            durationMs: 2450,
+            routeKind: 'initiative',
+            routeReason: 'Architecture optimization exploration',
+            initiative: {
+              id: 'init-1',
+              title: '梳理当前工程结构与架构',
+              slug: 'project-architecture-overview',
+              stage: 'discovery',
+            },
+            ticketIds: [],
+            components: ['Engine', 'Main', 'Design'],
+            models: [
+              { component: 'Main', role: 'main', provider: 'deepseek', model: 'deepseek-flash' },
+              { component: 'Design', role: 'design', provider: 'deepseek', model: 'deepseek-flash' },
+            ],
+            toolCounts: {
+              orchestrator_read: 1,
+              orchestrator_route: 1,
+              initiative_read_file: 1,
+            },
+            totalToolCalls: 3,
+            totalTokens: 18420,
+            errorCount: 0,
+            hasRecordedSpans: true,
+          },
+          decision: {
+            id: 'dec-1',
+            evalId: 'eval-1',
+            kind: 'ignore',
+            reason: 'Architecture optimization exploration',
+            ticketId: null,
+            at: '2026-12-21T06:00:00Z',
+          },
+          turns: [
+            {
+              id: 'turn-main-1',
+              seq: 1,
+              component: 'Main',
+              role: 'main',
+              owner: 'main',
+              name: 'main.route',
+              provider: 'deepseek',
+              model: 'deepseek-flash',
+              requestedModel: 'deepseek-flash',
+              status: 'completed',
+              startedAt: 1797830000000,
+              endedAt: 1797830000800,
+              durationMs: 800,
+              tokens: 2100,
+              assignmentId: 'eval-1',
+              initiativeId: 'init-1',
+              ticketId: null,
+              request: { eval: 'eval-1', triggers: [{ id: 'q-trace-1', text: '分析数据采集是否存在优化空间' }] },
+              requestTruncated: false,
+              error: null,
+              inferred: false,
+              tools: [
+                {
+                  id: 't-1',
+                  seq: 2,
+                  component: 'Main',
+                  role: 'main',
+                  tool: 'orchestrator_read',
+                  provider: 'deepseek',
+                  model: 'deepseek-flash',
+                  status: 'completed',
+                  startedAt: 1797830000200,
+                  endedAt: 1797830000220,
+                  durationMs: 20,
+                  request: {},
+                  requestTruncated: false,
+                  response: { evalId: 'eval-1' },
+                  responseTruncated: false,
+                  error: null,
+                  inferred: false,
+                },
+                {
+                  id: 't-2',
+                  seq: 3,
+                  component: 'Main',
+                  role: 'main',
+                  tool: 'orchestrator_route',
+                  provider: 'deepseek',
+                  model: 'deepseek-flash',
+                  status: 'completed',
+                  startedAt: 1797830000500,
+                  endedAt: 1797830000530,
+                  durationMs: 30,
+                  request: { kind: 'initiative', mode: 'continue', initiativeId: 'init-1' },
+                  requestTruncated: false,
+                  response: { routed: 'initiative', slug: 'project-architecture-overview' },
+                  responseTruncated: false,
+                  error: null,
+                  inferred: false,
+                },
+              ],
+            },
+            {
+              id: 'turn-design-1',
+              seq: 4,
+              component: 'Design',
+              role: 'design',
+              owner: 'initiative:init-1',
+              name: 'design.explore',
+              provider: 'deepseek',
+              model: 'deepseek-flash',
+              requestedModel: 'deepseek-flash',
+              status: 'completed',
+              startedAt: 1797830000900,
+              endedAt: 1797830002450,
+              durationMs: 1550,
+              tokens: 16320,
+              assignmentId: 'it-1',
+              initiativeId: 'init-1',
+              ticketId: null,
+              request: { message: '分析数据采集是否存在优化空间' },
+              requestTruncated: false,
+              error: null,
+              inferred: false,
+              tools: [
+                {
+                  id: 't-3',
+                  seq: 5,
+                  component: 'Design',
+                  role: 'design',
+                  tool: 'initiative_read_file',
+                  provider: 'deepseek',
+                  model: 'deepseek-flash',
+                  status: 'completed',
+                  startedAt: 1797830001100,
+                  endedAt: 1797830001118,
+                  durationMs: 18,
+                  request: { path: 'packages/backend/src/sources/collect.ts', startLine: 1, endLine: 120 },
+                  requestTruncated: false,
+                  response: { ok: true, path: 'packages/backend/src/sources/collect.ts', totalLines: 240 },
+                  responseTruncated: false,
+                  error: null,
+                  inferred: false,
+                },
+              ],
+            },
+          ],
+          outputs: [],
+          tests: [],
+          faults: [],
+        },
+      ],
+    }
+
+    const harness = createContractHarness(state)
+    render(<App storeOptions={{ apiClient: harness.apiClient, eventSourceFactory: harness.eventSourceFactory, batchWindowMs: 5 }} />)
+
+    // Click inline Trace link under user's question
+    const inlineTraceBtn = await screen.findByTestId('msg-trace-btn-q-trace-1')
+    fireEvent.click(inlineTraceBtn)
+
+    await screen.findByTestId('trace-modal')
+    await waitFor(() => {
+      expect(screen.getByTestId('trace-components')).toHaveTextContent('Engine')
+      expect(screen.getByTestId('trace-components')).toHaveTextContent('Main')
+      expect(screen.getByTestId('trace-components')).toHaveTextContent('Design')
+      expect(screen.getByTestId('trace-models')).toHaveTextContent('deepseek/deepseek-flash')
+    })
+
+    // Click Design tool call and inspect its request arguments & response
+    const readToolBtn = screen.getByTestId('trace-tool-initiative_read_file-0')
+    fireEvent.click(readToolBtn)
+    await waitFor(() => {
+      expect(screen.getByTestId('trace-inspector-request')).toHaveTextContent(
+        'packages/backend/src/sources/collect.ts',
+      )
+      expect(screen.getByTestId('trace-inspector-response')).toHaveTextContent('"totalLines": 240')
+    })
+
+    // Close and re-open from Topbar Trace button
+    fireEvent.click(screen.getByTestId('trace-close-btn'))
+    await waitFor(() => {
+      expect(screen.queryByTestId('trace-modal')).toBeNull()
+    })
+    fireEvent.click(screen.getByTestId('topbar-trace-btn'))
+    await screen.findByTestId('trace-modal')
+  })
+})

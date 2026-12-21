@@ -11,6 +11,7 @@ export interface TopbarProps {
   onToggleSidebar: () => void
   onToggleInspector: () => void
   onToggleTheme: () => void
+  onOpenTrace?: () => void
   onOpenCmd: () => void
   onOpenGrant: () => void
 }
@@ -34,6 +35,7 @@ export const Topbar: React.FC<TopbarProps> = React.memo(function Topbar({
   onToggleSidebar,
   onToggleInspector,
   onToggleTheme,
+  onOpenTrace,
   onOpenCmd,
   onOpenGrant,
 }) {
@@ -97,6 +99,19 @@ export const Topbar: React.FC<TopbarProps> = React.memo(function Topbar({
         </div>
 
         <div className="top-r">
+          {onOpenTrace && (
+            <button
+              type="button"
+              className="icon-btn mono"
+              disabled={!activeRepo || activeRepo.legacy || activeRepo.state === 'stopped'}
+              onClick={onOpenTrace}
+              title="打开调试 Trace 面板：观测每个问题的组件、模型、工具与参数"
+              aria-label="调试 Trace"
+              data-testid="topbar-trace-btn"
+            >
+              Trace
+            </button>
+          )}
           <button
             type="button"
             className="icon-btn mono"

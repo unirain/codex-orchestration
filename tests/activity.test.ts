@@ -105,7 +105,7 @@ test('ActivityFeed merges 200 same-item outputDelta updates without evicting oth
 test('ActivityFeed isolates new lifecycle rounds when a stepKey reaches terminal state or restarts', () => {
   let clock = 5_000
   const feed = new ActivityFeed({ now: () => clock })
-  feed.record({
+  const started = feed.record({
     owner: 'ticket-round',
     kind: 'lifecycle',
     status: 'started',
@@ -121,6 +121,7 @@ test('ActivityFeed isolates new lifecycle rounds when a stepKey reaches terminal
     detail: 'first attempt timed out',
     stepKey: 'session-open:ticket-round',
   })
+  assert.equal(failed.replacesSeq, started.seq)
   assert.equal(failed.durationMs, 500)
 
   clock += 1_000

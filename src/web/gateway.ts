@@ -5,9 +5,11 @@ import type { AddressInfo } from 'node:net'
 import { extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { sanitizeSummary } from '../host/activity.ts'
+import type { Config } from '../host/config.ts'
 import type { LaunchOptions } from '../host/launch.ts'
 import { isSameOriginRequest, isValidLoopbackHost, WebAuth } from './auth.ts'
 import { GatewayError, RepoPool, type SseClientState } from './pool.ts'
+import { pickLocalDirectory, probeProjectSetup, type PickDirectoryResult } from './project.ts'
 
 export interface WebGatewayOptions {
   configPath?: string
@@ -20,6 +22,7 @@ export interface WebGatewayOptions {
   tokenTtlMs?: number
   sessionTtlMs?: number
   launchOptions?: LaunchOptions
+  pickDirectory?: () => Promise<PickDirectoryResult>
 }
 
 export interface WebGateway {
@@ -258,7 +261,7 @@ export async function createWebGateway(options: WebGatewayOptions = {}): Promise
       const urlObj = new URL(req.url ?? '/', `http://127.0.0.1:${boundPort}`)
       const pathname = urlObj.pathname
 
-      if (req.method === 'POST' || pathname === '/api/v1/stream') {
+      if (req.method === 'POST' || pathname === '/api/v1/stream' || pathname === '/api/v1/session') {
         if (!isSameOriginRequest(req, boundPort)) {
           sendError(res, 403, 'FORBIDDEN_ORIGIN', 'Cross-origin request rejected')
           return
@@ -296,8 +299,47 @@ export async function createWebGateway(options: WebGatewayOptions = {}): Promise
           return
         }
 
+        if (req.method === 'GET' && pathname === '/api/v1/session') {
+          sendJson(res, 200, {
+            ok: true,
+            csrfToken: session.csrfToken,
+            expiresAt: new Date(session.expiresAt).toISOString(),
+          })
+          return
+        }
+
         if (req.method === 'GET' && pathname === '/api/v1/repos') {
-          sendJson(res, 200, pool.listRepos())
+          const extra = isSameOriginRequest(req, boundPort)
+            ? { 'x-csrf-token': session.csrfToken }
+            : {}
+          sendJson(res, 200, pool.listRepos(), extra)
+          return
+        }
+
+        if (req.method === 'POST' && pathname === '/api/v1/system/pick-directory') {
+          req.setTimeout(65_000)
+          const picker = options.pickDirectory ?? pickLocalDirectory
+          const result = await picker()
+          sendJson(res, 200, result)
+          return
+        }
+
+        if (req.method === 'POST' && pathname === '/api/v1/repos/probe') {
+          const body = await readJsonBody(req)
+          const repoDir = typeof body.repoDir === 'string' ? body.repoDir : undefined
+          const result = await probeProjectSetup({
+            repoDir,
+            configPath: pool.getConfigPath(),
+            existingConfigs: pool.getExistingConfigs(),
+          })
+          sendJson(res, 200, result)
+          return
+        }
+
+        if (req.method === 'POST' && pathname === '/api/v1/repos') {
+          const body = await readJsonBody(req)
+          const created = await pool.addRepo(body as unknown as Config)
+          sendJson(res, 201, created)
           return
         }
 
@@ -380,6 +422,17 @@ export async function createWebGateway(options: WebGatewayOptions = {}): Promise
           return
         }
 
+        if (req.method === 'POST' && rest === 'remove') {
+          const body = await readJsonBody(req)
+          pool.assertRepositoryMatch(repoKey, body.repository)
+          const result = await pool.removeRepo(
+            repoKey,
+            typeof body.confirmRepository === 'string' ? body.confirmRepository : '',
+          )
+          sendJson(res, 200, result)
+          return
+        }
+
         if (req.method === 'GET' && rest === 'workbench') {
           const view = await pool.command(repoKey, 'workbench-view', {})
           sendJson(res, 200, view)
@@ -432,6 +485,25 @@ export async function createWebGateway(options: WebGatewayOptions = {}): Promise
             throw new GatewayError(400, 'BAD_REQUEST', 'Invalid activity sequence')
           }
           const result = await pool.command(repoKey, 'workbench-activity', { seq })
+          sendJson(res, 200, result)
+          return
+        }
+
+        if (req.method === 'GET' && rest === 'traces') {
+          const limitRaw = urlObj.searchParams.get('limit')
+          const limit = limitRaw === null ? 50 : Number(limitRaw)
+          if (!Number.isSafeInteger(limit) || limit <= 0) {
+            throw new GatewayError(400, 'BAD_REQUEST', 'Invalid trace limit')
+          }
+          const result = await pool.command(repoKey, 'debug-traces', { limit })
+          sendJson(res, 200, result)
+          return
+        }
+
+        const traceShowMatch = /^traces\/([^/]+)$/.exec(rest)
+        if (req.method === 'GET' && traceShowMatch) {
+          const traceId = safeDecode(traceShowMatch[1])
+          const result = await pool.command(repoKey, 'debug-trace', { id: traceId })
           sendJson(res, 200, result)
           return
         }
@@ -567,6 +639,20 @@ export async function createWebGateway(options: WebGatewayOptions = {}): Promise
               'revoke',
               {},
               { notifyAfter: true, autoStart: true },
+            )
+            sendJson(res, 200, result)
+            return
+          }
+          if (rest === 'faults/clear') {
+            const owner = typeof body.owner === 'string' ? body.owner.trim() : ''
+            if (!owner) {
+              throw new GatewayError(400, 'BAD_REQUEST', 'Fault owner is required')
+            }
+            const result = await pool.command(
+              repoKey,
+              'clear-fault',
+              { repo: entry.repository, owner },
+              { notifyAfter: true, autoStart: false },
             )
             sendJson(res, 200, result)
             return

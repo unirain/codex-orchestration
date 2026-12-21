@@ -21,22 +21,35 @@ export interface ConversationStreamProps {
   activating: boolean
   activationSteps: string[]
   onActivateRepo: (repoKey: string) => void
+  onAddProject?: () => void
+  canManageBindings?: boolean
+  manageDisabledReason?: string | null
   onOpenTicketArtifact: (ticketId: string) => void
   onOpenInitiativeArtifact: (initiativeId: string) => void
+  onOpenMessageTrace?: (traceId: string) => void
   onPauseTicket: (ticketId: string) => void
   onStartDirected: (ticketId: string) => void
 }
 
-const Stopwatch: React.FC<{ active: boolean; startedAt: number }> = ({ active, startedAt }) => {
-  const [now, setNow] = useState(() => Date.now())
+const Stopwatch: React.FC<{ active: boolean; startedAt: number; endedAt?: number }> = ({
+  active,
+  startedAt,
+  endedAt,
+}) => {
+  const [now, setNow] = useState(() => endedAt ?? Date.now())
 
   useEffect(() => {
-    if (!active) return
+    if (!active) {
+      if (endedAt !== undefined) setNow(endedAt)
+      return
+    }
+    setNow(Date.now())
     const timer = setInterval(() => setNow(Date.now()), 1000)
     return () => clearInterval(timer)
-  }, [active])
+  }, [active, endedAt])
 
-  const elapsedSec = Math.max(0, Math.floor((now - startedAt) / 1000))
+  const refTime = active ? now : (endedAt ?? now)
+  const elapsedSec = Math.max(0, Math.floor((refTime - startedAt) / 1000))
   return (
     <span className="mono" style={{ color: 'var(--text-3)' }}>
       {formatDurationSec(elapsedSec)}
@@ -63,8 +76,12 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
     activating,
     activationSteps,
     onActivateRepo,
+    onAddProject,
+    canManageBindings = true,
+    manageDisabledReason = null,
     onOpenTicketArtifact,
     onOpenInitiativeArtifact,
+    onOpenMessageTrace,
     onPauseTicket,
     onStartDirected,
   }) {
@@ -100,12 +117,14 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
         const initId = isInitiative ? owner.slice('initiative:'.length) : null
         const initItem = initId ? initiativeById.get(initId) : undefined
         const isTicketRunning = ticket?.status === 'running' && !ticket.pauseCause
+        const failed = Boolean(latest && (latest.status === 'failed' || latest.status === 'error'))
         const hasRunningStep = items.some(
           (it) => it.status === 'started' || it.status === 'running' || it.status === 'in_progress',
         )
-        const active = Boolean(isTicketRunning || hasRunningStep)
+        const active = Boolean(isTicketRunning || (hasRunningStep && !failed))
         const paused = Boolean(ticket?.pauseCause || ticket?.status === 'paused')
         const startedAt = items[0]?.startedAt ?? Date.now()
+        const endedAt = active ? undefined : (latest?.endedAt ?? latest?.startedAt)
         return {
           owner,
           items: items.slice(-6),
@@ -116,8 +135,10 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
           initId,
           initItem,
           active,
+          failed,
           paused,
           startedAt,
+          endedAt,
         }
       })
     }, [activities, initiativeById, ticketById])
@@ -130,8 +151,27 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
     if (!activeRepo) {
       return (
         <div className="stream" data-testid="conversation-stream">
-          <div style={{ margin: 'auto', color: 'var(--text-3)', fontSize: 13.5 }}>
-            暂未发现受信任仓库配置，请检查本机配置后重试。
+          <div className="empty-onboarding">
+            <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--text)' }}>
+              暂未发现受信任仓库配置
+            </div>
+            <div style={{ fontSize: 13, color: 'var(--text-2)', lineHeight: 1.65 }}>
+              添加一个本地项目目录即可开始单入口对话、探索设计文档、自动编码与本地 Diff 审阅。
+            </div>
+            {onAddProject && (
+              <button
+                type="button"
+                className="flat-btn primary"
+                disabled={!canManageBindings}
+                onClick={onAddProject}
+                data-testid="empty-add-project-btn"
+              >
+                + 添加第一个项目
+              </button>
+            )}
+            {!canManageBindings && manageDisabledReason && (
+              <div style={{ fontSize: 12, color: 'var(--amber)' }}>{manageDisabledReason}</div>
+            )}
           </div>
         </div>
       )
@@ -231,6 +271,19 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
             return (
               <div key={`${ev.seq}-${ev.id}`} className="turn user">
                 <div className="user-msg">{ev.text}</div>
+                {onOpenMessageTrace && !activeRepo.legacy && (
+                  <div className="user-msg-meta">
+                    <button
+                      type="button"
+                      className="msg-trace-btn mono"
+                      onClick={() => onOpenMessageTrace(ev.id)}
+                      title="查看该问题的执行 Trace（组件 / 模型 / 工具 / 参数）"
+                      data-testid={`msg-trace-btn-${ev.id}`}
+                    >
+                      Trace ↗
+                    </button>
+                  </div>
+                )}
               </div>
             )
           }
@@ -238,18 +291,22 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
           const linkedInit = ev.initiative ? initiativeById.get(ev.initiative) : undefined
           let tagLabel = 'Agent'
           let tagAccent = false
-          if (ev.kind === 'reply') {
+          if (ev.initiative || ev.kind === 'initiative') {
+            tagLabel = linkedInit ? `主题 · ${linkedInit.title}` : `主题 · ${ev.initiative ?? '探索'}`
+            tagAccent = true
+          } else if (ev.kind === 'reply') {
             tagLabel = '轻问答 · 直接回复'
           } else if (ev.kind === 'accepted') {
             tagLabel = ev.ticket ? `已接单 · ${ev.ticket}` : '已接单'
-            tagAccent = true
-          } else if (ev.initiative || ev.kind === 'initiative') {
-            tagLabel = linkedInit ? `主题 · ${linkedInit.title}` : `主题 · ${ev.initiative ?? '探索'}`
             tagAccent = true
           } else if (ev.ticket) {
             tagLabel = `工单 · ${ev.ticket}`
             tagAccent = true
           }
+
+          const initNeedsApproval = Boolean(
+            linkedInit?.pendingApproval || linkedInit?.stage === 'awaiting_approval',
+          )
 
           return (
             <div key={`${ev.seq}-${ev.id}`} className="turn">
@@ -259,7 +316,7 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
                 {linkedInit && <span>{linkedInit.stage}</span>}
               </div>
               <SafeMarkdownContent text={ev.text} />
-              {ev.initiative && canUseInitiatives && (
+              {ev.initiative && canUseInitiatives && ev.kind !== 'notice' && (
                 <button
                   type="button"
                   className="artifact-strip"
@@ -268,7 +325,9 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
                 >
                   <div className="artifact-l">
                     <span className="artifact-title">
-                      查看主题「{linkedInit?.title || ev.initiative}」文档与审批
+                      {initNeedsApproval
+                        ? `查看主题「${linkedInit?.title || ev.initiative}」文档与审批`
+                        : `查看主题「${linkedInit?.title || ev.initiative}」文档`}
                     </span>
                     <span className="artifact-sub mono">
                       docs/initiatives/{linkedInit?.slug || ev.initiative}/ · {linkedInit?.stage || 'exploration'}
@@ -322,30 +381,44 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
         ))}
 
         {activityGroups.map((group) => {
-          const isCollapsed = collapsedRuns[group.owner] ?? !group.active
-          const done = !group.active && !group.paused
+          const isCollapsed = collapsedRuns[group.owner] ?? (!group.active && !group.failed)
+          const done = !group.active && !group.paused && !group.failed
           const canPause = Boolean(group.ticket && group.active && !group.paused)
           let title = ''
           if (group.owner === 'main') {
-            title = group.active ? 'Main 正在评估路由…' : 'Main 路由评估记录'
+            title = group.active
+              ? 'Main 正在评估路由…'
+              : group.failed
+                ? 'Main 执行异常'
+                : 'Main 路由评估记录'
           } else if (group.isInitiative) {
             const label = group.initItem?.title || group.initId || '主题'
-            title = group.active ? `Design 探索「${label}」推进中…` : `Design 探索「${label}」记录`
+            title = group.active
+              ? `Design 探索「${label}」推进中…`
+              : group.failed
+                ? `Design 探索「${label}」异常`
+                : `Design 探索「${label}」记录`
           } else {
             title = group.active
               ? `${group.owner} · 实时推进中…`
-              : group.paused
-                ? `${group.owner} · 已暂停`
-                : `${group.owner} · 最近执行过程`
+              : group.failed
+                ? `${group.owner} · 执行异常`
+                : group.paused
+                  ? `${group.owner} · 已暂停`
+                  : `${group.owner} · 最近执行过程`
           }
 
           return (
             <div key={`sse-${group.owner}`} className="turn" data-testid={`sse-timeline-${group.owner}`}>
-              <div className={`sse-live ${done ? 'done' : ''} ${group.paused ? 'paused' : ''}`}>
+              <div
+                className={`sse-live ${done ? 'done' : ''} ${group.paused ? 'paused' : ''} ${group.failed ? 'failed' : ''}`}
+              >
                 <div className="sse-head">
                   <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                     {group.active ? (
                       <span className="spin" />
+                    ) : group.failed ? (
+                      <span className="dot red" />
                     ) : group.paused ? (
                       <span className="dot amber" />
                     ) : (
@@ -354,7 +427,7 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
                     <strong>{title}</strong>
                   </span>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <Stopwatch active={group.active} startedAt={group.startedAt} />
+                    <Stopwatch active={group.active} startedAt={group.startedAt} endedAt={group.endedAt} />
                     {canPause && (
                       <button
                         type="button"

@@ -327,3 +327,56 @@ test('AC-007 approval hash enforcement, stale detection on 1-byte edit, zero-tur
     /INITIATIVE_ARCHIVED/,
   )
 })
+
+test('Exploration-only docs do not trigger pendingApproval, running reflects active/queued turns, and clear-fault removes host_faults', async (t) => {
+  const { repoDir, host } = setupHost(t)
+  const store = new InitiativeStore(host.domain.db)
+
+  const init = store.create({ title: '工程结构梳理', slug: 'arch-overview', stage: 'discovery' })
+  writeDoc(
+    repoDir,
+    'arch-overview',
+    'architecture-overview.md',
+    '# Architecture Overview\n\nRead-only architecture map.\n',
+    { expectedSlug: 'arch-overview' },
+  )
+
+  const listIdle: any = await host.command('initiatives-list', { repo: 'org/phase-b-approval' })
+  assert.equal(listIdle.initiatives.length, 1)
+  assert.equal(listIdle.initiatives[0].docCount, 1)
+  assert.equal(listIdle.initiatives[0].pendingApproval, false)
+  assert.equal(listIdle.initiatives[0].running, false)
+
+  const wbIdle: any = await host.command('workbench-view', { repo: 'org/phase-b-approval' })
+  assert.equal(wbIdle.activeInitiatives[0].docCount, 1)
+  assert.equal(wbIdle.activeInitiatives[0].pendingApproval, false)
+  assert.equal(wbIdle.activeInitiatives[0].running, false)
+
+  // Queuing a turn flips running=true
+  await host.command('initiative-message', {
+    repo: 'org/phase-b-approval',
+    id: 'imsg-run-check',
+    initiative: init.id,
+    text: '补充模块依赖关系',
+  })
+  const listRunning: any = await host.command('initiatives-list', { repo: 'org/phase-b-approval' })
+  assert.equal(listRunning.initiatives[0].running, true)
+
+  // Writing a gate doc (plan.md) flips pendingApproval=true
+  writeDoc(repoDir, 'arch-overview', 'plan.md', '# Plan\n\n- [ ] Task A: Do A\n', {
+    expectedSlug: 'arch-overview',
+  })
+  const listGate: any = await host.command('initiatives-list', { repo: 'org/phase-b-approval' })
+  assert.equal(listGate.initiatives[0].pendingApproval, true)
+
+  // clear-fault deletes matching owner from host_faults
+  host.domain.db.prepare('INSERT OR REPLACE INTO host_faults VALUES(?,?)').run('main', 'stale error')
+  let wbFault: any = await host.command('workbench-view', { repo: 'org/phase-b-approval' })
+  assert.equal(wbFault.faults.length, 1)
+
+  const cleared: any = await host.command('clear-fault', { repo: 'org/phase-b-approval', owner: 'main' })
+  assert.equal(cleared.ok, true)
+  assert.equal(cleared.cleared, true)
+  wbFault = await host.command('workbench-view', { repo: 'org/phase-b-approval' })
+  assert.equal(wbFault.faults.length, 0)
+})

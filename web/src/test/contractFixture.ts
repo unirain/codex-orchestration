@@ -5,6 +5,7 @@ import type {
   ActivitySummary,
   ChatEvent,
   ConfigWarning,
+  DebugTraceDetail,
   GrantCheckResponse,
   InitiativeDetailResponse,
   InitiativeListItem,
@@ -64,6 +65,9 @@ export interface RecordedCall {
 export interface ContractFixtureState {
   repos: RepoSummary[]
   configWarnings: ConfigWarning[]
+  canManageBindings?: boolean
+  manageDisabledReason?: string
+  pickedDirectoryPath?: string
   workbenches: Record<string, WorkbenchView>
   chatEvents: Record<string, ChatEvent[]>
   activities: Record<string, ActivityDetailEntry[]>
@@ -73,6 +77,7 @@ export interface ContractFixtureState {
   reviewConflictTrees?: Record<string, string>
   initiatives?: Record<string, InitiativeDetailResponse[]>
   traces?: Record<string, TraceResponse>
+  debugTraces?: Record<string, DebugTraceDetail[]>
   spawnDelayMs?: number
   spawnStaleError?: boolean
   expectedToken?: string
@@ -408,6 +413,8 @@ export function createPhaseBFixtureState(): ContractFixtureState {
       title: '达人知识图谱',
       slug: 'creator-kg',
       stage: 'awaiting_approval',
+      docCount: 3,
+      running: false,
       pendingApproval: true,
       ticketIds: ['ticket-1'],
       updatedAt: 1797582000000,
@@ -417,6 +424,8 @@ export function createPhaseBFixtureState(): ContractFixtureState {
       title: '出网监控增强',
       slug: 'egress-audit',
       stage: 'spec',
+      docCount: 1,
+      running: false,
       pendingApproval: false,
       ticketIds: [],
       updatedAt: 1797581500000,
@@ -606,10 +615,108 @@ export function createContractHarness(state: ContractFixtureState = createDefaul
       })
     }
 
+    if (method === 'GET' && path === '/api/v1/session') {
+      return jsonResponse(200, {
+        ok: true,
+        csrfToken: state.csrfToken,
+        expiresAt: '2026-12-18T18:00:00.000Z',
+      })
+    }
+
     if (method === 'GET' && path === '/api/v1/repos') {
       return jsonResponse(200, {
         repos: state.repos,
         configWarnings: state.configWarnings,
+        canManageBindings: state.canManageBindings ?? true,
+        ...(state.manageDisabledReason ? { manageDisabledReason: state.manageDisabledReason } : {}),
+      })
+    }
+
+    if (method === 'POST' && path === '/api/v1/system/pick-directory') {
+      return jsonResponse(200, {
+        supported: true,
+        cancelled: !state.pickedDirectoryPath,
+        path: state.pickedDirectoryPath ?? null,
+      })
+    }
+
+    if (method === 'POST' && path === '/api/v1/repos/probe') {
+      const dir = typeof parsedBody?.repoDir === 'string' ? parsedBody.repoDir.trim() : ''
+      const canManage = state.canManageBindings ?? true
+      const defaults = {
+        canManageBindings: canManage,
+        ...(state.manageDisabledReason ? { manageDisabledReason: state.manageDisabledReason } : {}),
+        writableDir: '/Users/demo/.config/codex-orchestration/repos',
+        actor: 'demo-user',
+        image: 'orch-local/codex-node:0.171.0',
+        codex: '/opt/homebrew/bin/codex',
+        provider: 'openai' as const,
+        modelKeyEnv: 'OPENAI_API_KEY',
+        gh: '/opt/homebrew/bin/gh',
+        envHints: [
+          { name: 'OPENAI_API_KEY', provider: 'openai' as const, configured: true },
+          { name: 'DEEPSEEK_API_KEY', provider: 'deepseek' as const, configured: false },
+        ],
+        pickerSupported: true,
+      }
+      if (!dir) return jsonResponse(200, { defaults })
+      const leaf = dir.split('/').filter(Boolean).pop() ?? 'new-app'
+      const suggestedRepository = `acme/${leaf}`
+      return jsonResponse(200, {
+        defaults,
+        probe: {
+          valid: true,
+          repoDir: dir,
+          isGitRepo: true,
+          currentBranch: 'main',
+          suggestedRepository,
+          suggestedPrepareKind: 'git',
+          alreadyBound: state.repos.some((r) => r.repository === suggestedRepository),
+        },
+      })
+    }
+
+    if (method === 'POST' && path === '/api/v1/repos') {
+      if (state.canManageBindings === false) {
+        return jsonResponse(409, { code: 'CONFIG_READONLY', error: state.manageDisabledReason ?? 'Readonly config' })
+      }
+      const repository = String(parsedBody?.repository ?? '').trim()
+      if (!repository) {
+        return jsonResponse(400, { code: 'BAD_REQUEST', error: 'Missing repository' })
+      }
+      if (state.repos.some((r) => r.repository === repository)) {
+        return jsonResponse(409, { code: 'REPO_ALREADY_EXISTS', error: 'Duplicate repository' })
+      }
+      const repoKey = repository.replace(/\//g, '__')
+      const created: RepoSummary = {
+        repoKey,
+        repository,
+        state: 'stopped',
+        defaultSelected: state.repos.length === 0,
+        legacy: false,
+        capabilities: {
+          workbenchView: true,
+          activity: true,
+          changes: true,
+          review: true,
+          retry: true,
+          grantCheck: true,
+          initiatives: true,
+        },
+        instanceId: null,
+        remoteWrites: false,
+        githubAccount: null,
+        runningTickets: 0,
+        activeInitiatives: 0,
+        attentionCount: 0,
+        faultCount: 0,
+      }
+      state.repos = [...state.repos, created]
+      return jsonResponse(201, {
+        repo: created,
+        repos: state.repos,
+        configWarnings: state.configWarnings,
+        canManageBindings: true,
       })
     }
 
@@ -628,6 +735,19 @@ export function createContractHarness(state: ContractFixtureState = createDefaul
       if (parsedBody?.repository !== repo.repository) {
         return jsonResponse(400, { code: 'REPO_MISMATCH', error: 'Repository mismatch' })
       }
+    }
+
+    if (method === 'POST' && subPath === 'remove') {
+      if (parsedBody?.confirmRepository !== repo.repository) {
+        return jsonResponse(400, { code: 'BAD_REQUEST', error: 'Confirm repository mismatch' })
+      }
+      state.repos = state.repos.filter((r) => r.repoKey !== repoKey)
+      return jsonResponse(200, {
+        removed: repo.repository,
+        repos: state.repos,
+        configWarnings: state.configWarnings,
+        canManageBindings: state.canManageBindings ?? true,
+      })
     }
 
     if (method === 'POST' && subPath === 'activate') {
@@ -827,6 +947,27 @@ export function createContractHarness(state: ContractFixtureState = createDefaul
       })
     }
 
+    if (method === 'GET' && subPath === 'traces') {
+      if (repo.legacy) {
+        return jsonResponse(422, { code: 'LEGACY_HOST', error: 'Legacy host' })
+      }
+      const list = (state.debugTraces?.[repoKey] ?? []).map((d) => d.summary)
+      return jsonResponse(200, { repo: repo.repository, provider: 'deepseek', traces: list })
+    }
+
+    const debugTraceShowMatch = /^traces\/([^/]+)$/.exec(subPath)
+    if (method === 'GET' && debugTraceShowMatch) {
+      if (repo.legacy) {
+        return jsonResponse(422, { code: 'LEGACY_HOST', error: 'Legacy host' })
+      }
+      const id = decodeURIComponent(debugTraceShowMatch[1])
+      const found = (state.debugTraces?.[repoKey] ?? []).find(
+        (d) => d.summary.id === id || d.summary.chatMessageId === id,
+      )
+      if (!found) return jsonResponse(404, { code: 'TRACE_NOT_FOUND', error: 'Unknown trace' })
+      return jsonResponse(200, found)
+    }
+
     if (method === 'GET' && subPath === 'trace') {
       const ticketQ = url.searchParams.get('ticket')
       const initQ = url.searchParams.get('initiative')
@@ -839,10 +980,27 @@ export function createContractHarness(state: ContractFixtureState = createDefaul
       return jsonResponse(200, state.traces?.[key] ?? { tickets: [], channel: [] })
     }
 
+    if (method === 'POST' && subPath === 'faults/clear') {
+      if (repo.legacy) {
+        return jsonResponse(422, { code: 'LEGACY_HOST', error: 'Legacy host' })
+      }
+      const owner = String(parsedBody?.owner ?? '').trim()
+      if (!owner) {
+        return jsonResponse(400, { code: 'BAD_REQUEST', error: 'Fault owner is required' })
+      }
+      const wb = state.workbenches[repoKey]
+      if (wb) {
+        wb.faults = wb.faults.filter((f) => f.owner !== owner)
+      }
+      repo.faultCount = wb?.faults.length ?? 0
+      return jsonResponse(200, { ok: true, owner, cleared: true })
+    }
+
     if (method === 'GET' && subPath === 'initiatives') {
       if (repo.legacy || repo.capabilities.initiatives === false) {
         return jsonResponse(422, { code: 'LEGACY_HOST', error: 'Legacy host' })
       }
+      const gateDocs = new Set(['intent.md', 'spec.md', 'plan.md'])
       const list: InitiativeListItem[] = (state.initiatives?.[repoKey] ?? []).map((d) => ({
         id: d.initiative.id,
         title: d.initiative.title,
@@ -854,7 +1012,13 @@ export function createContractHarness(state: ContractFixtureState = createDefaul
         updatedAt: d.initiative.updatedAt,
         archivedAt: d.initiative.archivedAt,
         docCount: d.docs.length,
-        pendingApproval: d.docs.some((doc) => doc.approvalStatus !== 'valid'),
+        running: Boolean(d.initiative.running),
+        pendingApproval:
+          d.initiative.stage !== 'archived' &&
+          (d.initiative.stage === 'awaiting_approval' ||
+            d.docs.some(
+              (doc) => gateDocs.has(doc.filename.toLowerCase()) && doc.approvalStatus !== 'valid',
+            )),
         ticketCount: d.tickets.length,
         ticketIds: d.tickets.map((t) => t.ticketId),
       }))

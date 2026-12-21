@@ -235,7 +235,9 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = React.memo(
                   ? `✓ 已批准 · ${activeDoc.sha256.slice(0, 7)}`
                   : activeDoc.approvalStatus === 'stale'
                     ? `已变更 · 审批已失效 (${activeDoc.sha256.slice(0, 7)})`
-                    : `待批准 · ${activeDoc.sha256.slice(0, 7)}`}
+                    : ['intent.md', 'spec.md', 'plan.md'].includes(activeDoc.filename.toLowerCase())
+                      ? `待批准 · ${activeDoc.sha256.slice(0, 7)}`
+                      : `探索文档 · ${activeDoc.sha256.slice(0, 7)}`}
               </span>
             )}
           </div>

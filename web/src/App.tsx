@@ -5,13 +5,16 @@ import { ConversationStream } from './components/ConversationStream.tsx'
 import { DiffPanel } from './components/DiffPanel.tsx'
 import { DocumentsPanel } from './components/DocumentsPanel.tsx'
 import {
+  AddProjectModal,
   CommandPaletteModal,
   ConflictModal,
   GrantModal,
+  RemoveProjectModal,
   SpawnTicketsModal,
 } from './components/Modals.tsx'
 import { Sidebar } from './components/Sidebar.tsx'
 import { Topbar } from './components/Topbar.tsx'
+import { TraceModal } from './components/TraceModal.tsx'
 import { type UseWorkbenchStoreOptions, useWorkbenchStore } from './state/useWorkbenchStore.ts'
 import { loadAllRepoReviewDraftCounts } from './utils/storage.ts'
 
@@ -70,6 +73,9 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
         if (store.grantModal.open) store.closeGrantModal()
         if (store.conflictModal.open) store.closeConflictModal()
         if (store.spawnModal.open && !store.spawnModal.submitting) store.closeSpawnModal()
+        if (store.addProjectModal.open && !store.addProjectModal.submitting) store.closeAddProjectModal()
+        if (store.removeProjectModal.open && !store.removeProjectModal.submitting) store.closeRemoveProjectModal()
+        if (store.traceModal.open) store.closeTraceModal()
       }
     }
     window.addEventListener('keydown', onKeyDown)
@@ -162,6 +168,7 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
         onToggleSidebar={handleToggleSidebar}
         onToggleInspector={handleToggleInspector}
         onToggleTheme={store.toggleTheme}
+        onOpenTrace={() => void store.openTraceModal()}
         onOpenCmd={() => store.setCmdOpen(true)}
         onOpenGrant={() => void store.openGrantFlow()}
       />
@@ -180,10 +187,16 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
           faults={faults}
           configWarnings={store.configWarnings}
           configWarningsOpen={store.configWarningsOpen}
+          canManageBindings={store.canManageBindings}
+          manageDisabledReason={store.manageDisabledReason}
           reviewDraftCounts={reviewDraftCounts}
           onSelectRepo={(rk) => void store.selectRepo(rk)}
+          onAddProject={() => void store.openAddProjectModal()}
+          onRemoveProject={store.openRemoveProjectModal}
           onSelectInitiative={(id) => store.selectInitiative(id, true)}
           onSelectTicket={(tid) => store.selectTicket(tid, true)}
+          canClearFaults={Boolean(store.activeRepo && !store.activeRepo.legacy)}
+          onClearFault={(owner) => void store.clearFault(owner)}
           onToggleConfigWarnings={() => store.setConfigWarningsOpen((prev) => !prev)}
         />
 
@@ -201,8 +214,12 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
             )}
             activationSteps={store.activationSteps}
             onActivateRepo={(rk) => void store.activateRepo(rk)}
+            onAddProject={() => void store.openAddProjectModal()}
+            canManageBindings={store.canManageBindings}
+            manageDisabledReason={store.manageDisabledReason}
             onOpenTicketArtifact={(tid) => store.selectTicket(tid, true)}
             onOpenInitiativeArtifact={(id) => store.selectInitiative(id, true)}
+            onOpenMessageTrace={(traceId) => void store.openTraceModal(traceId)}
             onPauseTicket={(tid) => void store.pauseTicket(tid)}
             onStartDirected={store.startDirectedReply}
           />
@@ -346,16 +363,48 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
         onConfirm={(tasks) => void store.confirmSpawnTickets(tasks)}
       />
 
+      <AddProjectModal
+        modal={store.addProjectModal}
+        onClose={store.closeAddProjectModal}
+        onPickDir={store.pickProjectDirectory}
+        onProbeDir={store.probeProjectDir}
+        onSubmit={(payload, activateNow) => void store.submitAddProject(payload, activateNow)}
+      />
+
+      <RemoveProjectModal
+        modal={store.removeProjectModal}
+        onClose={store.closeRemoveProjectModal}
+        onConfirm={() => void store.confirmRemoveProject()}
+      />
+
+      <TraceModal
+        modal={store.traceModal}
+        onClose={store.closeTraceModal}
+        onRefresh={store.refreshTraces}
+        onSelectTrace={store.selectTrace}
+        onOpenInitiative={(id) => store.selectInitiative(id, true)}
+        onOpenTicket={(tid) => store.selectTicket(tid, true)}
+      />
+
       <CommandPaletteModal
         open={store.cmdOpen}
         repos={store.repos}
+        activeRepoKey={store.activeRepoKey}
+        canManageBindings={store.canManageBindings}
         canUseInitiatives={store.canUseInitiatives}
         onClose={() => store.setCmdOpen(false)}
         onSelectRepo={(rk) => void store.selectRepo(rk)}
+        onAddProject={() => void store.openAddProjectModal()}
+        onRemoveProject={store.openRemoveProjectModal}
         onSwitchTab={(tab) => {
           store.setActiveTab(tab)
           store.setInspectorOpen(true)
         }}
+        onOpenTrace={
+          store.activeRepo && !store.activeRepo.legacy && store.activeRepo.state !== 'stopped'
+            ? () => void store.openTraceModal()
+            : undefined
+        }
         onToggleTheme={store.toggleTheme}
         onOpenGrant={() => void store.openGrantFlow()}
       />

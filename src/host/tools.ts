@@ -245,11 +245,17 @@ export class RoleHandlers {
     if (kind === 'reply') return this.domain.replyDirect(requested, evalId, text(args, 'replyText'), reason)
     if (kind === 'initiative') {
       if (!this.hooks.routeInitiative) throw new Error('Initiative routing unavailable')
+      const optText = (key: string) => {
+        const v = args[key]
+        if (v === undefined || v === null) return undefined
+        if (typeof v === 'string' && !v.trim()) return undefined
+        return text(args, key)
+      }
       const mode = text(args, 'mode')
       if (mode !== 'create' && mode !== 'continue') throw new Error('Initiative route mode must be create or continue')
-      const title = args.title === undefined ? undefined : text(args, 'title')
-      const slug = args.slug === undefined ? undefined : text(args, 'slug')
-      const initiativeId = args.initiativeId === undefined ? undefined : text(args, 'initiativeId')
+      const title = optText('title')
+      const slug = optText('slug')
+      const initiativeId = optText('initiativeId')
       if (mode === 'continue' && !initiativeId && !slug) throw new Error('Initiative continuation requires initiativeId')
       return this.hooks.routeInitiative(requested, evalId, { mode, reason, title, slug, initiativeId })
     }

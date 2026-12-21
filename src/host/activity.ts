@@ -28,6 +28,7 @@ export interface ActivityInput {
 
 export interface ActivitySummary {
   seq: number
+  replacesSeq?: number
   instanceId: string
   owner: string
   kind: ActivityKind
@@ -94,6 +95,7 @@ export function sanitizeDetail(text: string, secrets: readonly string[] = []): s
 function toSummary(entry: ActivityEntry): ActivitySummary {
   return {
     seq: entry.seq,
+    ...(entry.replacesSeq !== undefined ? { replacesSeq: entry.replacesSeq } : {}),
     instanceId: entry.instanceId,
     owner: entry.owner,
     kind: entry.kind,
@@ -179,9 +181,11 @@ export class ActivityFeed implements ReadOnlyActivityFeed {
       input.status !== 'started'
 
     if (canMerge) {
-      this.seqIndex.delete(candidate.seq)
+      const previousSeq = candidate.seq
+      this.seqIndex.delete(previousSeq)
       const seq = ++this.nextSeq
       candidate.seq = seq
+      candidate.replacesSeq = previousSeq
       candidate.kind = input.kind
       candidate.status = input.status
       if (input.summaryMode !== 'keep-existing') {

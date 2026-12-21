@@ -41,6 +41,7 @@ import {
 } from './initiative-fs.ts'
 import { ActivityFeed, sanitizeSummary } from './activity.ts'
 import type { ActivityInput, ReadOnlyActivityFeed } from './activity.ts'
+import { TraceRecorder } from './trace.ts'
 import { ChangesInspector } from './changes.ts'
 import { ReviewHost } from './review.ts'
 import { GitHub } from './github.ts'
@@ -71,6 +72,7 @@ type Live = { session: CodexSession; environment?: Environment; workspace?: Work
 const MAIN = 'main'
 const INITIATIVE_OWNER_PREFIX = 'initiative:'
 const MAX_DESIGN_CONCURRENCY = 2
+const APPROVAL_GATE_DOCS = new Set(['intent.md', 'spec.md', 'plan.md'])
 function initiativeOwner(id: string) {
   return INITIATIVE_OWNER_PREFIX + id
 }
@@ -140,6 +142,7 @@ export class Host {
   private changes: ChangesInspector
   private review: ReviewHost
   private initiatives: InitiativeStore
+  private traces: TraceRecorder
   constructor(config: Config, dir: string) {
     this.config = config
     this.dir = dir
@@ -165,6 +168,13 @@ export class Host {
     })
     this.activityFeed = new ActivityFeed({ secrets })
     this.initiatives = new InitiativeStore(db)
+    this.traces = new TraceRecorder({
+      domain: this.domain,
+      config: this.config,
+      initiatives: this.initiatives,
+      supervision: this.supervision,
+      secrets,
+    })
     this.chat = new ChatHost(this.domain, this.supervision, config)
     this.changes = new ChangesInspector(this.domain, dir, secrets)
     this.review = new ReviewHost(this.domain, this.supervision, config, this.changes, (input) =>
@@ -272,8 +282,20 @@ export class Host {
     if (init.stage === 'archived') return false
     if (init.stage === 'awaiting_approval') return true
     return docs.some(
-      (doc) => this.initiatives.docApprovalStatus(init.id, doc.filename, doc.sha256).status !== 'valid',
+      (doc) =>
+        APPROVAL_GATE_DOCS.has(doc.filename.toLowerCase()) &&
+        this.initiatives.docApprovalStatus(init.id, doc.filename, doc.sha256).status !== 'valid',
     )
+  }
+  private runningInitiativeIds(): Set<string> {
+    const rows = this.db
+      .prepare(
+        "SELECT DISTINCT initiativeId FROM host_initiative_turns WHERE state IN ('queued', 'prepared', 'active')",
+      )
+      .all()
+    const running = new Set<string>(this.designLaunching)
+    for (const r of rows) running.add(String(r.initiativeId))
+    return running
   }
   private secretsList(): string[] {
     return [process.env[this.config.modelKeyEnv] ?? ''].filter(Boolean)
@@ -320,6 +342,9 @@ export class Host {
     const messageId = key('init-reply', ctx.threadId, ctx.turnId, ctx.callId)
     const redactedText = redact(text, this.secretsList())
     this.db.prepare("INSERT OR IGNORE INTO host_messages VALUES(?,?,NULL,'reply')").run(messageId, redactedText)
+    this.db
+      .prepare('INSERT OR IGNORE INTO host_message_initiatives VALUES(?,?)')
+      .run(messageId, initiativeId)
     this.recordActivity({
       owner: initiativeOwner(initiativeId),
       kind: 'message',
@@ -413,6 +438,9 @@ export class Host {
           ? `已开启探索主题「${initiative.title}」(${initiative.slug})。`
           : `已继续探索主题「${initiative.title}」(${initiative.slug})。`
       this.db.prepare("INSERT OR IGNORE INTO host_messages VALUES(?,?,NULL,'notice')").run(noticeId, notice)
+      this.db
+        .prepare('INSERT OR IGNORE INTO host_message_initiatives VALUES(?,?)')
+        .run(noticeId, initiative.id)
       this.recordActivity({
         owner: initiativeOwner(initiative.id),
         kind: 'lifecycle',
@@ -542,17 +570,23 @@ export class Host {
         arr.push(link.ticketId)
         ticketIdsByInit.set(link.initiativeId, arr)
       }
+      const runningIds = this.runningInitiativeIds()
       const activeInitiatives: WorkbenchInitiativeSummary[] = allInitiatives
         .filter((i) => i.stage !== 'archived')
-        .map((i) => ({
-          id: i.id,
-          title: i.title,
-          slug: i.slug,
-          stage: i.stage,
-          pendingApproval: this.isInitiativePendingApproval(i, secrets),
-          ticketIds: ticketIdsByInit.get(i.id) ?? [],
-          updatedAt: i.updatedAt,
-        }))
+        .map((i) => {
+          const docs = this.safeListInitiativeDocs(i.slug, secrets)
+          return {
+            id: i.id,
+            title: i.title,
+            slug: i.slug,
+            stage: i.stage,
+            docCount: docs.length,
+            running: runningIds.has(i.id),
+            pendingApproval: this.isInitiativePendingApproval(i, secrets, docs),
+            ticketIds: ticketIdsByInit.get(i.id) ?? [],
+            updatedAt: i.updatedAt,
+          }
+        })
       return this.chat.workbenchView({
         instanceId: this.activity.instanceId,
         latestActivitySeq: this.activity.latestSeq(),
@@ -568,6 +602,7 @@ export class Host {
     if (action === 'initiatives-list') {
       if (b.repo !== undefined && b.repo !== this.config.repository) throw Error('Repository mismatch')
       const secrets = this.secretsList()
+      const runningIds = this.runningInitiativeIds()
       const items = this.initiatives.list({ includeArchived: true }).map((init) => {
         const docs = this.safeListInitiativeDocs(init.slug, secrets)
         const links = this.initiatives.listTickets(init.id)
@@ -582,6 +617,7 @@ export class Host {
           updatedAt: init.updatedAt,
           archivedAt: init.archivedAt,
           docCount: docs.length,
+          running: runningIds.has(init.id),
           pendingApproval: this.isInitiativePendingApproval(init, secrets, docs),
           ticketCount: links.length,
           ticketIds: links.map((l) => l.ticketId),
@@ -648,6 +684,7 @@ export class Host {
         state: turn.state,
         attempt: turn.attempt,
       }))
+      const runningIds = this.runningInitiativeIds()
       return {
         repo: this.config.repository,
         initiative: {
@@ -658,6 +695,7 @@ export class Host {
           model: init.model,
           requestedModel: init.requestedModel,
           hasSession: Boolean(init.threadId),
+          running: runningIds.has(init.id),
           createdAt: init.createdAt,
           updatedAt: init.updatedAt,
           archivedAt: init.archivedAt,
@@ -701,6 +739,9 @@ export class Host {
         this.db
           .prepare("INSERT OR IGNORE INTO host_messages VALUES(?,?,NULL,'user')")
           .run(hostMessageId, redactedText)
+        this.db
+          .prepare('INSERT OR IGNORE INTO host_message_initiatives VALUES(?,?)')
+          .run(hostMessageId, freshInit.id)
         const turnQueueId = key('init-msg-turn', freshInit.id, msgId)
         if (!this.initiatives.getTurn(turnQueueId)) {
           this.initiatives.enqueueTurn({
@@ -1041,6 +1082,25 @@ export class Host {
         assignmentId: updated.assignments.at(-1)?.id ?? null,
         status: this.supervision.isPaused(ticketId) ? 'paused' : 'queued',
       }
+    }
+    if (action === 'clear-fault') {
+      if (b.repo !== undefined && b.repo !== this.config.repository) throw Error('Repository mismatch')
+      const owner = typeof b.owner === 'string' ? b.owner.trim() : ''
+      if (!owner) throw Error('Fault owner is required')
+      this.clear(owner)
+      return { ok: true, owner, cleared: true }
+    }
+    if (action === 'debug-traces') {
+      if (b.repo !== undefined && b.repo !== this.config.repository) throw Error('Repository mismatch')
+      const limit = b.limit === undefined ? 50 : Number(b.limit)
+      if (!Number.isSafeInteger(limit) || limit <= 0) throw Error('Invalid trace limit')
+      return this.traces.listTraces(limit)
+    }
+    if (action === 'debug-trace') {
+      if (b.repo !== undefined && b.repo !== this.config.repository) throw Error('Repository mismatch')
+      const traceId = typeof b.id === 'string' ? b.id.trim() : ''
+      if (!traceId) throw Error('Trace identifier is required')
+      return this.traces.getTrace(traceId)
     }
     if (action === 'grant-check') {
       if (b.repo !== undefined && b.repo !== this.config.repository) throw Error('Repository mismatch')
@@ -1444,13 +1504,58 @@ export class Host {
         initiativeId,
         onReplay: (c, a) => this.tools.replay(c, a),
         onTool: async (c, a) => {
+          const startedAt = Date.now()
+          const currentInit = this.initiatives.get(initiativeId)
+          const turnRow = this.initiatives.getTurn(c.assignmentId)
+          const activeModel = session?.model ?? currentInit?.model ?? model ?? null
           try {
-            return await this.tools.call(c, a)
+            const res = await this.tools.call(c, a)
+            this.traces.recordCompletedSpan({
+              owner,
+              role: 'design',
+              component: 'Design',
+              kind: 'tool',
+              name: c.tool,
+              triggerId: turnRow?.triggerId ?? null,
+              initiativeId,
+              assignmentId: c.assignmentId,
+              sessionRef: c.threadId,
+              runRef: c.turnId,
+              provider: cfg.provider,
+              model: activeModel,
+              status: 'completed',
+              startedAt,
+              endedAt: Date.now(),
+              request: a,
+              response: res,
+            })
+            return res
           } catch (e) {
             this.fault(owner, e)
+            const reason = this.db.prepare('SELECT message FROM host_faults WHERE owner=?').get(owner)?.message
+            this.traces.recordCompletedSpan({
+              owner,
+              role: 'design',
+              component: 'Design',
+              kind: 'tool',
+              name: c.tool,
+              triggerId: turnRow?.triggerId ?? null,
+              initiativeId,
+              assignmentId: c.assignmentId,
+              sessionRef: c.threadId,
+              runRef: c.turnId,
+              provider: cfg.provider,
+              model: activeModel,
+              status: 'failed',
+              startedAt,
+              endedAt: Date.now(),
+              request: a,
+              response: { accepted: false, reason },
+              error: asError(e),
+            })
             return {
               accepted: false,
-              reason: this.db.prepare('SELECT message FROM host_faults WHERE owner=?').get(owner)?.message,
+              reason,
             }
           }
         },
@@ -1611,13 +1716,65 @@ export class Host {
         ticketId: main ? undefined : owner,
         onReplay: (c, a) => this.tools.replay(c, a),
         onTool: async (c, a) => {
+          const startedAt = Date.now()
+          const role = main ? 'main' : 'worker'
+          const component = main ? 'Main' : 'Worker'
+          const activeModel = session?.model ?? this.binding(owner)?.model ?? model ?? null
+          const resolvedTriggerId = main
+            ? (this.domain.store.threads
+                .active()
+                .find((t) => t.evaluating?.id === c.assignmentId)
+                ?.evaluating?.triggerIds[0] ?? null)
+            : (this.domain.store.tickets.get(owner)?.origin.triggerId ?? null)
           try {
-            return await this.tools.call(c, a)
+            const res = await this.tools.call(c, a)
+            if (main) this.clear(owner)
+            this.traces.recordCompletedSpan({
+              owner,
+              role,
+              component,
+              kind: 'tool',
+              name: c.tool,
+              triggerId: resolvedTriggerId,
+              ticketId: main ? null : owner,
+              assignmentId: c.assignmentId,
+              sessionRef: c.threadId,
+              runRef: c.turnId,
+              provider: cfg.provider,
+              model: activeModel,
+              status: 'completed',
+              startedAt,
+              endedAt: Date.now(),
+              request: a,
+              response: res,
+            })
+            return res
           } catch (e) {
             this.fault(owner, e)
+            const reason = this.db.prepare('SELECT message FROM host_faults WHERE owner=?').get(owner)?.message
+            this.traces.recordCompletedSpan({
+              owner,
+              role,
+              component,
+              kind: 'tool',
+              name: c.tool,
+              triggerId: resolvedTriggerId,
+              ticketId: main ? null : owner,
+              assignmentId: c.assignmentId,
+              sessionRef: c.threadId,
+              runRef: c.turnId,
+              provider: cfg.provider,
+              model: activeModel,
+              status: 'failed',
+              startedAt,
+              endedAt: Date.now(),
+              request: a,
+              response: { accepted: false, reason },
+              error: asError(e),
+            })
             return {
               accepted: false,
-              reason: this.db.prepare('SELECT message FROM host_faults WHERE owner=?').get(owner)?.message,
+              reason,
             }
           }
         },
@@ -1904,6 +2061,7 @@ export class Host {
           turnId: e.turnId,
           total: e.totalTokens,
         })
+        this.traces.recordTurnUsage(owner, e.turnId, e.totalTokens)
         this.recordActivity({
           owner,
           kind: 'lifecycle',
@@ -1919,6 +2077,7 @@ export class Host {
           .get(e.assignmentId, initiativeId) as unknown as InitiativeTurn | undefined
         if (!r) throw Error('Design turn started without a persisted dispatch')
         this.initiatives.updateTurn(r.id, { state: 'active', turn: e.turnId })
+        this.traces.bindTurnRun(r.id, owner, e.threadId, e.turnId, init.model)
         this.recordActivity({
           owner,
           kind: 'lifecycle',
@@ -1934,6 +2093,10 @@ export class Host {
         this.domain.store.atomic(() => {
           this.initiatives.updateTurn(r.id, { state: e.status })
           if (e.status === 'failed') this.failedInitiativeAttempt(r, e.errorCode ?? 'Model turn failed')
+        })
+        this.traces.finishTurnByRun(owner, e.turnId, {
+          status: e.status === 'completed' ? 'completed' : e.status === 'interrupted' ? 'interrupted' : 'failed',
+          error: e.errorCode ?? null,
         })
         this.recordActivity({
           owner,
@@ -1967,6 +2130,7 @@ export class Host {
         turnId: e.turnId,
         total: e.totalTokens,
       })
+      this.traces.recordTurnUsage(owner, e.turnId, e.totalTokens)
       this.recordActivity({
         owner,
         kind: 'lifecycle',
@@ -1993,6 +2157,7 @@ export class Host {
           this.domain.engine.inputsRead(owner, ids)
         }
       })
+      this.traces.bindTurnRun(r.assignment, owner, e.threadId, e.turnId, this.binding(owner)?.model ?? null)
       this.recordActivity({
         owner,
         kind: 'lifecycle',
@@ -2012,6 +2177,10 @@ export class Host {
           this.domain.engine.turnEnded(owner, e.assignmentId)
         }
         if (e.status === 'failed') this.failedAttempt(r, e.errorCode ?? 'Model turn failed')
+      })
+      this.traces.finishTurnByRun(owner, e.turnId, {
+        status: e.status === 'completed' ? 'completed' : e.status === 'interrupted' ? 'interrupted' : 'failed',
+        error: e.errorCode ?? null,
       })
       this.recordActivity({
         owner,
@@ -2086,6 +2255,38 @@ export class Host {
   private async run(r: Call, live: Live) {
     if (this.stop || (r.owner !== MAIN && this.supervision.isPaused(r.owner))) return
     this.db.prepare("UPDATE host_turns SET state='prepared',turn=NULL WHERE id=?").run(r.id)
+    const binding = this.binding(r.owner)
+    const primaryTriggerId =
+      r.owner === MAIN
+        ? (this.domain.store.threads
+            .active()
+            .find((t) => t.evaluating?.id === r.assignment)
+            ?.evaluating?.triggerIds[0] ?? null)
+        : (this.domain.store.tickets.get(r.owner)?.origin.triggerId ?? null)
+    let parsedPrompt: unknown = r.text
+    try {
+      const jsonStart = r.text.indexOf('{')
+      if (jsonStart >= 0) parsedPrompt = JSON.parse(r.text.slice(jsonStart))
+    } catch {
+      /* keep raw text */
+    }
+    this.traces.startSpan({
+      id: `turn:${r.id}:${r.attempt}`,
+      owner: r.owner,
+      role: r.owner === MAIN ? 'main' : 'worker',
+      component: r.owner === MAIN ? 'Main' : 'Worker',
+      kind: 'turn',
+      name: r.owner === MAIN ? 'main.route' : 'worker.execute',
+      triggerId: primaryTriggerId,
+      ticketId: r.owner === MAIN ? null : r.owner,
+      assignmentId: r.assignment,
+      sessionRef: binding?.thread ?? live.session.threadId ?? null,
+      provider: this.config.provider,
+      model: live.session.model ?? binding?.model ?? null,
+      requestedModel: binding?.requestedModel ?? null,
+      status: 'running',
+      request: parsedPrompt,
+    })
     try {
       await live.session.startTurn({
         assignmentId: r.assignment,
@@ -2120,6 +2321,10 @@ export class Host {
       this.domain.store.atomic(() => {
         if (r.owner !== MAIN) this.supervision.release(r.owner, r.assignment)
         this.failedAttempt(r, reason)
+      })
+      this.traces.finishTurnByAssignment(r.owner, r.assignment, {
+        status: 'failed',
+        error: reason,
       })
     }
   }
@@ -2338,6 +2543,29 @@ export class Host {
       })
       this.initiatives.updateTurn(turn.id, { state: 'prepared', turn: null })
       this.clear(owner)
+      const freshInit = this.initiatives.get(turn.initiativeId) ?? init
+      this.traces.startSpan({
+        id: `design-turn:${turn.id}:${turn.attempt}`,
+        owner,
+        role: 'design',
+        component: 'Design',
+        kind: 'turn',
+        name: 'design.explore',
+        triggerId: turn.triggerId ?? null,
+        initiativeId: turn.initiativeId,
+        assignmentId: turn.id,
+        sessionRef: freshInit.threadId ?? live.session.threadId ?? null,
+        provider: this.config.provider,
+        model: live.session.model ?? freshInit.model ?? null,
+        requestedModel: freshInit.requestedModel ?? null,
+        status: 'running',
+        request: {
+          initiative: { id: init.id, title: init.title, slug: init.slug, stage: init.stage },
+          controlledDocDir: `docs/initiatives/${init.slug}/`,
+          existingDocs: docs,
+          message: turn.text,
+        },
+      })
       try {
         await live.session.startTurn({
           assignmentId: turn.id,
@@ -2359,6 +2587,10 @@ export class Host {
               ? 'serverOverloaded'
               : asError(e)
         this.failedInitiativeAttempt(turn, reason)
+        this.traces.finishTurnByAssignment(owner, turn.id, {
+          status: 'failed',
+          error: reason,
+        })
       }
     } catch (e) {
       this.fault(owner, e)

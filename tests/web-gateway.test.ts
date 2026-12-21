@@ -200,13 +200,8 @@ test('Web Gateway enforces Host, Origin, single-use token, Cookie+CSRF, CSP, and
 
 test('Multi-repo pool starts defaultSelected, attaches running, keeps idle stopped, isolates failures, and delivers SSE <1s', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'orch-gw-pool-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
   const prevState = process.env.ORCH_STATE_ROOT
   process.env.ORCH_STATE_ROOT = join(root, 'state')
-  t.after(() => {
-    if (prevState === undefined) delete process.env.ORCH_STATE_ROOT
-    else process.env.ORCH_STATE_ROOT = prevState
-  })
 
   const cfgDir = join(root, 'cfg')
   mkdirSync(cfgDir, { recursive: true, mode: 0o700 })
@@ -243,6 +238,9 @@ test('Multi-repo pool starts defaultSelected, attaches running, keeps idle stopp
         }).catch(() => {})
       }
     }
+    if (prevState === undefined) delete process.env.ORCH_STATE_ROOT
+    else process.env.ORCH_STATE_ROOT = prevState
+    rmSync(root, { recursive: true, force: true })
   }
   t.after(stopAllDaemons)
 

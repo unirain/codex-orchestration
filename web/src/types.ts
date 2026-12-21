@@ -37,6 +37,86 @@ export interface ConfigWarning {
 export interface ReposDiscoveryResponse {
   repos: RepoSummary[]
   configWarnings: ConfigWarning[]
+  canManageBindings?: boolean
+  manageDisabledReason?: string
+}
+
+export interface EnvHint {
+  name: string
+  provider: 'deepseek' | 'openai'
+  configured: boolean
+}
+
+export interface ProjectDefaults {
+  canManageBindings: boolean
+  manageDisabledReason?: string
+  writableDir?: string
+  actor: string
+  image: string
+  codex: string
+  provider: 'deepseek' | 'openai'
+  modelKeyEnv: string
+  gh: string
+  envHints: EnvHint[]
+  pickerSupported: boolean
+}
+
+export interface ProjectProbeResult {
+  valid: boolean
+  error?: string
+  repoDir?: string
+  isGitRepo?: boolean
+  currentBranch?: string | null
+  suggestedRepository?: string
+  suggestedPrepareKind?: 'git' | 'empty'
+  alreadyBound?: boolean
+}
+
+export interface ProjectProbeResponse {
+  defaults: ProjectDefaults
+  probe?: ProjectProbeResult
+}
+
+export interface PickDirectoryResult {
+  supported: boolean
+  cancelled: boolean
+  path: string | null
+  error?: string
+}
+
+export interface AddRepoPayload {
+  repository: string
+  repoDir: string
+  actor: string
+  image: string
+  codex: string
+  provider: 'deepseek' | 'openai'
+  modelKeyEnv: string
+  prepare?: { kind: 'git'; baseBranch?: string } | { kind: 'empty' } | { kind: 'command'; command: string }
+  allow?: string[]
+  mainModel?: string
+  workerModel?: string
+  designModel?: string
+  github?: {
+    repo: string
+    account: string
+    gh: string
+    configDir: string
+  }
+}
+
+export interface AddRepoResponse {
+  repo: RepoSummary
+  repos: RepoSummary[]
+  configWarnings: ConfigWarning[]
+  canManageBindings?: boolean
+}
+
+export interface RemoveRepoResponse {
+  removed: string
+  repos: RepoSummary[]
+  configWarnings: ConfigWarning[]
+  canManageBindings?: boolean
 }
 
 export interface AuthExchangeResponse {
@@ -126,6 +206,8 @@ export interface ActiveInitiativeSummary {
   title: string
   slug: string
   stage: InitiativeStageName | string
+  docCount?: number
+  running?: boolean
   pendingApproval: boolean
   ticketIds: string[]
   updatedAt: number
@@ -167,6 +249,7 @@ export interface InitiativeListItem {
   updatedAt: number
   archivedAt: number | null
   docCount: number
+  running?: boolean
   pendingApproval: boolean
   ticketCount: number
   ticketIds: string[]
@@ -232,6 +315,7 @@ export interface InitiativeDetailInfo {
   model?: string | null
   requestedModel?: string | null
   hasSession?: boolean
+  running?: boolean
   createdAt: number
   updatedAt: number
   archivedAt: number | null
@@ -336,6 +420,7 @@ export interface ChatEvent {
 
 export interface ActivitySummary {
   seq: number
+  replacesSeq?: number
   instanceId: string
   owner: string
   kind: string
@@ -508,4 +593,109 @@ export interface SSEInitiativeUpdatePayload {
   repoKey: string
   repository: string
   initiatives: ActiveInitiativeSummary[]
+}
+
+export type DebugTraceStatus = 'queued' | 'running' | 'completed' | 'failed' | 'interrupted'
+
+export interface DebugTraceModelSummary {
+  component: string
+  role: string
+  provider: string
+  model: string
+}
+
+export interface DebugTraceSummary {
+  id: string
+  chatMessageId?: string | null
+  source: 'chat' | 'initiative_followup' | 'answer'
+  question: string
+  createdAt: number
+  status: DebugTraceStatus
+  durationMs: number | null
+  routeKind: string | null
+  routeReason: string | null
+  initiative: { id: string; title: string; slug: string; stage: string } | null
+  ticketIds: string[]
+  components: string[]
+  models: DebugTraceModelSummary[]
+  toolCounts: Record<string, number>
+  totalToolCalls: number
+  totalTokens: number
+  errorCount: number
+  hasRecordedSpans: boolean
+}
+
+export interface DebugTracesListResponse {
+  repo: string
+  provider: string
+  traces: DebugTraceSummary[]
+}
+
+export interface DebugTraceToolSpan {
+  id: string
+  seq: number
+  component: string
+  role: string
+  tool: string
+  provider: string | null
+  model: string | null
+  status: DebugTraceStatus
+  startedAt: number
+  endedAt: number | null
+  durationMs: number | null
+  request: unknown
+  requestTruncated: boolean
+  response: unknown
+  responseTruncated: boolean
+  error: string | null
+  inferred: boolean
+}
+
+export interface DebugTraceTurnGroup {
+  id: string
+  seq: number
+  component: string
+  role: string
+  owner: string
+  name: string
+  provider: string | null
+  model: string | null
+  requestedModel: string | null
+  status: DebugTraceStatus
+  startedAt: number | null
+  endedAt: number | null
+  durationMs: number | null
+  tokens: number | null
+  assignmentId: string | null
+  initiativeId: string | null
+  ticketId: string | null
+  request: unknown
+  requestTruncated: boolean
+  error: string | null
+  inferred: boolean
+  tools: DebugTraceToolSpan[]
+}
+
+export interface DebugTraceDetail {
+  repo: string
+  summary: DebugTraceSummary
+  decision: {
+    id: string
+    evalId: string | null
+    kind: string
+    reason: string | null
+    ticketId: string | null
+    at: string
+  } | null
+  turns: DebugTraceTurnGroup[]
+  outputs: Array<{
+    id: string
+    seq: number
+    kind: string
+    text: string
+    ticket?: string | null
+    initiative?: string | null
+  }>
+  tests: TicketTestRun[]
+  faults: WorkbenchFault[]
 }
