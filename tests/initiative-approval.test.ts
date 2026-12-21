@@ -379,4 +379,27 @@ test('Exploration-only docs do not trigger pendingApproval, running reflects act
   assert.equal(cleared.cleared, true)
   wbFault = await host.command('workbench-view', { repo: 'org/phase-b-approval' })
   assert.equal(wbFault.faults.length, 0)
+
+  // Benign read-only INVALID_PATH mistakes (e.g. listFiles on a file) must NOT poison host_faults,
+  // while genuine security violations (SENSITIVE_PATH) MUST still record a fault.
+  ;(host as any).onDesignViolation(init.id, {
+    code: 'INVALID_PATH',
+    operation: 'listFiles',
+    target: 'tests/core-engine.spec.ts',
+    reason: 'subPath is not a directory',
+    timestamp: new Date().toISOString(),
+  })
+  wbFault = await host.command('workbench-view', { repo: 'org/phase-b-approval' })
+  assert.equal(wbFault.faults.length, 0)
+
+  ;(host as any).onDesignViolation(init.id, {
+    code: 'SENSITIVE_PATH',
+    operation: 'readFile',
+    target: '.env',
+    reason: 'Access to sensitive paths is prohibited',
+    timestamp: new Date().toISOString(),
+  })
+  wbFault = await host.command('workbench-view', { repo: 'org/phase-b-approval' })
+  assert.equal(wbFault.faults.length, 1)
+  assert.ok(wbFault.faults[0].message.includes('SENSITIVE_PATH'))
 })

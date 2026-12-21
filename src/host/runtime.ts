@@ -360,6 +360,16 @@ export class Host {
   }
   private onDesignViolation(initiativeId: string, violation: InitiativeFsViolation) {
     const owner = initiativeOwner(initiativeId)
+    if (violation.code === 'INVALID_PATH' && violation.operation !== 'writeDoc') {
+      this.recordActivity({
+        owner,
+        kind: 'tool',
+        status: 'info',
+        summary: `Skipped invalid ${violation.operation} target: ${violation.reason}`,
+        detail: `${violation.code}: ${violation.reason}\ntarget: ${violation.target}`,
+      })
+      return
+    }
     const msg = sanitizeSummary(
       `${violation.code} (${violation.operation}): ${violation.reason} [${violation.target}]`,
       this.secretsList(),

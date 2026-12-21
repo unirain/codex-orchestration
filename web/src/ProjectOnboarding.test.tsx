@@ -567,4 +567,53 @@ describe('Local Web Workbench — Project Onboarding & Binding Management', () =
     fireEvent.click(screen.getByTestId('trace-panel-back'))
     await screen.findByTestId('trace-panel-item-q-trace-1')
   })
+
+  it('matches assistant reply metrics via preceding user chatMessageId when daemon omits traceId/outputMessageIds', async () => {
+    const state = createDefaultFixtureState()
+    state.chatEvents['org__demo'] = [
+      { seq: 1, id: 'q-legacy-1', kind: 'user', text: '梳理下工程' },
+      { seq: 2, id: 'n-legacy-1', kind: 'notice', initiative: 'init-1', text: '已开启探索主题' },
+      { seq: 3, id: 'r-legacy-1', kind: 'reply', initiative: 'init-1', text: '已完成工程梳理。' },
+    ]
+    state.debugTraces = {
+      org__demo: [
+        {
+          repo: 'org/demo',
+          summary: {
+            id: 'q-legacy-1',
+            chatMessageId: 'q-legacy-1',
+            source: 'chat',
+            question: '梳理下工程',
+            createdAt: 1797830000000,
+            status: 'completed',
+            durationMs: 34200,
+            routeKind: 'initiative',
+            routeReason: null,
+            initiative: { id: 'init-1', title: '梳理工程结构与架构', slug: 'project-overview', stage: 'discovery' },
+            ticketIds: [],
+            components: ['Engine', 'Main', 'Design'],
+            models: [{ component: 'Design', role: 'design', provider: 'deepseek', model: 'deepseek-flash' }],
+            toolCounts: { initiative_read_file: 49 },
+            totalToolCalls: 49,
+            totalTokens: 28500,
+            errorCount: 0,
+            hasRecordedSpans: true,
+          },
+          decision: null,
+          turns: [],
+          outputs: [],
+          tests: [],
+          faults: [],
+        },
+      ],
+    }
+
+    const harness = createContractHarness(state)
+    render(<App storeOptions={{ apiClient: harness.apiClient, eventSourceFactory: harness.eventSourceFactory, batchWindowMs: 5 }} />)
+
+    const bar = await screen.findByTestId('reply-metrics-r-legacy-1')
+    expect(bar).toHaveTextContent('34.2s')
+    expect(bar).toHaveTextContent('28.5k tokens')
+    expect(bar).toHaveTextContent('49 tools')
+  })
 })

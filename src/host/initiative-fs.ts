@@ -576,18 +576,36 @@ export function search(
   const needle = caseSensitive ? query : query.toLowerCase()
   const secrets = options.secrets ?? []
 
-  const listed = listFiles(repoDir, {
-    subPath: options.subPath,
-    limit: MAX_LIST_FILES_LIMIT,
-    secrets: options.secrets,
-    onViolation: options.onViolation,
-  })
+  let candidateFiles: string[]
+  if (options.subPath !== undefined && options.subPath !== '' && options.subPath !== '.') {
+    const segments = parseRelativeSegments(options.subPath, 'search', options, false)
+    const realSub = walkAndVerifySegments(realRepoDir, segments, options.subPath, 'search', options)
+    const subStat = lstatSync(realSub)
+    if (subStat.isFile()) {
+      candidateFiles = [segments.join('/')]
+    } else if (subStat.isDirectory()) {
+      candidateFiles = listFiles(repoDir, {
+        subPath: options.subPath,
+        limit: MAX_LIST_FILES_LIMIT,
+        secrets: options.secrets,
+        onViolation: options.onViolation,
+      }).files
+    } else {
+      failSecurity(options, 'INVALID_PATH', 'search', options.subPath, 'subPath is neither a file nor a directory')
+    }
+  } else {
+    candidateFiles = listFiles(repoDir, {
+      limit: MAX_LIST_FILES_LIMIT,
+      secrets: options.secrets,
+      onViolation: options.onViolation,
+    }).files
+  }
 
   const matches: SearchMatch[] = []
   let totalBytes = 0
   let truncated = false
 
-  for (const relPath of listed.files) {
+  for (const relPath of candidateFiles) {
     if (matches.length >= maxResults || totalBytes >= maxTotalBytes) {
       truncated = true
       break

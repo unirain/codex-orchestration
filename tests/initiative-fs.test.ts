@@ -366,6 +366,14 @@ test('8. redacts embedded credentials in readFile/search and performs atomic wri
     assert.equal(docRead.content, docV1)
     assert.equal(docRead.sha256, res1.sha256)
 
+    // Single-file subPath in search succeeds without raising INVALID_PATH while preserving redaction
+    const singleFileSearch = search(repoDir, 'FEATURE_ENABLED', {
+      subPath: 'src/config-sample.ts',
+      secrets: [modelSecret],
+    })
+    assert.equal(singleFileSearch.matches.length, 1)
+    assert.equal(singleFileSearch.matches[0].path, 'src/config-sample.ts')
+
     // UTF-8 safe truncation check in readFile
     writeFileSync(join(repoDir, 'src', 'chinese.txt'), '你好世界ABCD', 'utf8')
     const truncRes = readFile(repoDir, 'src/chinese.txt', { maxBytes: 7 })

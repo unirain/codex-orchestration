@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20261221T101350Z-df6e1c",
+  "ticket": "fix-design-invalid-path-fault",
+  "type": "phase",
+  "at": "2026-12-21T10:13:50Z",
+  "seq": 1797848030585649000,
+  "branch": "master",
+  "data": {
+    "phase": "Executing",
+    "reason": "created"
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "id": "20261221T101350Z-7219d0",
+  "ticket": "fix-design-invalid-path-fault",
+  "type": "created",
+  "at": "2026-12-21T10:13:50Z",
+  "seq": 1797848030585261000,
+  "branch": "master",
+  "data": {
+    "kind": "fix",
+    "title": "Fix benign Design INVALID_PATH red fault and older-daemon reply metrics fallback",
+    "parent": null,
+    "goal": "Allow single-file subPath in initiative_search, stop writing benign read-only INVALID_PATH mistakes to host_faults, and fall back to preceding user message trace matching for pre-upgrade daemons."
+  }
+}

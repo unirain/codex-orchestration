@@ -114,19 +114,47 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
       return m
     }, [initiatives])
 
-    const { traceById, traceByOutputMsgId } = useMemo(() => {
+    const { traceById, traceByOutputMsgId, traceByChatMsgId } = useMemo(() => {
       const byId = new Map<string, DebugTraceSummary>()
       const byMsg = new Map<string, DebugTraceSummary>()
+      const byChat = new Map<string, DebugTraceSummary>()
       for (const tr of debugTraces) {
         byId.set(tr.id, tr)
+        if (tr.chatMessageId && !byChat.has(tr.chatMessageId)) {
+          byChat.set(tr.chatMessageId, tr)
+        }
         if (Array.isArray(tr.outputMessageIds)) {
           for (const mid of tr.outputMessageIds) {
             if (!byMsg.has(mid)) byMsg.set(mid, tr)
           }
         }
       }
-      return { traceById: byId, traceByOutputMsgId: byMsg }
+      return { traceById: byId, traceByOutputMsgId: byMsg, traceByChatMsgId: byChat }
     }, [debugTraces])
+
+    const fallbackTraceByEventId = useMemo(() => {
+      const map = new Map<string, DebugTraceSummary>()
+      let lastUserId: string | null = null
+      for (const ev of chatEvents) {
+        if (ev.kind === 'user' || ev.kind === 'answer') {
+          lastUserId = ev.id
+          continue
+        }
+        if (ev.kind === 'notice' && ev.initiative) continue
+        if (ev.traceId || traceByOutputMsgId.has(ev.id) || !lastUserId) continue
+        const candidate = traceByChatMsgId.get(lastUserId) ?? traceById.get(lastUserId)
+        if (!candidate) continue
+        const compatible = ev.initiative
+          ? candidate.initiative?.id === ev.initiative || candidate.initiative?.slug === ev.initiative
+          : ev.ticket
+            ? candidate.ticketIds.includes(ev.ticket)
+            : !candidate.initiative && candidate.ticketIds.length === 0
+        if (compatible) {
+          map.set(ev.id, candidate)
+        }
+      }
+      return map
+    }, [chatEvents, traceByChatMsgId, traceById, traceByOutputMsgId])
 
     const activityGroups = useMemo(() => {
       if (!activities.length) return []
@@ -323,7 +351,9 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
 
           const isInitiativeRoutingNotice = ev.kind === 'notice' && Boolean(ev.initiative)
           const matchedTrace = !isInitiativeRoutingNotice
-            ? ((ev.traceId ? traceById.get(ev.traceId) : undefined) ?? traceByOutputMsgId.get(ev.id))
+            ? ((ev.traceId ? traceById.get(ev.traceId) : undefined) ??
+              traceByOutputMsgId.get(ev.id) ??
+              fallbackTraceByEventId.get(ev.id))
             : undefined
           const resolvedTraceId = !isInitiativeRoutingNotice
             ? (matchedTrace?.id ?? ev.traceId ?? null)

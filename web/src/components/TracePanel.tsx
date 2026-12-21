@@ -177,7 +177,7 @@ export const TracePanel: React.FC<TracePanelProps> = React.memo(function TracePa
             title="全屏三栏对比查看请求参数与返回结果"
             data-testid="trace-expand-btn"
           >
-            全屏 ⤢
+            全屏 ↗
           </button>
         </div>
       </div>
