@@ -387,7 +387,7 @@ test('Pool degrades legacy hosts lacking workbench commands while keeping chat-v
   assert.equal(say.status, 200)
 })
 
-test('CLI web exits cleanly on SIGINT without stopping daemon, and piped CLI status preserves JSON/exit code', async (t) => {
+test('CLI web stops managed daemons on SIGINT by default, --keep-daemons preserves them, and stop-all cleans up', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'orch-gw-cli-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const prevState = process.env.ORCH_STATE_ROOT
@@ -405,41 +405,128 @@ test('CLI web exits cleanly on SIGINT without stopping daemon, and piped CLI sta
   const cfgFile = join(cfgDir, 'cli.json')
   writeRepoConfig(cfgFile, 'org/cli-demo', repoDir)
   const cliPath = fileURLToPath(new URL('../src/cli.ts', import.meta.url))
-
+  const cfg = loadConfig(cfgFile)
   const env = { ...process.env, ORCH_STATE_ROOT: stateRoot }
-  const child = spawn(process.execPath, [cliPath, '--config', cfgDir, 'web', '--port', '0', '--no-open'], {
-    env,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  })
 
-  let out = ''
-  await new Promise<void>((resolveReady, rejectReady) => {
-    const timer = setTimeout(() => rejectReady(new Error('CLI web startup timeout: ' + out)), 10_000)
-    child.stdout.on('data', (d) => {
-      out += d.toString()
-      if (/Local Web Workbench: http:\/\/127\.0\.0\.1:\d+\/\?token=[0-9a-f]{64}/.test(out)) {
+  const runWebAndSigint = async (extraArgs: string[]) => {
+    const child = spawn(
+      process.execPath,
+      [cliPath, '--config', cfgDir, 'web', '--port', '0', '--no-open', ...extraArgs],
+      { env, stdio: ['ignore', 'pipe', 'pipe'] },
+    )
+    let out = ''
+    await new Promise<void>((resolveReady, rejectReady) => {
+      const timer = setTimeout(() => rejectReady(new Error('CLI web startup timeout: ' + out)), 10_000)
+      child.stdout.on('data', (d) => {
+        out += d.toString()
+        if (/Local Web Workbench: http:\/\/127\.0\.0\.1:\d+\/\?token=[0-9a-f]{64}/.test(out)) {
+          clearTimeout(timer)
+          resolveReady()
+        }
+      })
+      child.once('exit', (code) => {
         clearTimeout(timer)
-        resolveReady()
-      }
+        rejectReady(new Error('CLI web exited prematurely with ' + code))
+      })
     })
-    child.once('exit', (code) => {
-      clearTimeout(timer)
-      rejectReady(new Error('CLI web exited prematurely with ' + code))
+    child.kill('SIGINT')
+    const exitCode = await new Promise<number | null>((resolveExit) => {
+      child.once('exit', (code) => resolveExit(code))
     })
-  })
+    assert.equal(exitCode, 0)
+  }
 
-  child.kill('SIGINT')
-  const exitCode = await new Promise<number | null>((resolveExit) => {
-    child.once('exit', (code) => resolveExit(code))
-  })
-  assert.equal(exitCode, 0)
+  // 1. Default managed mode: SIGINT cleanly shuts down the spawned single-repo daemon
+  await runWebAndSigint([])
+  const { connect } = await import('../src/host/server.ts')
+  assert.equal(await connect(instanceDir(cfg), cfg.repository), undefined)
 
-  // Single-repo daemon remains alive and piped CLI `status` returns JSON with exit code 0
+  // 2. --keep-daemons mode: SIGINT leaves daemon running and piped CLI `status` preserves JSON/exit code
+  await runWebAndSigint(['--keep-daemons'])
   const { stdout } = await execFileAsync(process.execPath, [cliPath, '--config', cfgFile, 'status'], { env })
   const parsed = JSON.parse(stdout)
   assert.equal(parsed.repo, 'org/cli-demo')
 
-  await execFileAsync(process.execPath, [cliPath, '--config', cfgFile, 'stop'], { env })
+  // 3. `stop-all` stops all discovered running daemons cleanly
+  const { stdout: stopAllOut } = await execFileAsync(
+    process.execPath,
+    [cliPath, '--config', cfgDir, 'stop-all'],
+    { env },
+  )
+  const stopAllParsed = JSON.parse(stopAllOut)
+  assert.deepEqual(stopAllParsed.stopped, ['org/cli-demo'])
+  assert.equal(await connect(instanceDir(cfg), cfg.repository), undefined)
+})
+
+test('Gateway stop/restart endpoints and stale-code auto-restart manage daemon freshness safely', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'orch-gw-lifecycle-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const prevState = process.env.ORCH_STATE_ROOT
+  const stateRoot = join(root, 'state')
+  process.env.ORCH_STATE_ROOT = stateRoot
+  t.after(() => {
+    if (prevState === undefined) delete process.env.ORCH_STATE_ROOT
+    else process.env.ORCH_STATE_ROOT = prevState
+  })
+
+  const cfgDir = join(root, 'cfg')
+  const repoDir = join(root, 'repo')
+  mkdirSync(cfgDir, { recursive: true, mode: 0o700 })
+  mkdirSync(repoDir, { recursive: true })
+  const cfgFile = join(cfgDir, 'demo.json')
+  writeRepoConfig(cfgFile, 'org/life-demo', repoDir)
+  const cfg = loadConfig(cfgFile)
+
+  // Pre-start an idle daemon with an outdated code stamp
+  const oldEp = await connectOrStartHost(cfg, cfgFile, {
+    env: { ...process.env, ORCH_STATE_ROOT: stateRoot, ORCH_CODE_STAMP: 'stale-v1' },
+  })
+  const oldViewRes = await fetch(oldEp.url + '/workbench-view', {
+    method: 'POST',
+    headers: { authorization: 'Bearer ' + oldEp.key, 'content-type': 'application/json' },
+    body: '{}',
+  })
+  const oldView = (await oldViewRes.json()) as { instanceId: string; codeStamp?: string }
+  assert.equal(oldView.codeStamp, 'stale-v1')
+
+  // Gateway starts in managed mode expecting fresh code -> auto-restarts idle stale daemon
+  const gw = await createWebGateway({
+    configPath: cfgDir,
+    launchOptions: { env: { ...process.env, ORCH_STATE_ROOT: stateRoot, ORCH_CODE_STAMP: 'fresh-v2' } },
+    codeStamp: () => 'fresh-v2',
+  })
+  t.after(() => gw.close())
+
+  const { cookie, csrfToken } = await authenticate(gw.url, gw.launchToken)
+  const repos1 = (await (await fetch(gw.url + '/api/v1/repos', { headers: { cookie } })).json()) as {
+    repos: Array<{ repoKey: string; state: string; instanceId: string | null; staleCode?: boolean }>
+  }
+  assert.equal(repos1.repos[0].state, 'connected')
+  assert.notEqual(repos1.repos[0].instanceId, oldView.instanceId)
+  assert.ok(!repos1.repos[0].staleCode)
+
+  // Explicit POST /restart replaces daemon with a new instanceId
+  const prevInst = repos1.repos[0].instanceId
+  const restartRes = await fetch(gw.url + '/api/v1/repos/org__life-demo/restart', {
+    method: 'POST',
+    headers: { cookie, 'x-csrf-token': csrfToken, 'content-type': 'application/json' },
+    body: JSON.stringify({ repository: 'org/life-demo' }),
+  })
+  assert.equal(restartRes.status, 200)
+  const restarted = (await restartRes.json()) as { repo: { state: string; instanceId: string } }
+  assert.equal(restarted.repo.state, 'connected')
+  assert.notEqual(restarted.repo.instanceId, prevInst)
+
+  // Explicit POST /stop stops daemon and transitions repo to stopped
+  const stopRes = await fetch(gw.url + '/api/v1/repos/org__life-demo/stop', {
+    method: 'POST',
+    headers: { cookie, 'x-csrf-token': csrfToken, 'content-type': 'application/json' },
+    body: JSON.stringify({ repository: 'org/life-demo' }),
+  })
+  assert.equal(stopRes.status, 200)
+  const stopped = (await stopRes.json()) as { repo: { state: string; instanceId: string | null } }
+  assert.equal(stopped.repo.state, 'stopped')
+  assert.equal(stopped.repo.instanceId, null)
 })
 
 test('src/web/* modules remain Provider-agnostic (IMP-005)', () => {

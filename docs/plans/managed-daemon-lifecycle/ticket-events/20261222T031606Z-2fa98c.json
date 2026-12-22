@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "id": "20261222T031606Z-2fa98c",
+  "ticket": "managed-daemon-lifecycle",
+  "type": "created",
+  "at": "2026-12-22T03:16:06Z",
+  "seq": 1797909366757666000,
+  "branch": "master",
+  "data": {
+    "kind": "fix",
+    "title": "Manage daemon lifecycle with web app, stale-code auto-restart, UI controls, and stop-all",
+    "parent": null,
+    "goal": "Default CLI web to stop managed daemons on exit (with --keep-daemons opt-out), auto-restart idle stale-code daemons on attach, expose stop/restart API + UI controls + CLI stop-all."
+  }
+}

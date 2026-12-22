@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20261222T032017Z-8a5e7d",
+  "ticket": "managed-daemon-lifecycle",
+  "type": "phase",
+  "at": "2026-12-22T03:20:17Z",
+  "seq": 1797909617987561000,
+  "branch": "master",
+  "data": {
+    "phase": "Done",
+    "reason": ""
+  }
+}

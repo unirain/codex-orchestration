@@ -10,8 +10,9 @@ import {
   type ConfigWarning,
   type DiscoveredBinding,
 } from '../host/config.ts'
-import { connectHost, connectOrStartHost, type LaunchOptions } from '../host/launch.ts'
+import { connectHost, connectOrStartHost, stopEndpoint, type LaunchOptions } from '../host/launch.ts'
 import { connect, HostRejection, invoke, type Endpoint } from '../host/server.ts'
+import { computeCodeStamp } from '../host/version.ts'
 
 export type RepoState = 'stopped' | 'starting' | 'connected' | 'legacy' | 'error'
 
@@ -39,6 +40,7 @@ export interface RepoSummary {
   activeInitiatives: number
   attentionCount: number
   faultCount: number
+  staleCode?: boolean
   lastError?: string
   legacyReason?: string
 }
@@ -69,6 +71,9 @@ export interface SseClientState {
 export interface RepoPoolOptions {
   configPath?: string
   autoStartDefault?: boolean
+  keepDaemons?: boolean
+  autoRestartStale?: boolean
+  codeStamp?: () => string
   activePollMs?: number
   idlePollMs?: number
   launchOptions?: LaunchOptions
@@ -139,6 +144,7 @@ interface RepoEntry {
   activeInitiatives: number
   attentionCount: number
   faultCount: number
+  staleCode: boolean
   lastError?: string
   legacyReason?: string
   lastPolledAt: number
@@ -194,15 +200,37 @@ function sanitizeMessage(msg: unknown, config?: Config): string {
 
 export class RepoPool {
   private readonly options: RepoPoolOptions
+  private readonly keepDaemons: boolean
+  private readonly autoRestartStale: boolean
   private readonly entries = new Map<string, RepoEntry>()
   private readonly orderedKeys: string[] = []
   private readonly clients = new Map<string, SseClientState>()
   private configWarnings: ConfigWarning[] = []
+  private cachedCodeStamp: { value: string; checkedAt: number } | null = null
   private pollTimer?: NodeJS.Timeout
   private closed = false
 
   constructor(options: RepoPoolOptions = {}) {
     this.options = options
+    this.keepDaemons = Boolean(options.keepDaemons)
+    this.autoRestartStale = options.autoRestartStale ?? !this.keepDaemons
+  }
+
+  private getCurrentCodeStamp(force = false): string {
+    if (this.options.codeStamp) return this.options.codeStamp()
+    const now = Date.now()
+    if (!force && this.cachedCodeStamp && now - this.cachedCodeStamp.checkedAt < 5_000) {
+      return this.cachedCodeStamp.value
+    }
+    const value = computeCodeStamp()
+    this.cachedCodeStamp = { value, checkedAt: now }
+    return value
+  }
+
+  private effectiveLaunchOptions(): LaunchOptions {
+    const base = this.options.launchOptions ?? {}
+    if (this.keepDaemons || base.parentPid !== undefined) return base
+    return { ...base, parentPid: process.pid }
   }
 
   private toSummary(entry: RepoEntry): RepoSummary {
@@ -220,6 +248,7 @@ export class RepoPool {
       activeInitiatives: entry.activeInitiatives,
       attentionCount: entry.attentionCount,
       faultCount: entry.faultCount,
+      ...(entry.staleCode ? { staleCode: true } : {}),
       ...(entry.lastError ? { lastError: entry.lastError } : {}),
       ...(entry.legacyReason ? { legacyReason: entry.legacyReason } : {}),
     }
@@ -455,6 +484,7 @@ export class RepoPool {
       activeInitiatives: 0,
       attentionCount: 0,
       faultCount: 0,
+      staleCode: false,
       lastPolledAt: 0,
     }
   }
@@ -466,11 +496,40 @@ export class RepoPool {
     }
   }
 
-  private async attachEndpoint(entry: RepoEntry, endpoint: Endpoint): Promise<void> {
+  private isViewBusy(view: Record<string, unknown>): boolean {
+    const tickets = Array.isArray(view.tickets) ? (view.tickets as Array<Record<string, unknown>>) : []
+    if (tickets.some((t) => t.status === 'running' || t.status === 'queued')) return true
+    const inits = Array.isArray(view.activeInitiatives)
+      ? (view.activeInitiatives as Array<Record<string, unknown>>)
+      : []
+    if (inits.some((i) => i.running === true)) return true
+    return false
+  }
+
+  private async attachEndpoint(
+    entry: RepoEntry,
+    endpoint: Endpoint,
+    allowAutoRestart = true,
+  ): Promise<void> {
     entry.endpoint = endpoint
     try {
       const view = await invoke(endpoint, 'workbench-view', {})
-      this.applyWorkbenchView(entry, view)
+      const expectedStamp = this.getCurrentCodeStamp(true)
+      const remoteStamp = typeof view.codeStamp === 'string' && view.codeStamp ? view.codeStamp : null
+      const isStale = remoteStamp !== expectedStamp
+      if (isStale && allowAutoRestart && this.autoRestartStale && !this.isViewBusy(view)) {
+        const stopped = await stopEndpoint(instanceDir(entry.config), entry.repository, endpoint, 3_000)
+        if (stopped) {
+          const freshEndpoint = await connectOrStartHost(
+            entry.config,
+            entry.configFile,
+            this.effectiveLaunchOptions(),
+          )
+          await this.attachEndpoint(entry, freshEndpoint, false)
+          return
+        }
+      }
+      this.applyWorkbenchView(entry, view, expectedStamp)
       entry.state = 'connected'
       entry.legacy = false
       let supportsInitiatives = true
@@ -490,6 +549,7 @@ export class RepoPool {
         this.applyLegacyView(entry, legacyView)
         entry.state = 'legacy'
         entry.legacy = true
+        entry.staleCode = false
         entry.capabilities = { ...LEGACY_CAPABILITIES }
         entry.lastError = undefined
         entry.legacyReason = 'Host does not support Phase A workbench commands'
@@ -499,7 +559,11 @@ export class RepoPool {
     }
   }
 
-  private applyWorkbenchView(entry: RepoEntry, view: Record<string, unknown>) {
+  private applyWorkbenchView(
+    entry: RepoEntry,
+    view: Record<string, unknown>,
+    expectedStamp?: string,
+  ) {
     const prevInstance = entry.instanceId
     const nextInstance = typeof view.instanceId === 'string' ? view.instanceId : null
     if (prevInstance && nextInstance && prevInstance !== nextInstance) {
@@ -523,6 +587,13 @@ export class RepoPool {
     entry.activeInitiatives = Array.isArray(view.activeInitiatives) ? view.activeInitiatives.length : 0
     entry.attentionCount = tickets.filter((t) => Boolean(t.question)).length
     entry.faultCount = Array.isArray(view.faults) ? view.faults.length : 0
+    const currentStamp = expectedStamp ?? this.getCurrentCodeStamp(false)
+    const remoteStamp = typeof view.codeStamp === 'string' && view.codeStamp ? view.codeStamp : null
+    const nextStale = !entry.legacy && remoteStamp !== currentStamp
+    if (nextStale !== entry.staleCode) {
+      entry.staleCode = nextStale
+      if (entry.state === 'connected') this.emitRepoState(entry)
+    }
   }
 
   private applyLegacyView(entry: RepoEntry, view: Record<string, unknown>) {
@@ -614,7 +685,7 @@ export class RepoPool {
         const endpoint = await connectOrStartHost(
           entry.config,
           entry.configFile,
-          this.options.launchOptions,
+          this.effectiveLaunchOptions(),
         )
         await this.attachEndpoint(entry, endpoint)
         this.emitRepoState(entry)
@@ -631,6 +702,40 @@ export class RepoPool {
     })()
 
     return entry.activating
+  }
+
+  async stopRepo(repoKey: string): Promise<RepoSummary> {
+    const entry = this.requireEntry(repoKey)
+    if (entry.activating) {
+      await entry.activating.catch(() => {})
+    }
+    const dir = instanceDir(entry.config)
+    const ep = entry.endpoint ?? (await connect(dir, entry.repository).catch(() => undefined))
+    if (ep) {
+      await stopEndpoint(dir, entry.repository, ep, 3_000).catch(() => false)
+    }
+    entry.endpoint = undefined
+    entry.state = 'stopped'
+    entry.legacy = false
+    entry.instanceId = null
+    entry.staleCode = false
+    entry.runningTickets = 0
+    entry.activeInitiatives = 0
+    entry.attentionCount = 0
+    entry.faultCount = 0
+    entry.lastError = undefined
+    entry.legacyReason = undefined
+    for (const client of this.clients.values()) {
+      client.lastViewDigest.delete(repoKey)
+      client.lastInitiativesDigest.delete(repoKey)
+    }
+    this.emitRepoState(entry)
+    return this.toSummary(entry)
+  }
+
+  async restartRepo(repoKey: string): Promise<RepoSummary> {
+    await this.stopRepo(repoKey)
+    return this.activate(repoKey)
   }
 
   private async ensureEndpoint(entry: RepoEntry, autoStart = false): Promise<Endpoint> {
@@ -996,12 +1101,28 @@ export class RepoPool {
     return entry.polling
   }
 
-  close() {
+  async close(): Promise<void> {
     this.closed = true
     if (this.pollTimer) {
       clearInterval(this.pollTimer)
       this.pollTimer = undefined
     }
     this.clients.clear()
+    if (!this.keepDaemons) {
+      const toStop: Array<{ entry: RepoEntry; endpoint: Endpoint }> = []
+      for (const entry of this.entries.values()) {
+        if (entry.endpoint) {
+          toStop.push({ entry, endpoint: entry.endpoint })
+          entry.endpoint = undefined
+        }
+      }
+      if (toStop.length > 0) {
+        await Promise.allSettled(
+          toStop.map(({ entry, endpoint }) =>
+            stopEndpoint(instanceDir(entry.config), entry.repository, endpoint, 2_500),
+          ),
+        )
+      }
+    }
   }
 }

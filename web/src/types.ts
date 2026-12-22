@@ -27,6 +27,7 @@ export interface RepoSummary {
   activeInitiatives: number
   attentionCount: number
   faultCount: number
+  staleCode?: boolean
 }
 
 export interface ConfigWarning {
@@ -221,6 +222,7 @@ export interface WorkbenchView {
   stream: string
   repo: string
   instanceId: string | null
+  codeStamp?: string
   remoteWrites: boolean
   githubAccount: string | null
   slots?: {
@@ -582,6 +584,7 @@ export interface SSERepoStatePayload {
   lastError?: string
   capabilities: RepoCapabilities
   instanceId: string | null
+  staleCode?: boolean
 }
 
 export interface SSEWorkbenchUpdatePayload {

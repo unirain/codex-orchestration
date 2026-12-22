@@ -312,6 +312,10 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
         onToggleTheme={store.toggleTheme}
         onOpenCmd={() => store.setCmdOpen(true)}
         onOpenGrant={() => void store.openGrantFlow()}
+        onRestartRepo={(rk) => void store.restartRepo(rk)}
+        repoActionBusy={Boolean(
+          store.activeRepo && store.repoLifecycleBusyKey === store.activeRepo.repoKey,
+        )}
       />
 
       <div
@@ -563,6 +567,11 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
                 onStartDirected={store.startDirectedReply}
                 onOpenInitiative={(id) => store.selectInitiative(id, true)}
                 onLoadTrace={store.loadTrace}
+                repoActionBusy={Boolean(
+                  store.activeRepo && store.repoLifecycleBusyKey === store.activeRepo.repoKey,
+                )}
+                onRestartRepo={(rk) => void store.restartRepo(rk)}
+                onStopRepo={(rk) => void store.stopRepo(rk)}
               />
             )}
           </div>
@@ -629,6 +638,19 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
         onOpenTrace={
           store.activeRepo && !store.activeRepo.legacy && store.activeRepo.state !== 'stopped'
             ? () => void store.openTraceInPanel()
+            : undefined
+        }
+        onRestartActiveRepo={
+          store.activeRepo
+            ? () => void store.restartRepo(store.activeRepo!.repoKey)
+            : undefined
+        }
+        onStopActiveRepo={
+          store.activeRepo &&
+          (store.activeRepo.state === 'connected' ||
+            store.activeRepo.state === 'legacy' ||
+            store.activeRepo.state === 'error')
+            ? () => void store.stopRepo(store.activeRepo!.repoKey)
             : undefined
         }
         onToggleTheme={store.toggleTheme}

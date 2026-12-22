@@ -26,6 +26,7 @@ import {
   type RouteInitiativeArgs,
 } from './tools.ts'
 import { Supervision, redact } from './supervision.ts'
+import { PROCESS_CODE_STAMP } from './version.ts'
 import {
   InitiativeStore,
   extractPlanTasks,
@@ -604,6 +605,7 @@ export class Host {
         })
       return this.chat.workbenchView({
         instanceId: this.activity.instanceId,
+        codeStamp: PROCESS_CODE_STAMP,
         latestActivitySeq: this.activity.latestSeq(),
         deniedTargetsByTicket,
         secrets,

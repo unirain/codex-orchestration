@@ -16,6 +16,9 @@ export interface WebGatewayOptions {
   port?: number
   distDir?: string
   autoStartDefault?: boolean
+  keepDaemons?: boolean
+  autoRestartStale?: boolean
+  codeStamp?: () => string
   activePollMs?: number
   idlePollMs?: number
   heartbeatMs?: number
@@ -238,6 +241,9 @@ export async function createWebGateway(options: WebGatewayOptions = {}): Promise
   const pool = new RepoPool({
     configPath: options.configPath,
     autoStartDefault: options.autoStartDefault,
+    keepDaemons: options.keepDaemons,
+    autoRestartStale: options.autoRestartStale,
+    codeStamp: options.codeStamp,
     activePollMs: options.activePollMs,
     idlePollMs: options.idlePollMs,
     launchOptions: options.launchOptions,
@@ -418,6 +424,22 @@ export async function createWebGateway(options: WebGatewayOptions = {}): Promise
           const body = await readJsonBody(req)
           pool.assertRepositoryMatch(repoKey, body.repository)
           const repo = await pool.activate(repoKey)
+          sendJson(res, 200, { repo })
+          return
+        }
+
+        if (req.method === 'POST' && rest === 'stop') {
+          const body = await readJsonBody(req)
+          pool.assertRepositoryMatch(repoKey, body.repository)
+          const repo = await pool.stopRepo(repoKey)
+          sendJson(res, 200, { repo })
+          return
+        }
+
+        if (req.method === 'POST' && rest === 'restart') {
+          const body = await readJsonBody(req)
+          pool.assertRepositoryMatch(repoKey, body.repository)
+          const repo = await pool.restartRepo(repoKey)
           sendJson(res, 200, { repo })
           return
         }
@@ -801,7 +823,7 @@ export async function createWebGateway(options: WebGatewayOptions = {}): Promise
   try {
     await pool.initialize()
   } catch (err) {
-    pool.close()
+    await pool.close()
     await new Promise<void>((r) => server.close(() => r()))
     throw err
   }
@@ -818,7 +840,7 @@ export async function createWebGateway(options: WebGatewayOptions = {}): Promise
     async close() {
       if (closed) return
       closed = true
-      pool.close()
+      await pool.close()
       for (const sseRes of activeSseResponses) {
         try {
           sseRes.end()

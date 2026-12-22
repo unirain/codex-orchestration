@@ -1068,6 +1068,8 @@ export interface CommandPaletteProps {
   onRemoveProject?: (repoKey: string) => void
   onSwitchTab: (tab: 'doc' | 'diff' | 'ctrl' | 'trace') => void
   onOpenTrace?: () => void
+  onRestartActiveRepo?: () => void
+  onStopActiveRepo?: () => void
   onToggleTheme: () => void
   onOpenGrant: () => void
 }
@@ -1084,6 +1086,8 @@ export const CommandPaletteModal: React.FC<CommandPaletteProps> = ({
   onRemoveProject,
   onSwitchTab,
   onOpenTrace,
+  onRestartActiveRepo,
+  onStopActiveRepo,
   onToggleTheme,
   onOpenGrant,
 }) => {
@@ -1149,6 +1153,26 @@ export const CommandPaletteModal: React.FC<CommandPaletteProps> = ({
             },
           ]
         : []),
+      ...(onRestartActiveRepo
+        ? [
+            {
+              id: 'daemon:restart',
+              label: '重启当前仓库后台（加载最新代码）',
+              tag: 'Daemon',
+              run: onRestartActiveRepo,
+            },
+          ]
+        : []),
+      ...(onStopActiveRepo
+        ? [
+            {
+              id: 'daemon:stop',
+              label: '停止当前仓库后台（释放本机进程）',
+              tag: 'Daemon',
+              run: onStopActiveRepo,
+            },
+          ]
+        : []),
       {
         id: 'grant',
         label: '管理远端写入授权 (grant / revoke)',
@@ -1171,8 +1195,10 @@ export const CommandPaletteModal: React.FC<CommandPaletteProps> = ({
     onAddProject,
     onOpenGrant,
     onOpenTrace,
+    onRestartActiveRepo,
     onRemoveProject,
     onSelectRepo,
+    onStopActiveRepo,
     onSwitchTab,
     onToggleTheme,
     query,

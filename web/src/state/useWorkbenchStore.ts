@@ -270,6 +270,7 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
   const [streamState, setStreamState] = useState<StreamConnectionState>('connecting')
   const [reconnectAttempt, setReconnectAttempt] = useState(0)
   const [activatingRepoKey, setActivatingRepoKey] = useState<string | null>(null)
+  const [repoLifecycleBusyKey, setRepoLifecycleBusyKey] = useState<string | null>(null)
   const [activationSteps, setActivationSteps] = useState<string[]>([])
   const [directedTarget, setDirectedTarget] = useState<DirectedReplyTarget | null>(null)
   const [reviewDraftsByKey, setReviewDraftsByKey] = useState<Record<string, StagedReviewComment[]>>({})
@@ -539,6 +540,7 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
               lastError: rs.lastError,
               capabilities: rs.capabilities,
               instanceId: rs.instanceId,
+              staleCode: Boolean(rs.staleCode),
             }
           }
         }
@@ -1151,6 +1153,69 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
       } finally {
         setActivatingRepoKey(null)
         setActivationSteps([])
+      }
+    },
+    [api, loadRepoData, pushToast],
+  )
+
+  const stopRepo = useCallback(
+    async (repoKey: string): Promise<RepoSummary | null> => {
+      const target = reposRef.current.find((r) => r.repoKey === repoKey)
+      if (!target) return null
+      setRepoLifecycleBusyKey(repoKey)
+      try {
+        const res = await api.stopRepo(repoKey, target.repository)
+        const stopped = res.repo
+        setRepos((prev) => prev.map((r) => (r.repoKey === repoKey ? stopped : r)))
+        setRepoData((prev) => {
+          const cur = prev[repoKey]
+          if (!cur) return prev
+          return {
+            ...prev,
+            [repoKey]: {
+              ...cur,
+              activities: [],
+              activityDetails: {},
+              lastActivitySeq: 0,
+            },
+          }
+        })
+        pushToast(`已停止 ${stopped.repository} 后台`)
+        return stopped
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : '停止仓库后台失败')
+        return null
+      } finally {
+        setRepoLifecycleBusyKey((cur) => (cur === repoKey ? null : cur))
+      }
+    },
+    [api, pushToast],
+  )
+
+  const restartRepo = useCallback(
+    async (repoKey: string): Promise<RepoSummary | null> => {
+      const target = reposRef.current.find((r) => r.repoKey === repoKey)
+      if (!target) return null
+      setRepoLifecycleBusyKey(repoKey)
+      try {
+        const res = await api.restartRepo(repoKey, target.repository)
+        const restarted = res.repo
+        setRepos((prev) => prev.map((r) => (r.repoKey === repoKey ? restarted : r)))
+        if (restarted.state === 'connected' || restarted.state === 'legacy') {
+          await loadRepoData(restarted, true)
+          sseRef.current?.connect({
+            repoKey,
+            afterSeq: 0,
+            afterChat: 0,
+          })
+        }
+        pushToast(`${restarted.repository} 后台已重启`)
+        return restarted
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : '重启仓库后台失败')
+        return null
+      } finally {
+        setRepoLifecycleBusyKey((cur) => (cur === repoKey ? null : cur))
       }
     },
     [api, loadRepoData, pushToast],
@@ -2370,6 +2435,7 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
     streamState,
     reconnectAttempt,
     activatingRepoKey,
+    repoLifecycleBusyKey,
     activationSteps,
     directedTarget,
     startDirectedReply,
@@ -2378,6 +2444,8 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
     selectTicket,
     selectInitiative,
     activateRepo,
+    stopRepo,
+    restartRepo,
     sendMessage,
     sendInitiativeFollowup,
     approveInitiativeDoc,

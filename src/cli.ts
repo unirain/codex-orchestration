@@ -4,8 +4,8 @@ import { homedir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { createInterface } from 'node:readline/promises'
 import { readable } from './terminal/presentation.ts'
-import { loadConfig, instanceDir } from './host/config.ts'
-import { connectOrStartHost } from './host/launch.ts'
+import { discoverBindings, loadConfig, instanceDir } from './host/config.ts'
+import { connectOrStartHost, stopHost } from './host/launch.ts'
 import { connect, invoke, lockInstance, privateDir, serve } from './host/server.ts'
 
 async function main(args: string[]) {
@@ -20,19 +20,40 @@ async function main(args: string[]) {
   }
   const [action, ...words] = args
   const usage =
-    'orch [--config PATH] chat | web [--port N] [--no-open] | say MESSAGE | status | trace TRIGGER | reassess TRIGGER | show TICKET | pause TICKET | resume TICKET | clear-excerpts TICKET | track-pr TICKET N | role-model ROLE MODEL | grant | revoke | stop'
+    'orch [--config PATH] chat | web [--port N] [--no-open] [--keep-daemons] | stop-all | say MESSAGE | status | trace TRIGGER | reassess TRIGGER | show TICKET | pause TICKET | resume TICKET | clear-excerpts TICKET | track-pr TICKET N | role-model ROLE MODEL | grant | revoke | stop'
   if (action === '--help') {
     console.log(usage)
+    return
+  }
+  if (action === 'stop-all') {
+    const discovered = discoverBindings(explicitConfig)
+    const stopped: string[] = []
+    const alreadyStopped: string[] = []
+    for (const b of discovered.bindings) {
+      const ok = await stopHost(b.config)
+      if (ok) stopped.push(b.config.repository)
+      else alreadyStopped.push(b.config.repository)
+    }
+    if (!process.stdout.isTTY) {
+      console.log(JSON.stringify({ stopped, alreadyStopped }, null, 2))
+    } else if (stopped.length > 0) {
+      console.log('Stopped hosts: ' + stopped.join(', '))
+    } else {
+      console.log('No running hosts found')
+    }
     return
   }
   if (action === 'web') {
     let port: number | undefined
     let shouldOpen = true
+    let keepDaemons = process.env.ORCH_KEEP_DAEMONS === '1'
     let webConfig = explicitConfig
     for (let i = 0; i < words.length; i++) {
       const flag = words[i]
       if (flag === '--no-open') {
         shouldOpen = false
+      } else if (flag === '--keep-daemons') {
+        keepDaemons = true
       } else if (flag === '--port') {
         const raw = words[++i]
         const parsed = Number(raw)
@@ -49,8 +70,13 @@ async function main(args: string[]) {
       }
     }
     const { createWebGateway } = await import('./web/gateway.ts')
-    const gateway = await createWebGateway({ configPath: webConfig, port })
+    const gateway = await createWebGateway({ configPath: webConfig, port, keepDaemons })
     console.log('Local Web Workbench: ' + gateway.launchUrl)
+    if (keepDaemons) {
+      console.log('Daemon mode: detached (--keep-daemons; daemons remain running after exit)')
+    } else {
+      console.log('Daemon mode: managed (daemons stop automatically on exit; pass --keep-daemons to detach)')
+    }
     if (shouldOpen && process.platform === 'darwin') {
       spawn('open', [gateway.launchUrl], { detached: true, stdio: 'ignore' }).unref()
     }
@@ -69,6 +95,13 @@ async function main(args: string[]) {
     dir = instanceDir(config)
   privateDir(dir)
   if (action === 'daemon') {
+    let parentPid: number | undefined
+    for (let i = 0; i < words.length; i++) {
+      if (words[i] === '--parent-pid') {
+        const parsed = Number(words[++i])
+        if (Number.isSafeInteger(parsed) && parsed > 1) parentPid = parsed
+      }
+    }
     let release
     try {
       release = lockInstance(dir)
@@ -77,12 +110,17 @@ async function main(args: string[]) {
       throw e
     }
     let stopHttp: (() => Promise<void>) | undefined
+    let parentWatch: NodeJS.Timeout | undefined
     const { Host } = await import('./host/runtime.ts')
     const host = new Host(config, dir)
     let shuttingDown = false
     const shutdown = async () => {
       if (shuttingDown) return
       shuttingDown = true
+      if (parentWatch) {
+        clearInterval(parentWatch)
+        parentWatch = undefined
+      }
       try {
         await stopHttp?.()
         await host.close()
@@ -100,9 +138,22 @@ async function main(args: string[]) {
         }
         return host.command(cmd, body)
       })
+      if (parentPid !== undefined) {
+        parentWatch = setInterval(() => {
+          try {
+            process.kill(parentPid!, 0)
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException)?.code === 'ESRCH') {
+              void shutdown()
+            }
+          }
+        }, 1_500)
+        parentWatch.unref()
+      }
       process.once('SIGTERM', () => void shutdown())
       process.once('SIGINT', () => void shutdown())
     } catch (e) {
+      if (parentWatch) clearInterval(parentWatch)
       await host.close()
       release()
       throw e

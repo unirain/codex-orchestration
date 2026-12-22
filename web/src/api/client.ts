@@ -199,6 +199,18 @@ export class WorkbenchApiClient {
     })
   }
 
+  async stopRepo(repoKey: string, repository: string): Promise<{ repo: RepoSummary }> {
+    return this.post<{ repo: RepoSummary }>(`/api/v1/repos/${encodeURIComponent(repoKey)}/stop`, {
+      repository,
+    })
+  }
+
+  async restartRepo(repoKey: string, repository: string): Promise<{ repo: RepoSummary }> {
+    return this.post<{ repo: RepoSummary }>(`/api/v1/repos/${encodeURIComponent(repoKey)}/restart`, {
+      repository,
+    })
+  }
+
   async getWorkbench(repoKey: string): Promise<WorkbenchView> {
     return this.get<WorkbenchView>(`/api/v1/repos/${encodeURIComponent(repoKey)}/workbench`)
   }

@@ -744,4 +744,28 @@ describe('Local Web Workbench — Project Onboarding & Binding Management', () =
       expect(screen.getByTestId('trace-panel-detail')).toHaveTextContent('这是一句普通问候')
     })
   })
+
+  it('surfaces stale-code restart pill in Topbar and daemon restart/stop controls in ControlPanel', async () => {
+    const state = createDefaultFixtureState()
+    state.repos[0].staleCode = true
+    const harness = createContractHarness(state)
+    render(<App storeOptions={{ apiClient: harness.apiClient, eventSourceFactory: harness.eventSourceFactory, batchWindowMs: 5 }} />)
+
+    // Topbar shows stale-code restart pill and clicking it restarts daemon and clears stale badge
+    const staleBtn = await screen.findByTestId('topbar-restart-stale-btn')
+    fireEvent.click(staleBtn)
+    await waitFor(() => {
+      expect(screen.queryByTestId('topbar-restart-stale-btn')).toBeNull()
+    })
+    expect(harness.calls.some((c) => c.url.endsWith('/org__demo/restart'))).toBe(true)
+
+    // ControlPanel exposes restart & stop buttons
+    fireEvent.click(screen.getByTestId('tab-ctrl'))
+    const stopBtn = await screen.findByTestId('stop-repo-btn')
+    fireEvent.click(stopBtn)
+    await waitFor(() => {
+      expect(screen.getByTestId('activate-repo-btn')).toBeInTheDocument()
+    })
+    expect(harness.calls.some((c) => c.url.endsWith('/org__demo/stop'))).toBe(true)
+  })
 })

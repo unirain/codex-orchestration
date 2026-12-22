@@ -75,6 +75,7 @@ export interface WorkbenchView {
   stream: string
   repo: string
   instanceId: string
+  codeStamp?: string
   remoteWrites: boolean
   githubAccount: string | null
   slots: {
@@ -174,6 +175,7 @@ export class ChatHost {
   }
   workbenchView(extras: {
     instanceId: string
+    codeStamp?: string
     latestActivitySeq: number
     deniedTargetsByTicket: ReadonlyMap<string, readonly string[]>
     secrets: readonly string[]
@@ -301,6 +303,7 @@ export class ChatHost {
       stream: String(setting('chat-stream')),
       repo: this.config.repository,
       instanceId: extras.instanceId,
+      ...(extras.codeStamp ? { codeStamp: extras.codeStamp } : {}),
       remoteWrites: setting('allow-write') === 'yes',
       githubAccount: this.config.github?.account ?? null,
       slots: {

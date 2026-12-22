@@ -788,6 +788,30 @@ export function createContractHarness(state: ContractFixtureState = createDefaul
       return jsonResponse(200, { repo: updated })
     }
 
+    if (method === 'POST' && subPath === 'stop') {
+      const updated: RepoSummary = {
+        ...repo,
+        state: 'stopped',
+        instanceId: null,
+        staleCode: false,
+        runningTickets: 0,
+        activeInitiatives: 0,
+      }
+      state.repos = state.repos.map((r) => (r.repoKey === repoKey ? updated : r))
+      return jsonResponse(200, { repo: updated })
+    }
+
+    if (method === 'POST' && subPath === 'restart') {
+      const updated: RepoSummary = {
+        ...repo,
+        state: 'connected',
+        staleCode: false,
+        instanceId: `inst-${repoKey}-restarted`,
+      }
+      state.repos = state.repos.map((r) => (r.repoKey === repoKey ? updated : r))
+      return jsonResponse(200, { repo: updated })
+    }
+
     if (method === 'GET' && subPath === 'workbench') {
       const wb = state.workbenches[repoKey]
       if (!wb) return jsonResponse(503, { code: 'HOST_UNAVAILABLE', error: 'Host stopped' })

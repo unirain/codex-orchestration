@@ -28,6 +28,9 @@ export interface ControlPanelProps {
   onStartDirected: (ticketId: string) => void
   onOpenInitiative?: (initiativeIdOrSlug: string) => void
   onLoadTrace?: (query: { ticket: string }) => Promise<TraceResponse | null>
+  repoActionBusy?: boolean
+  onRestartRepo?: (repoKey: string) => void
+  onStopRepo?: (repoKey: string) => void
 }
 
 function formatStage(stage?: TicketStage): string {
@@ -75,6 +78,9 @@ export const ControlPanel: React.FC<ControlPanelProps> = React.memo(function Con
   traceByKey = {},
   onOpenInitiative,
   onLoadTrace,
+  repoActionBusy = false,
+  onRestartRepo,
+  onStopRepo,
 }) {
   const [expandedSeqs, setExpandedSeqs] = useState<Record<number, boolean>>({})
   const [loadingSeq, setLoadingSeq] = useState<number | null>(null)
@@ -140,6 +146,57 @@ export const ControlPanel: React.FC<ControlPanelProps> = React.memo(function Con
       <div className="block">
         <div className="block-title">当前仓库运行态</div>
         <div className="kv">
+          <div className="kv-k">后台进程</div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            <span
+              className={`count-pill ${
+                activeRepo.state === 'connected'
+                  ? activeRepo.staleCode
+                    ? 'amber'
+                    : 'green'
+                  : activeRepo.state === 'error'
+                    ? 'red'
+                    : ''
+              }`}
+              data-testid="repo-daemon-state"
+            >
+              {activeRepo.state === 'connected'
+                ? activeRepo.staleCode
+                  ? '运行中 · 代码已更新'
+                  : '运行中'
+                : activeRepo.state === 'legacy'
+                  ? '运行中 (legacy)'
+                  : activeRepo.state === 'starting'
+                    ? '启动中…'
+                    : activeRepo.state === 'error'
+                      ? '异常'
+                      : '已停止'}
+            </span>
+            {onRestartRepo && (
+              <button
+                type="button"
+                className={`flat-btn ${activeRepo.staleCode ? 'primary' : ''}`}
+                style={{ height: 24, padding: '0 8px', fontSize: 12 }}
+                disabled={repoActionBusy || activeRepo.state === 'starting'}
+                onClick={() => onRestartRepo(activeRepo.repoKey)}
+                data-testid="restart-repo-btn"
+              >
+                {repoActionBusy ? '处理中…' : '重启后台'}
+              </button>
+            )}
+            {onStopRepo && (activeRepo.state === 'connected' || activeRepo.state === 'legacy' || activeRepo.state === 'error') && (
+              <button
+                type="button"
+                className="flat-btn subtle"
+                style={{ height: 24, padding: '0 8px', fontSize: 12 }}
+                disabled={repoActionBusy}
+                onClick={() => onStopRepo(activeRepo.repoKey)}
+                data-testid="stop-repo-btn"
+              >
+                停止后台
+              </button>
+            )}
+          </div>
           <div className="kv-k">并发槽位</div>
           <div className="mono" data-testid="slots-summary">
             {slots

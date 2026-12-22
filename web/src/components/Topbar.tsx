@@ -13,6 +13,8 @@ export interface TopbarProps {
   onToggleTheme: () => void
   onOpenCmd: () => void
   onOpenGrant: () => void
+  onRestartRepo?: (repoKey: string) => void
+  repoActionBusy?: boolean
 }
 
 function repoDotClass(repo: RepoSummary | null): string {
@@ -36,6 +38,8 @@ export const Topbar: React.FC<TopbarProps> = React.memo(function Topbar({
   onToggleTheme,
   onOpenCmd,
   onOpenGrant,
+  onRestartRepo,
+  repoActionBusy = false,
 }) {
   const grantDisabled =
     !activeRepo ||
@@ -82,6 +86,18 @@ export const Topbar: React.FC<TopbarProps> = React.memo(function Topbar({
               <span className="count-pill amber" data-testid="legacy-badge">
                 兼容模式 (legacy)
               </span>
+            )}
+            {activeRepo?.staleCode && onRestartRepo && (
+              <button
+                type="button"
+                className="count-pill amber"
+                disabled={repoActionBusy}
+                onClick={() => onRestartRepo(activeRepo.repoKey)}
+                title="检测到后端源码已变更，点击平滑重启该仓库后台以加载最新代码"
+                data-testid="topbar-restart-stale-btn"
+              >
+                {repoActionBusy ? '重启中…' : '代码已更新 · 重启'}
+              </button>
             )}
           </div>
           <span className="sep" />
