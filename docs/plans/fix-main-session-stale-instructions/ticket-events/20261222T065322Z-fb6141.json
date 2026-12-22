@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20261222T065322Z-fb6141",
+  "ticket": "fix-main-session-stale-instructions",
+  "type": "phase",
+  "at": "2026-12-22T06:53:22Z",
+  "seq": 1797922402294198000,
+  "branch": "master",
+  "data": {
+    "phase": "Done",
+    "reason": "Verified with independent implementation-check PASS and 147/147 tests passing"
+  }
+}

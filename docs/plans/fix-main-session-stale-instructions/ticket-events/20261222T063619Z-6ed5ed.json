@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20261222T063619Z-6ed5ed",
+  "ticket": "fix-main-session-stale-instructions",
+  "type": "phase",
+  "at": "2026-12-22T06:36:19Z",
+  "seq": 1797921379841714000,
+  "branch": "master",
+  "data": {
+    "phase": "Verifying",
+    "reason": "Implementation and regression tests passing (147/147)"
+  }
+}

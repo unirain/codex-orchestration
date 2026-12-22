@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "id": "20261222T065226Z-c806c7",
+  "ticket": "fix-main-session-stale-instructions",
+  "type": "verification",
+  "at": "2026-12-22T06:52:26Z",
+  "seq": 1797922346688088000,
+  "branch": "master",
+  "data": {
+    "stage": "check",
+    "verdict": "pass",
+    "scope": "fix",
+    "task": "",
+    "evaluator_mode": "isolated-subagent",
+    "commit": "b585f9b3d2aa5c34435f06347c18269b496064fa",
+    "report": "/Users/lim/workspace/code/unirain/codex-orchestration/.codex/tickets/reviews/fix-main-session-stale-instructions-check-b585f9b3-r2.md",
+    "note": "PASS — READY FOR HUMAN ACCEPTANCE: 16/16 targeted and 147/147 full tests pass; prior src/host/trace.ts session-scoping and cross-rotation retry span-selection findings plus host_turns DDL nit resolved and verified with regression tests; zero codebase mutation confirmed.",
+    "mandate_docs": []
+  }
+}

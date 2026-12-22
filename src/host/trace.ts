@@ -665,11 +665,17 @@ export class TraceRecorder {
       typeof input === 'number'
         ? { totalTokens: input, totalUsage: { totalTokens: input } }
         : input
-    const row = this.db
-      .prepare(
-        "SELECT id, sessionRef FROM host_trace_spans WHERE kind='turn' AND owner=? AND runRef=? ORDER BY seq DESC LIMIT 1",
-      )
-      .get(owner, runRef) as { id: string; sessionRef: string | null } | undefined
+    const row = (normalized.threadId
+      ? this.db
+          .prepare(
+            "SELECT id, sessionRef FROM host_trace_spans WHERE kind='turn' AND owner=? AND runRef=? AND (sessionRef IS NULL OR sessionRef=?) ORDER BY seq DESC LIMIT 1",
+          )
+          .get(owner, runRef, normalized.threadId)
+      : this.db
+          .prepare(
+            "SELECT id, sessionRef FROM host_trace_spans WHERE kind='turn' AND owner=? AND runRef=? ORDER BY seq DESC LIMIT 1",
+          )
+          .get(owner, runRef)) as { id: string; sessionRef: string | null } | undefined
     const curr: TokenUsageBreakdown = normalized.totalUsage ?? { totalTokens: normalized.totalTokens }
     const threadId = normalized.threadId ?? row?.sessionRef ?? null
     let turnUsage: TraceUsage
@@ -717,10 +723,21 @@ export class TraceRecorder {
       .run(turnUsage.totalTokens, JSON.stringify(turnUsage), row.id)
   }
 
-  finishTurnByRun(owner: string, runRef: string, input: RecordSpanFinishInput) {
-    const row = this.db
-      .prepare("SELECT id, startedAt FROM host_trace_spans WHERE kind='turn' AND owner=? AND runRef=? ORDER BY seq DESC LIMIT 1")
-      .get(owner, runRef) as { id: string; startedAt: number } | undefined
+  finishTurnByRun(
+    owner: string,
+    runRef: string,
+    input: RecordSpanFinishInput,
+    sessionRef?: string | null,
+  ) {
+    const row = (sessionRef
+      ? this.db
+          .prepare(
+            "SELECT id, startedAt FROM host_trace_spans WHERE kind='turn' AND owner=? AND runRef=? AND (sessionRef IS NULL OR sessionRef=?) ORDER BY seq DESC LIMIT 1",
+          )
+          .get(owner, runRef, sessionRef)
+      : this.db
+          .prepare("SELECT id, startedAt FROM host_trace_spans WHERE kind='turn' AND owner=? AND runRef=? ORDER BY seq DESC LIMIT 1")
+          .get(owner, runRef)) as { id: string; startedAt: number } | undefined
     if (!row) return
     this.finishSpan(row.id, input)
   }
@@ -822,11 +839,15 @@ export class TraceRecorder {
     return id
   }
 
-  private lookupUsageTokens(role: string, runRef: string | null): number | null {
+  private lookupUsageTokens(role: string, sessionRef: string | null, runRef: string | null): number | null {
     if (!runRef) return null
-    const row = this.db
-      .prepare('SELECT total FROM worker_usage WHERE role=? AND turnId=? LIMIT 1')
-      .get(role, runRef) as { total?: number } | undefined
+    const row = (sessionRef
+      ? this.db
+          .prepare('SELECT total FROM worker_usage WHERE role=? AND threadId=? AND turnId=? LIMIT 1')
+          .get(role, sessionRef, runRef)
+      : this.db
+          .prepare('SELECT total FROM worker_usage WHERE role=? AND turnId=? LIMIT 1')
+          .get(role, runRef)) as { total?: number } | undefined
     return typeof row?.total === 'number' ? row.total : null
   }
 
@@ -890,6 +911,7 @@ export class TraceRecorder {
   private spansByAssignmentOrRun(
     owner: string,
     assignmentId: string | null,
+    sessionRef: string | null,
     runRef: string | null,
   ): SpanRow[] {
     const clauses: string[] = []
@@ -899,8 +921,13 @@ export class TraceRecorder {
       params.push(assignmentId)
     }
     if (runRef) {
-      clauses.push('runRef=?')
-      params.push(runRef)
+      if (sessionRef) {
+        clauses.push('(runRef=? AND (sessionRef IS NULL OR sessionRef=?))')
+        params.push(runRef, sessionRef)
+      } else {
+        clauses.push('runRef=?')
+        params.push(runRef)
+      }
     }
     if (clauses.length === 0) return []
     return this.db
@@ -928,8 +955,23 @@ export class TraceRecorder {
     fallbackRequest: unknown
     secrets: readonly string[]
   }): TraceTurnGroup {
-    const rows = this.spansByAssignmentOrRun(params.owner, params.assignmentId, params.runRef)
-    const turnRow = rows.find((r) => r.kind === 'turn')
+    const rows = this.spansByAssignmentOrRun(
+      params.owner,
+      params.assignmentId,
+      params.sessionRef,
+      params.runRef,
+    )
+    const turnRows = rows.filter((r) => r.kind === 'turn')
+    const turnRow =
+      (params.runRef
+        ? turnRows.findLast(
+            (r) =>
+              r.runRef === params.runRef &&
+              (!params.sessionRef || !r.sessionRef || r.sessionRef === params.sessionRef),
+          )
+        : undefined) ??
+      (params.sessionRef ? turnRows.findLast((r) => r.sessionRef === params.sessionRef) : undefined) ??
+      turnRows.at(-1)
     const toolRows = rows.filter((r) => r.kind === 'tool')
     const provider = turnRow?.provider ?? this.config.provider
     const model = turnRow?.model ?? params.fallbackModel
@@ -938,7 +980,11 @@ export class TraceRecorder {
     const tokens =
       storedUsage?.totalTokens ??
       turnRow?.tokens ??
-      this.lookupUsageTokens(params.role, turnRow?.runRef ?? params.runRef)
+      this.lookupUsageTokens(
+        params.role,
+        turnRow?.sessionRef ?? params.sessionRef,
+        turnRow?.runRef ?? params.runRef,
+      )
     const usage: TraceUsage | null =
       storedUsage ??
       (tokens !== null
@@ -1083,6 +1129,7 @@ export class TraceRecorder {
           text: string
           turn: string | null
           state: string
+          thread?: string | null
         }>)
       : (this.db
           .prepare("SELECT * FROM host_turns WHERE owner='main' AND ids LIKE ? ORDER BY rowid ASC")
@@ -1092,6 +1139,7 @@ export class TraceRecorder {
           text: string
           turn: string | null
           state: string
+          thread?: string | null
         }>)
 
     for (const mt of mainTurnRows) {
@@ -1106,7 +1154,7 @@ export class TraceRecorder {
           assignmentId: mt.assignment,
           initiativeId: linkedInit?.id ?? null,
           ticketId: latestDecision?.ticketId ?? null,
-          sessionRef: mainSession.thread,
+          sessionRef: mt.thread ?? mainSession.thread,
           runRef: mt.turn,
           fallbackState: mt.state,
           fallbackModel: mainSession.model ?? this.config.mainModel ?? null,

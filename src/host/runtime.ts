@@ -21,6 +21,7 @@ import { prepareStore, formatVersion } from './storage.ts'
 import {
   RoleHandlers,
   MAIN_INSTRUCTIONS,
+  MAIN_SESSION_FINGERPRINT,
   DESIGN_INSTRUCTIONS,
   WORKER_INSTRUCTIONS,
   type RouteInitiativeArgs,
@@ -153,15 +154,19 @@ export class Host {
     const db = this.domain.db
     db.exec(`CREATE TABLE IF NOT EXISTS host_settings(id TEXT PRIMARY KEY,value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS host_sessions(owner TEXT PRIMARY KEY,thread TEXT NOT NULL UNIQUE,model TEXT,source TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS host_session_spec(owner TEXT PRIMARY KEY,thread TEXT NOT NULL,fingerprint TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS host_model_choice(owner TEXT PRIMARY KEY,requestedModel TEXT);
       CREATE TABLE IF NOT EXISTS host_environment(seq INTEGER PRIMARY KEY, ticket TEXT, assignment TEXT, imageRef TEXT, imageId TEXT,
       codexVersion TEXT,directory TEXT,branch TEXT,baseBranch TEXT,baseCommit TEXT);
       CREATE TABLE IF NOT EXISTS host_turns(id TEXT PRIMARY KEY,owner TEXT NOT NULL,assignment TEXT NOT NULL,ids TEXT NOT NULL,text TEXT NOT NULL,
-      turn TEXT,state TEXT NOT NULL,attempt INTEGER NOT NULL DEFAULT 0,due INTEGER NOT NULL DEFAULT 0);
+      turn TEXT,state TEXT NOT NULL,attempt INTEGER NOT NULL DEFAULT 0,due INTEGER NOT NULL DEFAULT 0,thread TEXT);
       CREATE TABLE IF NOT EXISTS host_messages(id TEXT PRIMARY KEY,text TEXT NOT NULL,ticket TEXT,kind TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS host_faults(owner TEXT PRIMARY KEY,message TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS host_test_tree(id TEXT PRIMARY KEY,ticket TEXT NOT NULL,tree TEXT);
       CREATE TABLE IF NOT EXISTS host_recovery(owner TEXT PRIMARY KEY);`)
+    if (!db.prepare('PRAGMA table_info(host_turns)').all().some((row) => row.name === 'thread')) {
+      db.exec('ALTER TABLE host_turns ADD COLUMN thread TEXT')
+    }
     const secrets = () => [process.env[config.modelKeyEnv] ?? ''].filter(Boolean)
     this.supervision = new Supervision(this.domain, {
       excerptBytes: config.excerptBytes,
@@ -1405,6 +1410,14 @@ export class Host {
       )
       .get(owner) as unknown as SessionRow | undefined
   }
+  private needsMainRotation(threadId?: string): boolean {
+    const boundThread = threadId ?? this.binding(MAIN)?.thread
+    if (!boundThread) return false
+    const spec = this.db
+      .prepare('SELECT thread, fingerprint FROM host_session_spec WHERE owner=?')
+      .get(MAIN) as { thread?: string; fingerprint?: string } | undefined
+    return spec?.thread !== boundThread || spec?.fingerprint !== MAIN_SESSION_FINGERPRINT
+  }
   private async session(owner: string): Promise<Live> {
     const live = this.live.get(owner)
     if (live) return live
@@ -1654,6 +1667,17 @@ export class Host {
       cfg = this.config,
       existing = this.binding(owner),
       retained = this.disconnected.get(owner)
+    const inRecovery = Boolean(this.db.prepare('SELECT 1 FROM host_recovery WHERE owner=?').get(owner))
+    const hasInFlight =
+      main &&
+      Boolean(
+        this.db
+          .prepare("SELECT 1 FROM host_turns WHERE owner=? AND state IN ('prepared','active') LIMIT 1")
+          .get(MAIN),
+      )
+    const rotateMain =
+      main && Boolean(existing) && !inRecovery && !hasInFlight && this.needsMainRotation(existing!.thread)
+    const resumeExisting = Boolean(existing) && !rotateMain
     const apiKey = process.env[cfg.modelKeyEnv]
     if (!apiKey) throw Error('Model service credential unavailable: ' + cfg.modelKeyEnv)
     let environment: Environment | undefined,
@@ -1664,8 +1688,8 @@ export class Host {
     const saved = this.setting('model:' + (main ? 'main' : 'worker'))
     const override =
       saved === undefined ? (main ? cfg.mainModel : cfg.workerModel) : String(saved) || undefined
-    const model = existing
-      ? (existing.model ?? existing.requestedModel ?? undefined)
+    const model = resumeExisting
+      ? (existing!.model ?? existing!.requestedModel ?? undefined)
       : (override ?? (cfg.provider === 'deepseek' ? 'deepseek-flash' : undefined))
     const openStep = `session-open:${owner}:${++this.activityStepSeq}`
     const prepareStep = `prepare:${owner}:${++this.activityStepSeq}`
@@ -1674,8 +1698,12 @@ export class Host {
       kind: 'lifecycle',
       status: 'started',
       summary: main
-        ? (existing ? 'Resuming main session' : 'Opening main session')
-        : (existing ? 'Resuming worker session' : 'Opening worker session'),
+        ? (rotateMain
+            ? 'Rotating main session for updated instructions'
+            : resumeExisting
+              ? 'Resuming main session'
+              : 'Opening main session')
+        : (resumeExisting ? 'Resuming worker session' : 'Opening worker session'),
       stepKey: openStep,
     })
     try {
@@ -1809,8 +1837,8 @@ export class Host {
         instructions: main ? MAIN_INSTRUCTIONS : WORKER_INSTRUCTIONS,
       }
       let active: { turnId: string; assignmentId: string } | undefined
-      if (existing && this.db.prepare('SELECT 1 FROM host_recovery WHERE owner=?').get(owner)) {
-        const history = await session.readThread(existing.thread, true)
+      if (resumeExisting && inRecovery) {
+        const history = await session.readThread(existing!.thread, true)
         const turns = Array.isArray(history.turns) ? history.turns : []
         for (const turn of turns.filter((t) => t.status === 'inProgress')) {
           const attempts = this.db
@@ -1827,13 +1855,46 @@ export class Host {
           active = { turnId: turn.id, assignmentId: row.assignment }
         }
       }
-      const opened = existing
-        ? await session.resumeThread({ ...opts, threadId: existing.thread, active })
+      const opened = resumeExisting
+        ? await session.resumeThread({ ...opts, threadId: existing!.thread, active })
         : await session.startThread(opts)
-      this.db
-        .prepare('INSERT OR IGNORE INTO host_sessions VALUES(?,?,?,?)')
-        .run(owner, opened.threadId, opened.model ?? null, override ? 'role override' : 'runtime default')
-      if (!existing) this.db.prepare('INSERT INTO host_model_choice VALUES(?,?)').run(owner, model ?? null)
+      const sessionSource = override ? 'role override' : 'runtime default'
+      this.domain.store.atomic(() => {
+        if (rotateMain && existing) {
+          if (
+            this.db.prepare('SELECT 1 FROM host_recovery WHERE owner=?').get(MAIN) ||
+            this.db
+              .prepare("SELECT 1 FROM host_turns WHERE owner=? AND state IN ('prepared','active') LIMIT 1")
+              .get(MAIN)
+          ) {
+            throw Error('Cannot rotate main session while recovery or in-flight turn is pending')
+          }
+          this.db
+            .prepare(
+              "UPDATE host_turns SET thread=? WHERE owner=? AND thread IS NULL AND (turn IS NOT NULL OR state IN ('completed','failed','interrupted'))",
+            )
+            .run(existing.thread, MAIN)
+          this.db
+            .prepare("UPDATE host_turns SET thread=NULL WHERE owner=? AND state='retry' AND turn IS NULL")
+            .run(MAIN)
+          this.db
+            .prepare('UPDATE host_sessions SET thread=?, model=?, source=? WHERE owner=?')
+            .run(opened.threadId, opened.model ?? null, sessionSource, MAIN)
+          this.db
+            .prepare('INSERT OR REPLACE INTO host_model_choice VALUES(?,?)')
+            .run(MAIN, model ?? null)
+        } else {
+          this.db
+            .prepare('INSERT OR IGNORE INTO host_sessions VALUES(?,?,?,?)')
+            .run(owner, opened.threadId, opened.model ?? null, sessionSource)
+          if (!existing) this.db.prepare('INSERT INTO host_model_choice VALUES(?,?)').run(owner, model ?? null)
+        }
+        if (main && (!existing || rotateMain)) {
+          this.db
+            .prepare('INSERT OR REPLACE INTO host_session_spec(owner,thread,fingerprint) VALUES(?,?,?)')
+            .run(MAIN, opened.threadId, MAIN_SESSION_FINGERPRINT)
+        }
+      })
       if (environment && workspace)
         this.db
           .prepare(
@@ -1857,7 +1918,9 @@ export class Host {
         owner,
         kind: 'lifecycle',
         status: 'completed',
-        summary: (existing ? 'Session resumed' : 'Session ready') + (opened.model ? ' (' + opened.model + ')' : ''),
+        summary:
+          (rotateMain ? 'Session rotated' : resumeExisting ? 'Session resumed' : 'Session ready') +
+          (opened.model ? ' (' + opened.model + ')' : ''),
         stepKey: openStep,
       })
       return result
@@ -2173,7 +2236,9 @@ export class Host {
         .get(owner, e.assignmentId) as unknown as Call
       if (!r) throw Error('Turn started without a persisted dispatch')
       this.domain.store.atomic(() => {
-        this.db.prepare("UPDATE host_turns SET state='active',turn=? WHERE id=?").run(e.turnId, r.id)
+        this.db
+          .prepare("UPDATE host_turns SET state='active',turn=?,thread=? WHERE id=?")
+          .run(e.turnId, e.threadId, r.id)
         if (owner === MAIN) this.domain.engine.candidateDelivered(e.assignmentId)
         else {
           if (this.domain.store.tickets.get(owner)?.assignments.at(-1)?.state === 'pending')
@@ -2194,8 +2259,10 @@ export class Host {
       })
     } else if (e.type === 'completed') {
       const r = this.db
-        .prepare('SELECT * FROM host_turns WHERE owner=? AND turn=?')
-        .get(owner, e.turnId) as unknown as Call | undefined
+        .prepare(
+          'SELECT * FROM host_turns WHERE owner=? AND turn=? AND (thread IS NULL OR thread=?) ORDER BY rowid DESC LIMIT 1',
+        )
+        .get(owner, e.turnId, e.threadId) as unknown as Call | undefined
       if (!r) return
       this.domain.store.atomic(() => {
         this.db.prepare('UPDATE host_turns SET state=? WHERE id=?').run(e.status, r.id)
@@ -2205,10 +2272,15 @@ export class Host {
         }
         if (e.status === 'failed') this.failedAttempt(r, e.errorCode ?? 'Model turn failed')
       })
-      this.traces.finishTurnByRun(owner, e.turnId, {
-        status: e.status === 'completed' ? 'completed' : e.status === 'interrupted' ? 'interrupted' : 'failed',
-        error: e.errorCode ?? null,
-      })
+      this.traces.finishTurnByRun(
+        owner,
+        e.turnId,
+        {
+          status: e.status === 'completed' ? 'completed' : e.status === 'interrupted' ? 'interrupted' : 'failed',
+          error: e.errorCode ?? null,
+        },
+        e.threadId,
+      )
       this.recordActivity({
         owner,
         kind: 'lifecycle',
@@ -2281,8 +2353,10 @@ export class Host {
   }
   private async run(r: Call, live: Live) {
     if (this.stop || (r.owner !== MAIN && this.supervision.isPaused(r.owner))) return
-    this.db.prepare("UPDATE host_turns SET state='prepared',turn=NULL WHERE id=?").run(r.id)
     const binding = this.binding(r.owner)
+    this.db
+      .prepare("UPDATE host_turns SET state='prepared',turn=NULL,thread=? WHERE id=?")
+      .run(live.session.threadId ?? binding?.thread ?? null, r.id)
     const primaryTriggerId =
       r.owner === MAIN
         ? (this.domain.store.threads
@@ -2823,6 +2897,9 @@ export class Host {
         if (result === 'observing') this.observing.set(owner, Date.now() + 1000)
         this.disconnected.delete(owner)
         this.db.prepare('DELETE FROM host_recovery WHERE owner=?').run(owner)
+        if (owner === MAIN && result !== 'observing' && this.needsMainRotation()) {
+          await this.drop(MAIN)
+        }
         this.clear(owner)
         this.recordActivity({
           owner,
@@ -2845,6 +2922,9 @@ export class Host {
         },
         owner !== MAIN && this.supervision.isPaused(owner),
       )
+      if (owner === MAIN && this.needsMainRotation()) {
+        await this.drop(MAIN)
+      }
       this.clear(owner)
       this.recordActivity({
         owner,

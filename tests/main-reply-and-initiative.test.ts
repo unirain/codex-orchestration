@@ -3,6 +3,7 @@ import {
   chmodSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs'
@@ -12,7 +13,14 @@ import { test } from 'node:test'
 import { Host } from '../src/host/runtime.ts'
 import type { Config } from '../src/host/config.ts'
 import { terminalTrigger } from '../src/domain.ts'
-import { MAIN_INSTRUCTIONS, RoleHandlers } from '../src/host/tools.ts'
+import { key } from '../src/core/ids.ts'
+import {
+  MAIN_INSTRUCTIONS,
+  MAIN_SESSION_FINGERPRINT,
+  RoleHandlers,
+  mainSessionFingerprint,
+} from '../src/host/tools.ts'
+import { roleTools } from '../src/codex/tools.ts'
 
 /**
  * Controllable App Server binary implementing WS transport (main-guard compatible).
@@ -690,4 +698,514 @@ test('TraceRecorder computes per-turn token & cache deltas across multi-turn thr
   assert.match(MAIN_INSTRUCTIONS, /greetings/i)
   assert.match(MAIN_INSTRUCTIONS, /kind='reply'/)
   assert.match(MAIN_INSTRUCTIONS, /never leave a direct human greeting/i)
+})
+
+test('mainSessionFingerprint tracks both MAIN_INSTRUCTIONS and roleTools.main changes', () => {
+  assert.equal(mainSessionFingerprint(), MAIN_SESSION_FINGERPRINT)
+  assert.notEqual(mainSessionFingerprint(MAIN_INSTRUCTIONS + ' extra', roleTools.main), MAIN_SESSION_FINGERPRINT)
+  assert.notEqual(
+    mainSessionFingerprint(MAIN_INSTRUCTIONS, [
+      ...roleTools.main,
+      { name: 'extra_tool', description: 'test', inputSchema: { type: 'object' } },
+    ]),
+    MAIN_SESSION_FINGERPRINT,
+  )
+})
+
+test('Main rotates to a fresh thread after recovery when instructions/tools fingerprint is missing or stale, preserves history/traces, and reuses thread when unchanged', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'orch-main-rotate-'))
+  const repoDir = join(root, 'repo')
+  const stateDir = join(root, 'state')
+  const serverStatePath = join(root, 'codex-threads.json')
+  mkdirSync(repoDir, { recursive: true })
+  mkdirSync(stateDir, { recursive: true })
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+
+  const prevKey = process.env.WB_ROTATE_KEY
+  process.env.WB_ROTATE_KEY = 'sk-rotate-test-key'
+  t.after(() => {
+    if (prevKey === undefined) delete process.env.WB_ROTATE_KEY
+    else process.env.WB_ROTATE_KEY = prevKey
+  })
+
+  // Stateful fake Codex App Server that persists threads to disk across Host restarts
+  // and faithfully reproduces Codex's thread/resume behavior (keeps initial developerInstructions,
+  // ignoring developerInstructions passed on thread/resume).
+  const codexBin = writeControlledCodexScript(
+    root,
+    `
+    const stateFile = ${JSON.stringify(serverStatePath)}
+    function loadState() {
+      try { return JSON.parse(readFileSync(stateFile, 'utf8')) }
+      catch { return { seq: 0, turnSeq: 0, threads: {}, rpcLog: [] } }
+    }
+    function saveState(s) { writeFileSync(stateFile, JSON.stringify(s), 'utf8') }
+    const pendingCalls = new Map()
+    let callSeq = 0
+
+    function handleMessage(msg, send) {
+      if (msg.method === 'initialize') {
+        send({ id: msg.id, result: { userAgent: 'codex-orchestration/0.179.0 rotate-fixture' } })
+        return
+      }
+      if (msg.method === 'thread/start') {
+        const st = loadState()
+        const threadId = 'main-thread-' + (++st.seq)
+        st.threads[threadId] = {
+          id: threadId,
+          developerInstructions: msg.params.developerInstructions || '',
+          dynamicTools: msg.params.dynamicTools || [],
+          turns: [],
+        }
+        st.rpcLog.push({ method: 'thread/start', threadId, hasDynamicTools: Array.isArray(msg.params.dynamicTools) && msg.params.dynamicTools.length > 0 })
+        saveState(st)
+        send({ id: msg.id, result: { thread: { id: threadId, status: { type: 'idle' }, turns: [] }, model: msg.params.model || 'rotate-model' } })
+        return
+      }
+      if (msg.method === 'thread/resume') {
+        const st = loadState()
+        const thread = st.threads[msg.params.threadId]
+        if (!thread) {
+          send({ id: msg.id, error: { code: -32000, message: 'Unknown thread: ' + msg.params.threadId } })
+          return
+        }
+        // Intentionally do NOT overwrite thread.developerInstructions (matching real Codex App Server)
+        st.rpcLog.push({ method: 'thread/resume', threadId: thread.id })
+        saveState(st)
+        send({ id: msg.id, result: { thread: { id: thread.id, status: { type: 'idle' }, turns: thread.turns }, model: msg.params.model || 'rotate-model' } })
+        return
+      }
+      if (msg.method === 'thread/read') {
+        const st = loadState()
+        const thread = st.threads[msg.params.threadId]
+        if (!thread) {
+          send({ id: msg.id, error: { code: -32000, message: 'Unknown thread: ' + msg.params.threadId } })
+          return
+        }
+        st.rpcLog.push({ method: 'thread/read', threadId: thread.id })
+        saveState(st)
+        send({ id: msg.id, result: { thread: { id: thread.id, status: { type: 'idle' }, turns: thread.turns } } })
+        return
+      }
+      if (msg.method === 'turn/start') {
+        const st = loadState()
+        const thread = st.threads[msg.params.threadId]
+        const turnId = 'turn-' + (++st.turnSeq)
+        const text = msg.params.input?.[0]?.text || ''
+        const clientId = msg.params.clientUserMessageId
+        const turnObj = {
+          id: turnId,
+          status: 'inProgress',
+          itemsView: 'full',
+          items: [{ type: 'userMessage', clientId }],
+        }
+        thread.turns.push(turnObj)
+        saveState(st)
+        send({ id: msg.id, result: { turn: { id: turnId, status: 'inProgress' } } })
+
+        const readCallId = ++callSeq
+        pendingCalls.set(readCallId, { step: 'read', threadId: thread.id, turnId, text })
+        send({
+          id: readCallId,
+          method: 'item/tool/call',
+          params: { threadId: thread.id, turnId, callId: 'c-read-' + readCallId, tool: 'orchestrator_read', arguments: {} },
+        })
+        return
+      }
+      if (msg.id && pendingCalls.has(msg.id)) {
+        const meta = pendingCalls.get(msg.id)
+        pendingCalls.delete(msg.id)
+        const st = loadState()
+        const thread = st.threads[meta.threadId]
+        if (meta.step === 'read') {
+          const hasGreetingRule = thread.developerInstructions.includes('never leave a direct human greeting')
+          const routeCallId = ++callSeq
+          pendingCalls.set(routeCallId, { step: 'route', threadId: meta.threadId, turnId: meta.turnId })
+          send({
+            id: routeCallId,
+            method: 'item/tool/call',
+            params: {
+              threadId: meta.threadId,
+              turnId: meta.turnId,
+              callId: 'c-route-' + routeCallId,
+              tool: 'orchestrator_route',
+              arguments: hasGreetingRule
+                ? { kind: 'reply', replyText: '你好！来自 ' + meta.threadId, reason: 'Greeting replied on fresh instructions' }
+                : { kind: 'ignore', reason: 'Legacy ignore rule' },
+            },
+          })
+        } else if (meta.step === 'route') {
+          const turnObj = thread.turns.find((x) => x.id === meta.turnId)
+          if (turnObj) turnObj.status = 'completed'
+          saveState(st)
+          send({ method: 'turn/completed', params: { threadId: meta.threadId, turn: { id: meta.turnId, status: 'completed' } } })
+        }
+      }
+    }
+    `,
+  )
+
+  const config: Config = {
+    actor: 'me',
+    repository: 'org/rotate-demo',
+    repoDir,
+    provider: 'openai',
+    codex: codexBin,
+    modelKeyEnv: 'WB_ROTATE_KEY',
+    image: 'unused:fixture',
+  }
+
+  // Phase 1: initial Host creates main-thread-1 and records host_session_spec + host_turns.thread
+  const host1 = new Host(config, stateDir)
+  try {
+    await host1.initialize()
+    await host1.command('say', { id: 'q-1', text: '你好呀' })
+    await waitUntil(async () => {
+      await host1.tick()
+      const tr: any = await host1.command('debug-trace', { repo: 'org/rotate-demo', id: 'q-1' })
+      return tr.summary.status === 'completed'
+    })
+    assert.equal(host1.domain.db.prepare("SELECT thread FROM host_sessions WHERE owner='main'").get()?.thread, 'main-thread-1')
+    assert.equal(
+      host1.domain.db.prepare("SELECT fingerprint FROM host_session_spec WHERE owner='main'").get()?.fingerprint,
+      MAIN_SESSION_FINGERPRINT,
+    )
+
+    // Simulate a pre-fix legacy DB + stale developerInstructions cached inside main-thread-1
+    host1.domain.db.prepare("DELETE FROM host_session_spec WHERE owner='main'").run()
+    host1.domain.db.prepare("UPDATE host_turns SET thread=NULL WHERE owner='main'").run()
+    const diskState = JSON.parse(readFileSync(serverStatePath, 'utf8'))
+    diskState.threads['main-thread-1'].developerInstructions = 'Legacy instructions. Ignore incidental conversation.'
+    writeFileSync(serverStatePath, JSON.stringify(diskState), 'utf8')
+  } finally {
+    await host1.close()
+  }
+
+  // Phase 2: restart Host — recovery reconciles main-thread-1 first, then rotates Main to main-thread-2
+  const host2 = new Host(config, stateDir)
+  try {
+    await host2.initialize()
+    await waitUntil(async () => {
+      await host2.tick()
+      return !host2.domain.db.prepare("SELECT 1 FROM host_recovery WHERE owner='main'").get()
+    })
+
+    await host2.command('say', { id: 'q-2', text: '你好' })
+    await waitUntil(async () => {
+      await host2.tick()
+      const tr: any = await host2.command('debug-trace', { repo: 'org/rotate-demo', id: 'q-2' })
+      return tr.summary.status === 'completed'
+    })
+
+    assert.equal(host2.domain.db.prepare("SELECT thread FROM host_sessions WHERE owner='main'").get()?.thread, 'main-thread-2')
+    const spec2 = host2.domain.db.prepare("SELECT thread, fingerprint FROM host_session_spec WHERE owner='main'").get()
+    assert.equal(spec2?.thread, 'main-thread-2')
+    assert.equal(spec2?.fingerprint, MAIN_SESSION_FINGERPRINT)
+
+    // Greeting MUST receive reply from main-thread-2 (not ignored by stale main-thread-1!)
+    const events2 = (await host2.command('chat-events', { after: 0 })) as Array<{ kind: string; text: string }>
+    assert.ok(events2.some((e) => e.kind === 'reply' && e.text.includes('main-thread-2')))
+
+    // Old turn is tagged with main-thread-1, new turn with main-thread-2, and Trace preserves both sessionRefs
+    const turnThreads = host2.domain.db
+      .prepare("SELECT thread, state FROM host_turns WHERE owner='main' ORDER BY rowid ASC")
+      .all() as Array<{ thread: string | null; state: string }>
+    assert.deepEqual(
+      turnThreads.map((r) => [r.thread, r.state]),
+      [
+        ['main-thread-1', 'completed'],
+        ['main-thread-2', 'completed'],
+      ],
+    )
+    const tr1: any = await host2.command('debug-trace', { repo: 'org/rotate-demo', id: 'q-1' })
+    const tr2: any = await host2.command('debug-trace', { repo: 'org/rotate-demo', id: 'q-2' })
+    assert.equal(tr1.summary.status, 'completed')
+    assert.equal(tr2.summary.status, 'completed')
+    const spanRefs = host2.domain.db
+      .prepare("SELECT triggerId, sessionRef FROM host_trace_spans WHERE owner='main' AND kind='turn' ORDER BY seq ASC")
+      .all() as Array<{ triggerId: string; sessionRef: string }>
+    assert.deepEqual(
+      spanRefs.map((r) => [r.triggerId, r.sessionRef]),
+      [
+        ['q-1', 'main-thread-1'],
+        ['q-2', 'main-thread-2'],
+      ],
+    )
+    // Verify fallback receipt lookup and thread-scoped usage lookup still isolate main-thread-1 vs main-thread-2
+    // even if two rotated threads share identical turnIds in worker_usage
+    host2.domain.db
+      .prepare("INSERT OR REPLACE INTO worker_usage(threadId,role,ticketId,turnId,total) VALUES('main-thread-1','main',NULL,'turn-1',111),('main-thread-2','main',NULL,'turn-1',222)")
+      .run()
+    host2.domain.db.prepare("DELETE FROM host_trace_spans WHERE triggerId='q-1'").run()
+    const tr1Fallback: any = await host2.command('debug-trace', { repo: 'org/rotate-demo', id: 'q-1' })
+    assert.ok(tr1Fallback.turns[0].tools.some((tool: { tool: string }) => tool.tool === 'orchestrator_route'))
+    assert.equal(tr1Fallback.turns[0].tokens, 111)
+
+    // Simulate a subsequent instruction/tool fingerprint change
+    host2.domain.db
+      .prepare("UPDATE host_session_spec SET fingerprint='previous-code-fingerprint' WHERE owner='main'")
+      .run()
+  } finally {
+    await host2.close()
+  }
+
+  // Phase 3: restart with stale fingerprint -> recovers cleanly against main-thread-2 (ignoring retired main-thread-1),
+  // then rotates to main-thread-3
+  const host3 = new Host(config, stateDir)
+  try {
+    await host3.initialize()
+    await waitUntil(async () => {
+      await host3.tick()
+      return !host3.domain.db.prepare("SELECT 1 FROM host_recovery WHERE owner='main'").get()
+    })
+    assert.equal(host3.domain.db.prepare("SELECT message FROM host_faults WHERE owner='main'").get(), undefined)
+
+    await host3.command('say', { id: 'q-3', text: '再问好一次' })
+    await waitUntil(async () => {
+      await host3.tick()
+      const tr: any = await host3.command('debug-trace', { repo: 'org/rotate-demo', id: 'q-3' })
+      return tr.summary.status === 'completed'
+    })
+    assert.equal(host3.domain.db.prepare("SELECT thread FROM host_sessions WHERE owner='main'").get()?.thread, 'main-thread-3')
+  } finally {
+    await host3.close()
+  }
+
+  // Phase 4: restart with UNCHANGED fingerprint -> recovers cleanly and REUSES main-thread-3 (no extra rotation)
+  const host4 = new Host(config, stateDir)
+  try {
+    const rpcCountBefore = JSON.parse(readFileSync(serverStatePath, 'utf8')).rpcLog.filter(
+      (e: { method: string }) => e.method === 'thread/start',
+    ).length
+    await host4.initialize()
+    await waitUntil(async () => {
+      await host4.tick()
+      return !host4.domain.db.prepare("SELECT 1 FROM host_recovery WHERE owner='main'").get()
+    })
+    await host4.command('say', { id: 'q-4', text: '你好呀 4' })
+    await waitUntil(async () => {
+      await host4.tick()
+      const tr: any = await host4.command('debug-trace', { repo: 'org/rotate-demo', id: 'q-4' })
+      return tr.summary.status === 'completed'
+    })
+    assert.equal(host4.domain.db.prepare("SELECT thread FROM host_sessions WHERE owner='main'").get()?.thread, 'main-thread-3')
+    const rpcCountAfter = JSON.parse(readFileSync(serverStatePath, 'utf8')).rpcLog.filter(
+      (e: { method: string }) => e.method === 'thread/start',
+    ).length
+    assert.equal(rpcCountAfter, rpcCountBefore)
+  } finally {
+    await host4.close()
+  }
+})
+
+test('Main crash during in-flight turn with stale fingerprint recovers/interrupts old thread first, then rotates and finishes retry on new thread', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'orch-main-inflight-rotate-'))
+  const repoDir = join(root, 'repo')
+  const stateDir = join(root, 'state')
+  const serverStatePath = join(root, 'codex-inflight.json')
+  mkdirSync(repoDir, { recursive: true })
+  mkdirSync(stateDir, { recursive: true })
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+
+  const prevKey = process.env.WB_INFLIGHT_KEY
+  process.env.WB_INFLIGHT_KEY = 'sk-inflight-test-key'
+  t.after(() => {
+    if (prevKey === undefined) delete process.env.WB_INFLIGHT_KEY
+    else process.env.WB_INFLIGHT_KEY = prevKey
+  })
+
+  const codexBin = writeControlledCodexScript(
+    root,
+    `
+    const stateFile = ${JSON.stringify(serverStatePath)}
+    function loadState() { return JSON.parse(readFileSync(stateFile, 'utf8')) }
+    function saveState(s) { writeFileSync(stateFile, JSON.stringify(s), 'utf8') }
+    const pendingCalls = new Map()
+    let callSeq = 0
+
+    function handleMessage(msg, send) {
+      if (msg.method === 'initialize') {
+        send({ id: msg.id, result: { userAgent: 'codex-orchestration/0.179.0 inflight-fixture' } })
+        return
+      }
+      if (msg.method === 'thread/start') {
+        const st = loadState()
+        const threadId = 'main-thread-' + (++st.seq)
+        st.threads[threadId] = { id: threadId, turns: [] }
+        st.events.push('start:' + threadId)
+        saveState(st)
+        send({ id: msg.id, result: { thread: { id: threadId, status: { type: 'idle' }, turns: [] }, model: 'fixture-model' } })
+        return
+      }
+      if (msg.method === 'thread/resume') {
+        const st = loadState()
+        const thread = st.threads[msg.params.threadId]
+        st.events.push('resume:' + thread.id)
+        saveState(st)
+        const hasActive = thread.turns.some((x) => x.status === 'inProgress')
+        send({ id: msg.id, result: { thread: { id: thread.id, status: { type: hasActive ? 'active' : 'idle' }, turns: thread.turns }, model: 'fixture-model' } })
+        return
+      }
+      if (msg.method === 'thread/read') {
+        const st = loadState()
+        const thread = st.threads[msg.params.threadId]
+        send({ id: msg.id, result: { thread: { id: thread.id, status: { type: 'idle' }, turns: thread.turns } } })
+        return
+      }
+      if (msg.method === 'turn/interrupt') {
+        const st = loadState()
+        const thread = st.threads[msg.params.threadId]
+        const turnObj = thread.turns.find((x) => x.id === msg.params.turnId)
+        if (turnObj) turnObj.status = 'interrupted'
+        st.events.push('interrupt:' + thread.id + ':' + msg.params.turnId)
+        saveState(st)
+        send({ id: msg.id, result: {} })
+        send({ method: 'turn/completed', params: { threadId: thread.id, turn: { id: msg.params.turnId, status: 'interrupted' } } })
+        return
+      }
+      if (msg.method === 'turn/start') {
+        const st = loadState()
+        const thread = st.threads[msg.params.threadId]
+        const turnId = 'turn-' + (++st.turnSeq)
+        thread.turns.push({
+          id: turnId,
+          status: 'inProgress',
+          itemsView: 'full',
+          items: [{ type: 'userMessage', clientId: msg.params.clientUserMessageId }],
+        })
+        st.events.push('turn:' + thread.id + ':' + turnId)
+        saveState(st)
+        send({ id: msg.id, result: { turn: { id: turnId, status: 'inProgress' } } })
+
+        const readCallId = ++callSeq
+        pendingCalls.set(readCallId, { step: 'read', threadId: thread.id, turnId })
+        send({
+          id: readCallId,
+          method: 'item/tool/call',
+          params: { threadId: thread.id, turnId, callId: 'c-read-' + readCallId, tool: 'orchestrator_read', arguments: {} },
+        })
+        return
+      }
+      if (msg.id && pendingCalls.has(msg.id)) {
+        const meta = pendingCalls.get(msg.id)
+        pendingCalls.delete(msg.id)
+        const st = loadState()
+        const thread = st.threads[meta.threadId]
+        if (meta.step === 'read') {
+          const routeCallId = ++callSeq
+          pendingCalls.set(routeCallId, { step: 'route', threadId: meta.threadId, turnId: meta.turnId })
+          send({
+            id: routeCallId,
+            method: 'item/tool/call',
+            params: {
+              threadId: meta.threadId,
+              turnId: meta.turnId,
+              callId: 'c-route-' + routeCallId,
+              tool: 'orchestrator_route',
+              arguments: { kind: 'reply', replyText: '恢复后在新线程回复：' + meta.threadId, reason: 'Recovered and rotated' },
+            },
+          })
+        } else if (meta.step === 'route') {
+          const turnObj = thread.turns.find((x) => x.id === meta.turnId)
+          if (turnObj) turnObj.status = 'completed'
+          saveState(st)
+          send({ method: 'turn/completed', params: { threadId: meta.threadId, turn: { id: meta.turnId, status: 'completed' } } })
+        }
+      }
+    }
+    `,
+  )
+
+  const config: Config = {
+    actor: 'me',
+    repository: 'org/inflight-rotate',
+    repoDir,
+    provider: 'openai',
+    codex: codexBin,
+    modelKeyEnv: 'WB_INFLIGHT_KEY',
+    image: 'unused:fixture',
+  }
+
+  // Seed a crashed in-flight Main assess turn on main-thread-1 with stale fingerprint
+  const seed = new Host(config, stateDir)
+  let evalId: string
+  let dispatchId: string
+  try {
+    seed.domain.engine.receive(terminalTrigger('q-inflight', '你好，崩了能恢复吗', 'me'))
+    seed.domain.engine.evaluateDue()
+    evalId = seed.domain.engine.candidate('q-inflight')!.evalId
+    dispatchId = key('assess', evalId)
+    seed.domain.db.prepare("INSERT INTO host_sessions VALUES('main','main-thread-1','fixture-model','runtime default')").run()
+    seed.domain.db.prepare("INSERT INTO host_session_spec VALUES('main','main-thread-1','stale-fingerprint')").run()
+    seed.domain.db
+      .prepare("INSERT INTO host_turns(id,owner,assignment,ids,text,turn,state,attempt,due,thread) VALUES(?,'main',?,'[]','Evaluate pending','turn-old-active','active',0,0,'main-thread-1')")
+      .run(dispatchId, evalId)
+    seed.domain.db
+      .prepare(
+        "INSERT INTO host_trace_spans(id,seq,owner,role,component,kind,name,triggerId,assignmentId,sessionRef,runRef,provider,model,status,startedAt) VALUES(?,1,'main','main','Main','turn','main.route','q-inflight',?,'main-thread-1','turn-old-active','openai','fixture-model','running',?)",
+      )
+      .run(`turn:${dispatchId}:0`, evalId, Date.now() - 1000)
+    writeFileSync(
+      serverStatePath,
+      JSON.stringify({
+        seq: 1,
+        turnSeq: 1,
+        events: [],
+        threads: {
+          'main-thread-1': {
+            id: 'main-thread-1',
+            turns: [
+              {
+                id: 'turn-old-active',
+                status: 'inProgress',
+                itemsView: 'full',
+                items: [{ type: 'userMessage', clientId: key('turn-input', dispatchId, '0') }],
+              },
+            ],
+          },
+        },
+      }),
+      'utf8',
+    )
+  } finally {
+    await seed.close()
+  }
+
+  // Restart Host: must interrupt main-thread-1 first, then rotate to main-thread-2 and complete the retry
+  const recovered = new Host(config, stateDir)
+  try {
+    await recovered.initialize()
+    await waitUntil(async () => {
+      await recovered.tick()
+      const events = (await recovered.command('chat-events', { after: 0 })) as Array<{ kind: string; text: string }>
+      return events.some((e) => e.kind === 'reply' && e.text.includes('main-thread-2'))
+    })
+
+    const st = JSON.parse(readFileSync(serverStatePath, 'utf8'))
+    assert.deepEqual(st.events, [
+      'resume:main-thread-1',
+      'interrupt:main-thread-1:turn-old-active',
+      'start:main-thread-2',
+      'turn:main-thread-2:turn-2',
+    ])
+    assert.equal(recovered.domain.db.prepare("SELECT thread FROM host_sessions WHERE owner='main'").get()?.thread, 'main-thread-2')
+    const finalTurn = recovered.domain.db
+      .prepare('SELECT state, thread, turn, attempt FROM host_turns WHERE id=?')
+      .get(dispatchId)
+    assert.equal(finalTurn?.state, 'completed')
+    assert.equal(finalTurn?.thread, 'main-thread-2')
+    assert.equal(finalTurn?.turn, 'turn-2')
+    assert.equal(finalTurn?.attempt, 1)
+
+    // Debug Trace must select the completed rotated attempt-1 turn span rather than the interrupted attempt-0 span
+    const traceAfterRetry: any = await recovered.command('debug-trace', {
+      repo: 'org/inflight-rotate',
+      id: 'q-inflight',
+    })
+    assert.equal(traceAfterRetry.summary.status, 'completed')
+    assert.equal(traceAfterRetry.turns[0].id, `turn:${dispatchId}:1`)
+    assert.equal(traceAfterRetry.turns[0].status, 'completed')
+  } finally {
+    await recovered.close()
+  }
 })

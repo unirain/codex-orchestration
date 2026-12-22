@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "id": "20261222T062639Z-f1adfb",
+  "ticket": "fix-main-session-stale-instructions",
+  "type": "created",
+  "at": "2026-12-22T06:26:39Z",
+  "seq": 1797920799044971000,
+  "branch": "master",
+  "data": {
+    "kind": "fix",
+    "title": "Rotate Main session thread when instructions or tools change",
+    "parent": null,
+    "goal": "Track Main session prompt and tool definition fingerprint in SQLite and rotate Main to a fresh Codex thread after recovery whenever MAIN_INSTRUCTIONS or roleTools.main changes, while keeping recovery, trace attribution, and turn idempotency intact."
+  }
+}

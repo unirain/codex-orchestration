@@ -145,3 +145,57 @@ test('pending Main Eval gets exactly one new assess attempt after verified stop;
     assert.equal(r.assignment,evalId)
   }
 })
+
+test('recovery ignores retired terminal turns from previous Main threads while still blocking orphaned in-flight turns', async t => {
+  const h = fixture(); t.after(h.close)
+  const { d } = h
+  d.db.exec('ALTER TABLE host_turns ADD COLUMN thread TEXT')
+  d.db.prepare("INSERT INTO host_sessions VALUES ('main','thread-main-v2',NULL,'runtime')").run()
+  // Retired terminal turn from previous thread-main-v1 (not present in thread-main-v2 history)
+  d.db.prepare("INSERT INTO host_turns(id,owner,assignment,ids,text,turn,state,thread) VALUES('old-assess','main','eval-old','[]','assess','turn-old','completed','thread-main-v1')").run()
+  // Current completed turn on thread-main-v2
+  d.db.prepare("INSERT INTO host_turns(id,owner,assignment,ids,text,turn,state,thread) VALUES('cur-assess','main','eval-cur','[]','assess','turn-cur','completed','thread-main-v2')").run()
+  h.mark('main')
+
+  await recoverOwner(d, 'main', async (threadId) => {
+    assert.equal(threadId, 'thread-main-v2')
+    return { turns: [remote('turn-cur', 'cur-assess')] }
+  }, forbidInterrupt, false)
+  assert.equal(d.db.prepare("SELECT count(*) AS n FROM host_recovery WHERE owner='main'").get()!.n, 0)
+
+  // An orphaned in-flight turn belonging to a retired thread must still block recovery
+  d.db.prepare("INSERT INTO host_turns(id,owner,assignment,ids,text,turn,state,thread) VALUES('orphan-assess','main','eval-orphan','[]','assess','turn-orphan','active','thread-main-v1')").run()
+  h.mark('main')
+  await assert.rejects(
+    recoverOwner(d, 'main', async () => ({ turns: [remote('turn-cur', 'cur-assess')] }), forbidInterrupt, false),
+    /Recovery blocked: in-flight turn belongs to a different thread/,
+  )
+  assert.equal(d.db.prepare("SELECT count(*) AS n FROM host_recovery WHERE owner='main'").get()!.n, 1)
+})
+
+test('pending Main Eval retry reset clears thread column so rotated Main thread can dispatch it', async t => {
+  const h = fixture(); t.after(h.close)
+  const { d } = h
+  d.db.exec('ALTER TABLE host_turns ADD COLUMN thread TEXT')
+  h.receive('unowned-rot', 'handle after restart'); d.engine.handback(h.owner, 'unowned-rot', 'out of scope'); d.engine.evaluateDue()
+  const evalId = d.engine.candidate('unowned-rot')!.evalId
+  const dispatch = key('assess', evalId)
+  h.mark('main')
+  d.db.prepare("INSERT INTO host_sessions VALUES ('main','thread-main-v1',NULL,'runtime')").run()
+  d.db.prepare("INSERT INTO host_turns(id,owner,assignment,ids,text,turn,state,thread) VALUES(?,'main',?,'[]','assess','t-old','active','thread-main-v1')").run(dispatch, evalId)
+
+  let interrupted = false
+  await recoverOwner(
+    d,
+    'main',
+    async () => ({ turns: [remote('t-old', dispatch, interrupted ? 'interrupted' : 'inProgress')] }),
+    async () => { interrupted = true },
+    false,
+  )
+  assert.equal(interrupted, true)
+  const row = d.db.prepare('SELECT state, turn, thread, attempt FROM host_turns WHERE id=?').get(dispatch)!
+  assert.equal(row.state, 'retry')
+  assert.equal(row.turn, null)
+  assert.equal(row.thread, null)
+  assert.equal(row.attempt, 1)
+})

@@ -101,8 +101,18 @@ async function recover(d: Domain, owner: string, readHistory: ReadHistory, inter
   const {db,store,engine} = d
   const marked = () => !!db.prepare('SELECT 1 FROM host_recovery WHERE owner=?').get(owner)
   if (!marked()) return
-  const calls = db.prepare('SELECT id,assignment,ids,turn,state,attempt FROM host_turns WHERE owner=? ORDER BY rowid').all(owner) as unknown as Call[]
+  const hasThreadColumn = db.prepare('PRAGMA table_info(host_turns)').all().some(row => row.name === 'thread')
   const binding = db.prepare('SELECT thread FROM host_sessions WHERE owner=?').get(owner)
+  if (hasThreadColumn && binding) {
+    const staleInFlight = db
+      .prepare("SELECT id FROM host_turns WHERE owner=? AND thread IS NOT NULL AND thread<>? AND state IN ('prepared','active') LIMIT 1")
+      .get(owner, String(binding.thread))
+    if (staleInFlight) fail('in-flight turn belongs to a different thread: ' + String(staleInFlight.id))
+  }
+  const calls = (hasThreadColumn && binding
+    ? db.prepare('SELECT id,assignment,ids,turn,state,attempt FROM host_turns WHERE owner=? AND (thread IS NULL OR thread=?) ORDER BY rowid').all(owner, String(binding.thread))
+    : db.prepare('SELECT id,assignment,ids,turn,state,attempt FROM host_turns WHERE owner=? ORDER BY rowid').all(owner)
+  ) as unknown as Call[]
   if (!binding && calls.length) fail('persisted turn has no verified Session binding for ' + owner)
   let checked: Verification[] = []
   if (binding) {
@@ -156,7 +166,12 @@ async function recover(d: Domain, owner: string, readHistory: ReadHistory, inter
       }
       // An absent prepared attempt remains retryable only if its Assignment survives the recovery below.
       const state = matched?.status ?? 'retry'
-      db.prepare('UPDATE host_turns SET state=?,turn=?,due=0 WHERE id=?').run(state,matched?.id??null,call.id)
+      if (hasThreadColumn) {
+        db.prepare('UPDATE host_turns SET state=?,turn=?,thread=?,due=0 WHERE id=?')
+          .run(state, matched?.id ?? null, state === 'retry' ? null : (binding ? String(binding.thread) : null), call.id)
+      } else {
+        db.prepare('UPDATE host_turns SET state=?,turn=?,due=0 WHERE id=?').run(state,matched?.id??null,call.id)
+      }
     }
     if (owner === 'main') {
       for (const thread of store.threads.active()) {
@@ -166,7 +181,11 @@ async function recover(d: Domain, owner: string, readHistory: ReadHistory, inter
         const row = db.prepare('SELECT state,attempt FROM host_turns WHERE id=? AND owner=?').get(id,owner)
         if (row && row.state !== 'retry') {
           // The Candidate is still current. Give its next turn a fresh input ID without creating another Eval.
-          db.prepare("UPDATE host_turns SET state='retry',turn=NULL,attempt=attempt+1,due=0 WHERE id=?").run(id)
+          if (hasThreadColumn) {
+            db.prepare("UPDATE host_turns SET state='retry',turn=NULL,thread=NULL,attempt=attempt+1,due=0 WHERE id=?").run(id)
+          } else {
+            db.prepare("UPDATE host_turns SET state='retry',turn=NULL,attempt=attempt+1,due=0 WHERE id=?").run(id)
+          }
         } else if (!row) {
           db.prepare("UPDATE domain_effect SET state='pending' WHERE id=?").run(id)
         }
