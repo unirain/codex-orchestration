@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "id": "20261222T040512Z-6059fe",
+  "ticket": "support-codex-0-179",
+  "type": "created",
+  "at": "2026-12-22T04:05:12Z",
+  "seq": 1797912312334592000,
+  "branch": "master",
+  "data": {
+    "kind": "fix",
+    "title": "Support and verify Codex App Server 0.179.0",
+    "parent": null,
+    "goal": "Verify Codex App Server 0.179.0 host-only tool isolation via tests/codex-real.test.ts and allow tested 0.171.0-0.179.0 builds in CodexSession and project onboarding."
+  }
+}

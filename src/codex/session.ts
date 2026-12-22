@@ -268,8 +268,8 @@ export class CodexSession {
       if (options.role === 'main' || options.role === 'design') {
         const agent = session.initialized.userAgent
         const version = typeof agent === 'string' ? /^codex-orchestration\/(\d+\.\d+\.\d+)(?:\s|$)/.exec(agent)?.[1] : undefined
-        const tested = version === '0.171.0' || version === '0.172.0'
-        if (!tested) throw new Error((options.role === 'main' ? 'Main' : 'Design') + ' requires tested Codex App Server 0.171.0/0.172.0; found ' + (version ?? 'unidentified build'))
+        const tested = version === '0.171.0' || version === '0.172.0' || version === '0.179.0'
+        if (!tested) throw new Error((options.role === 'main' ? 'Main' : 'Design') + ' requires tested Codex App Server 0.171.0/0.172.0/0.179.0; found ' + (version ?? 'unidentified build'))
       }
       session.rpc.notify('initialized')
       return session

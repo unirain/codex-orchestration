@@ -83,8 +83,18 @@ test('real App Server: dynamic tool callback, persisted input ID, restart/resume
   await assessor.startThread({cwd})
   const turn = await assessor.startTurn({assignmentId:'eval-1',text:'ready'})
   assert.equal((await assessor.waitForCompletion(turn.turnId)).status,'completed')
-  const names = tools.map(t => (t as {name:string}).name)
+  const names = tools.flatMap((t) => {
+    const o = t as { type?: string; name?: string; tools?: Array<{ name?: string }> }
+    if (o.type === 'namespace' && Array.isArray(o.tools)) {
+      return o.tools.map((sub) => `${o.name}.${sub.name}`)
+    }
+    return [String(o.name ?? '')]
+  })
   assert.ok(names.includes('orchestrator_read'))
-  assert.ok(names.every(name => ['orchestrator_route','orchestrator_read','request_user_input'].includes(name)),
-    'Main must not receive file, shell, service or other execution tools')
+  assert.ok(
+    names.every((name) =>
+      ['orchestrator_route', 'orchestrator_read', 'request_user_input', 'message_user.request_user_input'].includes(name),
+    ),
+    'Main must not receive file, shell, service or other execution tools: ' + JSON.stringify(names),
+  )
 })

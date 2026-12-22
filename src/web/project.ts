@@ -97,7 +97,7 @@ async function detectCodexVersion(binPath: string): Promise<string | null> {
   return m ? m[1] : null
 }
 
-const TESTED_CODEX_VERSIONS = new Set(['0.171.0', '0.172.0'])
+const TESTED_CODEX_VERSIONS = new Set(['0.171.0', '0.172.0', '0.179.0'])
 
 export function parseGitRemoteRepository(rawUrl: string): string | null {
   const cleaned = rawUrl.trim()
