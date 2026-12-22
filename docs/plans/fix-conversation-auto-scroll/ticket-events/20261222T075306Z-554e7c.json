@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20261222T075306Z-554e7c",
+  "ticket": "fix-conversation-auto-scroll",
+  "type": "phase",
+  "at": "2026-12-22T07:53:06Z",
+  "seq": 1797925986879239000,
+  "branch": "master",
+  "data": {
+    "phase": "Executing",
+    "reason": "created"
+  }
+}

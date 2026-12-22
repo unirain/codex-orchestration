@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20261222T075721Z-8190f3",
+  "ticket": "fix-conversation-auto-scroll",
+  "type": "phase",
+  "at": "2026-12-22T07:57:21Z",
+  "seq": 1797926241734350000,
+  "branch": "master",
+  "data": {
+    "phase": "Verifying",
+    "reason": "Web tests (36/36), web build, and Phase A/B E2E (6/6) passing"
+  }
+}

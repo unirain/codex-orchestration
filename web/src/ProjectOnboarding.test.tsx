@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it } from 'vitest'
 import { App } from './App.tsx'
 import { isLowLevelActivityNoise } from './components/ActiveRunsBar.tsx'
@@ -1043,5 +1043,159 @@ describe('Local Web Workbench — Project Onboarding & Binding Management', () =
         startedAt: Date.now(),
       }),
     ).toBe(false)
+  })
+
+  it('auto-scrolls conversation stream on user prompt, incoming replies when near bottom, top-bar resize, and repo switch without hijacking manual scroll-up', async () => {
+    const state = createDefaultFixtureState()
+    state.chatEvents['org__demo'] = [
+      { seq: 1, id: 'u-old-1', kind: 'user', text: '历史问题 1' },
+      { seq: 2, id: 'r-old-1', kind: 'reply', text: '历史回答 1' },
+    ]
+    const resizeCallbacks = new Set<() => void>()
+    const origResizeObserver = globalThis.ResizeObserver
+    class MockResizeObserver {
+      private cb: () => void
+      constructor(cb: () => void) {
+        this.cb = cb
+        resizeCallbacks.add(cb)
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {
+        resizeCallbacks.delete(this.cb)
+      }
+    }
+    globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver
+    try {
+      const harness = createContractHarness(state)
+      render(
+        <App
+          storeOptions={{
+            apiClient: harness.apiClient,
+            eventSourceFactory: harness.eventSourceFactory,
+            batchWindowMs: 5,
+          }}
+        />,
+      )
+
+      const stream = await screen.findByTestId('conversation-stream')
+      await waitFor(() => {
+        expect(stream).toHaveTextContent('历史回答 1')
+      })
+
+      let mockScrollHeight = 1400
+      let mockClientHeight = 500
+      Object.defineProperty(stream, 'scrollHeight', {
+        configurable: true,
+        get: () => mockScrollHeight,
+      })
+      Object.defineProperty(stream, 'clientHeight', {
+        configurable: true,
+        get: () => mockClientHeight,
+      })
+
+      // 1. User manually scrolls up to read earlier messages -> incoming reply must NOT hijack scrollTop
+      stream.scrollTop = 120
+      fireEvent.scroll(stream)
+
+      const sock = harness.sockets[0]
+      mockScrollHeight = 1700
+      act(() => {
+        sock.emitOpen()
+        sock.emit('chat.events', {
+          repoKey: 'org__demo',
+          repository: 'org/demo',
+          items: [{ seq: 3, id: 'r-bg-1', kind: 'reply', text: '后台补充回复' }],
+        })
+      })
+      await waitFor(() => {
+        expect(stream).toHaveTextContent('后台补充回复')
+      })
+      expect(stream.scrollTop).toBe(120)
+
+      // 2. While scrolled up, viewport resize must NOT pull the user back to bottom
+      mockClientHeight = 450
+      act(() => {
+        for (const cb of resizeCallbacks) cb()
+      })
+      expect(stream.scrollTop).toBe(120)
+
+      // 3. Submitting a new prompt MUST force-scroll to bottom so user sees their question
+      const input = screen.getByTestId('composer-input') as HTMLTextAreaElement
+      mockScrollHeight = 2000
+      fireEvent.change(input, { target: { value: '我的新提问' } })
+      fireEvent.click(screen.getByTestId('send-btn'))
+      await waitFor(() => {
+        expect(stream).toHaveTextContent('我的新提问')
+        expect(stream.scrollTop).toBe(2000)
+      })
+
+      // 4. Subsequent assistant reply MUST auto-scroll to bottom so user sees the answer too
+      mockScrollHeight = 2450
+      act(() => {
+        sock.emit('chat.events', {
+          repoKey: 'org__demo',
+          repository: 'org/demo',
+          items: [{ seq: 5, id: 'r-new-1', kind: 'reply', text: '这是新提问的答案' }],
+        })
+      })
+      await waitFor(() => {
+        expect(stream).toHaveTextContent('这是新提问的答案')
+        expect(stream.scrollTop).toBe(2450)
+      })
+
+      // 5. Top pinned bar shrinking stream height (>80px) while pinned to bottom:
+      // Simulate real browser clamped scrollTop (= scrollHeight - clientHeight = 2000) before shrink
+      mockClientHeight = 450
+      mockScrollHeight = 2450
+      stream.scrollTop = 2000
+      fireEvent.scroll(stream)
+      // Shrink viewport by 130px (>80px threshold) and trigger ResizeObserver -> must re-pin to scrollHeight
+      mockClientHeight = 320
+      act(() => {
+        for (const cb of resizeCallbacks) cb()
+      })
+      expect(stream.scrollTop).toBe(2450)
+
+      // Also verify handleScroll viewport-shrink guard when scroll fires before ResizeObserver
+      stream.scrollTop = 2130
+      fireEvent.scroll(stream)
+      mockClientHeight = 200 // shrinks by 120px (>80px)
+      fireEvent.scroll(stream)
+      expect(stream.scrollTop).toBe(2450)
+
+      // 6. User scrolls up to read history, then manually scrolls back within 80px of bottom -> auto-scroll resumes
+      stream.scrollTop = 80
+      fireEvent.scroll(stream)
+      expect(stream.scrollTop).toBe(80)
+      stream.scrollTop = 2210 // 2450 - 2210 - 200 = 40px (<= 80px threshold)
+      fireEvent.scroll(stream)
+      mockScrollHeight = 2700
+      act(() => {
+        sock.emit('chat.events', {
+          repoKey: 'org__demo',
+          repository: 'org/demo',
+          items: [{ seq: 6, id: 'r-resumed-1', kind: 'reply', text: '滑回底部后的新回复' }],
+        })
+      })
+      await waitFor(() => {
+        expect(stream).toHaveTextContent('滑回底部后的新回复')
+        expect(stream.scrollTop).toBe(2700)
+      })
+
+      // 7. Scroll up again, then switch repository -> resets stick-to-bottom and scrolls to bottom
+      stream.scrollTop = 80
+      fireEvent.scroll(stream)
+      expect(stream.scrollTop).toBe(80)
+      mockScrollHeight = 1600
+      fireEvent.click(screen.getByTestId('repo-nav-org__legacy'))
+      await waitFor(() => {
+        expect(screen.getByTestId('legacy-badge')).toBeInTheDocument()
+      })
+      const legacyStream = screen.getByTestId('conversation-stream')
+      expect(legacyStream.scrollTop).toBe(legacyStream.scrollHeight)
+    } finally {
+      globalThis.ResizeObserver = origResizeObserver
+    }
   })
 })

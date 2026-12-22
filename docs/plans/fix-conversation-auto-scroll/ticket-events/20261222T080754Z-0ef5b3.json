@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "id": "20261222T080754Z-0ef5b3",
+  "ticket": "fix-conversation-auto-scroll",
+  "type": "verification",
+  "at": "2026-12-22T08:07:54Z",
+  "seq": 1797926874933375000,
+  "branch": "master",
+  "data": {
+    "stage": "check",
+    "verdict": "pass",
+    "scope": "fix",
+    "task": "",
+    "evaluator_mode": "isolated-subagent",
+    "commit": "9e91dbbe88ba6f672c2a33dfae40058746682769",
+    "report": "/Users/lim/workspace/code/unirain/codex-orchestration/.codex/tickets/reviews/fix-conversation-auto-scroll-check-9e91dbbe-r2.md",
+    "note": "Re-verification (rework round 1) passed: Step 5 resize and handleScroll shrink-guard assertions non-tautological, isConnectedStream false->true reconnect handled via prevConnectedRef, scroll-back recovery tested, 36/36 web tests and build green.",
+    "mandate_docs": []
+  }
+}

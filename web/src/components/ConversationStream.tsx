@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react'
 import type {
   ActivitySummary,
   ChatEvent,
@@ -39,6 +39,12 @@ export interface ConversationStreamProps {
   onOpenInitiativeArtifact: (initiativeId: string) => void
   onOpenMessageTrace?: (traceId: string) => void
   onStartDirected: (ticketId: string) => void
+}
+
+const AUTO_SCROLL_THRESHOLD_PX = 80
+
+function isNearBottom(el: HTMLElement): boolean {
+  return el.scrollHeight - el.scrollTop - el.clientHeight <= AUTO_SCROLL_THRESHOLD_PX
 }
 
 const SafeMarkdownContent: React.FC<{ text: string }> = React.memo(function SafeMarkdownContent({
@@ -167,6 +173,110 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
       [tickets],
     )
 
+    const streamRef = useRef<HTMLDivElement | null>(null)
+    const stickToBottomRef = useRef(true)
+    const lastClientHeightRef = useRef(0)
+    const prevRepoKeyRef = useRef<string | null>(null)
+    const prevConnectedRef = useRef(false)
+    const prevLastChatKeyRef = useRef<string | null>(null)
+    const prevOptimisticTailRef = useRef<string | null>(null)
+    const prevAttentionCountRef = useRef(0)
+
+    const repoKey = activeRepo?.repoKey ?? null
+    const isConnectedStream = Boolean(
+      activeRepo &&
+        activeRepo.state !== 'stopped' &&
+        activeRepo.state !== 'starting' &&
+        activeRepo.state !== 'error',
+    )
+    const lastChat = chatEvents.length > 0 ? chatEvents[chatEvents.length - 1] : null
+    const lastChatKey = lastChat ? `${lastChat.seq}:${lastChat.id}` : null
+    const lastChatIsUser = Boolean(
+      lastChat && (lastChat.kind === 'user' || lastChat.kind === 'answer'),
+    )
+    const optimisticTail =
+      optimisticMessages.length > 0
+        ? optimisticMessages[optimisticMessages.length - 1].clientId
+        : null
+    const latestTraceSignature = debugTraces[0]
+      ? `${debugTraces.length}:${debugTraces[0].id}:${debugTraces[0].status}:${debugTraces[0].totalTokens}`
+      : '0'
+
+    const handleScroll = useCallback(() => {
+      const el = streamRef.current
+      if (!el) return
+      // If top pinned bar or window shrank the viewport while pinned to bottom,
+      // keep sticking to bottom rather than interpreting the shrink as a manual scroll-up.
+      if (
+        lastClientHeightRef.current > 0 &&
+        el.clientHeight < lastClientHeightRef.current &&
+        stickToBottomRef.current
+      ) {
+        el.scrollTop = el.scrollHeight
+        lastClientHeightRef.current = el.clientHeight
+        return
+      }
+      lastClientHeightRef.current = el.clientHeight
+      stickToBottomRef.current = isNearBottom(el)
+    }, [])
+
+    useLayoutEffect(() => {
+      const el = streamRef.current
+      const repoChanged = repoKey !== prevRepoKeyRef.current
+      const justConnected = isConnectedStream && !prevConnectedRef.current
+      const newOptimistic =
+        optimisticTail !== null && optimisticTail !== prevOptimisticTailRef.current
+      const newChatEvent = lastChatKey !== prevLastChatKeyRef.current
+      const newUserTurn = newChatEvent && lastChatIsUser
+      const newAttention = attentionTickets.length > prevAttentionCountRef.current
+
+      prevRepoKeyRef.current = repoKey
+      prevConnectedRef.current = isConnectedStream
+      prevLastChatKeyRef.current = lastChatKey
+      prevOptimisticTailRef.current = optimisticTail
+      prevAttentionCountRef.current = attentionTickets.length
+
+      if (repoChanged || justConnected || newOptimistic || newUserTurn) {
+        stickToBottomRef.current = true
+      }
+
+      if (!el || !isConnectedStream) return
+      if (
+        repoChanged ||
+        justConnected ||
+        newOptimistic ||
+        newUserTurn ||
+        (stickToBottomRef.current &&
+          (newChatEvent || newAttention || hasActiveRuns || latestTraceSignature !== '0'))
+      ) {
+        el.scrollTop = el.scrollHeight
+        lastClientHeightRef.current = el.clientHeight
+      }
+    }, [
+      repoKey,
+      isConnectedStream,
+      lastChatKey,
+      lastChatIsUser,
+      optimisticTail,
+      attentionTickets.length,
+      hasActiveRuns,
+      latestTraceSignature,
+    ])
+
+    useEffect(() => {
+      const el = streamRef.current
+      if (!el || !isConnectedStream || typeof ResizeObserver === 'undefined') return
+      lastClientHeightRef.current = el.clientHeight
+      const observer = new ResizeObserver(() => {
+        if (stickToBottomRef.current) {
+          el.scrollTop = el.scrollHeight
+        }
+        lastClientHeightRef.current = el.clientHeight
+      })
+      observer.observe(el)
+      return () => observer.disconnect()
+    }, [isConnectedStream, repoKey])
+
     if (!activeRepo) {
       return (
         <div className="stream" data-testid="conversation-stream">
@@ -264,7 +374,12 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
     }
 
     return (
-      <div className="stream" data-testid="conversation-stream">
+      <div
+        ref={streamRef}
+        className="stream"
+        data-testid="conversation-stream"
+        onScroll={handleScroll}
+      >
         {activeRepo.legacy && (
           <div className="legacy-banner" data-testid="legacy-notice">
             当前仓库运行旧版后台（兼容模式 legacy）：{activeRepo.legacyReason || '不支持 Phase A/B 扩展命令（Diff、主题文档、活动流、重试与 grant-check）'}，仅保留基础对话与状态查看。

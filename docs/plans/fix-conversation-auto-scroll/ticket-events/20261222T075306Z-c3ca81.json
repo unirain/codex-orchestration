@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "id": "20261222T075306Z-c3ca81",
+  "ticket": "fix-conversation-auto-scroll",
+  "type": "created",
+  "at": "2026-12-22T07:53:06Z",
+  "seq": 1797925986878798000,
+  "branch": "master",
+  "data": {
+    "kind": "fix",
+    "title": "Auto-scroll conversation stream on user prompt, new replies, repo switch, and layout resize",
+    "parent": null,
+    "goal": "Automatically scroll ConversationStream to the bottom whenever the user submits a message, switches repositories, receives new replies while near the bottom, or when top bar resize shrinks the stream while pinned to bottom, without hijacking scroll when the user manually scrolled up to read history."
+  }
+}

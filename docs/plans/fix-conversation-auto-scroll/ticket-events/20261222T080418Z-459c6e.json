@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20261222T080418Z-459c6e",
+  "ticket": "fix-conversation-auto-scroll",
+  "type": "phase",
+  "at": "2026-12-22T08:04:18Z",
+  "seq": 1797926658040273000,
+  "branch": "master",
+  "data": {
+    "phase": "Verifying",
+    "reason": "Fixed reconnect auto-scroll and strengthened resize/scroll-back regression assertions (36/36 passing)"
+  }
+}

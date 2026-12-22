@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "id": "20261222T080255Z-28bbd2",
+  "ticket": "fix-conversation-auto-scroll",
+  "type": "verification",
+  "at": "2026-12-22T08:02:55Z",
+  "seq": 1797926575168166000,
+  "branch": "master",
+  "data": {
+    "stage": "check",
+    "verdict": "fail-rework",
+    "scope": "fix",
+    "task": "",
+    "evaluator_mode": "isolated-subagent",
+    "commit": "9e91dbbe88ba6f672c2a33dfae40058746682769",
+    "report": "/Users/lim/workspace/code/unirain/codex-orchestration/.codex/tickets/reviews/fix-conversation-auto-scroll-check-9e91dbbe.md",
+    "note": "Rework required: fix tautological Step 5 layout-resize regression test and handle isConnectedStream false->true scroll-to-bottom on reconnect with cached chatEvents",
+    "mandate_docs": [],
+    "round": 1,
+    "blockers": [
+      "web/src/ProjectOnboarding.test.tsx:1147-1153 — Step 5 layout-resize test is tautological (stream.scrollTop is already 2450 before mockClientHeight shrinks from 450 to 380, so it passes even if ResizeObserver is a no-op and never exercises >80px shrink or handleScroll viewport-shrink guard)"
+    ]
+  }
+}
