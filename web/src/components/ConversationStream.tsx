@@ -132,16 +132,34 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
       return { traceById: byId, traceByOutputMsgId: byMsg, traceByChatMsgId: byChat }
     }, [debugTraces])
 
-    const fallbackTraceByEventId = useMemo(() => {
+    const { fallbackTraceByEventId, answeredUserIds } = useMemo(() => {
       const map = new Map<string, DebugTraceSummary>()
+      const answered = new Set<string>()
       let lastUserId: string | null = null
       for (const ev of chatEvents) {
         if (ev.kind === 'user' || ev.kind === 'answer') {
           lastUserId = ev.id
           continue
         }
+        if (ev.traceId) answered.add(ev.traceId)
+        const byOut = traceByOutputMsgId.get(ev.id)
+        if (byOut) {
+          answered.add(byOut.id)
+          if (byOut.chatMessageId) answered.add(byOut.chatMessageId)
+        }
+        if (lastUserId && !(ev.kind === 'notice' && ev.initiative)) {
+          const lastTrace = traceByChatMsgId.get(lastUserId) ?? traceById.get(lastUserId)
+          const belongsToLastUser =
+            !ev.traceId &&
+            !byOut &&
+            (!ev.ticket || Boolean(lastTrace?.ticketIds.includes(ev.ticket))) &&
+            (!ev.initiative ||
+              lastTrace?.initiative?.id === ev.initiative ||
+              lastTrace?.initiative?.slug === ev.initiative)
+          if (belongsToLastUser) answered.add(lastUserId)
+        }
         if (ev.kind === 'notice' && ev.initiative) continue
-        if (ev.traceId || traceByOutputMsgId.has(ev.id) || !lastUserId) continue
+        if (ev.traceId || byOut || !lastUserId) continue
         const candidate = traceByChatMsgId.get(lastUserId) ?? traceById.get(lastUserId)
         if (!candidate) continue
         const compatible = ev.initiative
@@ -153,7 +171,7 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
           map.set(ev.id, candidate)
         }
       }
-      return map
+      return { fallbackTraceByEventId: map, answeredUserIds: answered }
     }, [chatEvents, traceByChatMsgId, traceById, traceByOutputMsgId])
 
     const activityGroups = useMemo(() => {
@@ -164,38 +182,79 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
         list.push(act)
         byOwner.set(act.owner, list)
       }
-      return Array.from(byOwner.entries()).map(([owner, items]) => {
-        const latest = items[items.length - 1]
-        const ticket = ticketById.get(owner)
-        const isInitiative = owner.startsWith('initiative:')
-        const initId = isInitiative ? owner.slice('initiative:'.length) : null
-        const initItem = initId ? initiativeById.get(initId) : undefined
-        const isTicketRunning = ticket?.status === 'running' && !ticket.pauseCause
-        const failed = Boolean(latest && (latest.status === 'failed' || latest.status === 'error'))
-        const hasRunningStep = items.some(
-          (it) => it.status === 'started' || it.status === 'running' || it.status === 'in_progress',
-        )
-        const active = Boolean(isTicketRunning || (hasRunningStep && !failed))
-        const paused = Boolean(ticket?.pauseCause || ticket?.status === 'paused')
-        const startedAt = items[0]?.startedAt ?? Date.now()
-        const endedAt = active ? undefined : (latest?.endedAt ?? latest?.startedAt)
-        return {
-          owner,
-          items: items.slice(-6),
-          totalCount: items.length,
-          latest,
-          ticket,
-          isInitiative,
-          initId,
-          initItem,
-          active,
-          failed,
-          paused,
-          startedAt,
-          endedAt,
-        }
-      })
-    }, [activities, initiativeById, ticketById])
+      const isStepRunning = (it: ActivitySummary) =>
+        it.status === 'started' || it.status === 'running' || it.status === 'in_progress'
+      const isTurnTerminal = (it: ActivitySummary) =>
+        it.kind === 'lifecycle' &&
+        (it.status === 'completed' || it.status === 'failed' || it.status === 'error') &&
+        /^Turn\s+/i.test(it.summary)
+
+      return Array.from(byOwner.entries())
+        .map(([owner, allItems]) => {
+          // Scope timeline & stopwatch to the current/latest run instead of spanning prior completed turns
+          let runStartIdx = 0
+          for (let i = allItems.length - 1; i >= 0; i--) {
+            if (isTurnTerminal(allItems[i])) {
+              if (i < allItems.length - 1) {
+                runStartIdx = i + 1
+              } else {
+                // Find start of this most recently terminated run (after the prior terminal boundary)
+                let prevTerm = -1
+                for (let j = i - 1; j >= 0; j--) {
+                  if (isTurnTerminal(allItems[j])) {
+                    prevTerm = j
+                    break
+                  }
+                }
+                runStartIdx = prevTerm + 1
+              }
+              break
+            }
+          }
+          const runItems = allItems.slice(runStartIdx)
+          const latest = runItems[runItems.length - 1]
+          const ticket = ticketById.get(owner)
+          const isInitiative = owner.startsWith('initiative:')
+          const initId = isInitiative ? owner.slice('initiative:'.length) : null
+          const initItem = initId ? initiativeById.get(initId) : undefined
+          const isTicketRunning = ticket?.status === 'running' && !ticket.pauseCause
+          const isInitRunning = Boolean(initItem?.running)
+          const failed = Boolean(latest && (latest.status === 'failed' || latest.status === 'error'))
+          const endedWithTerminalLifecycle = Boolean(
+            latest && latest.kind === 'lifecycle' && latest.status === 'completed' && /^Turn\s+/i.test(latest.summary),
+          )
+          const hasRunningStep = !endedWithTerminalLifecycle && runItems.some(isStepRunning)
+          const active = Boolean(isTicketRunning || isInitRunning || (hasRunningStep && !failed))
+          const paused = Boolean(ticket?.pauseCause || ticket?.status === 'paused')
+          const startedAt = runItems[0]?.startedAt ?? Date.now()
+          const endedAt = active ? undefined : (latest?.endedAt ?? latest?.startedAt)
+          const latestTraceId = isInitiative
+            ? (debugTraces.find(
+                (tr) => tr.initiative?.id === initId || tr.initiative?.slug === initId,
+              )?.id ?? null)
+            : ticket
+              ? (debugTraces.find((tr) => tr.ticketIds.includes(ticket.id))?.id ?? null)
+              : (debugTraces[0]?.id ?? null)
+          return {
+            owner,
+            items: runItems.slice(-6),
+            totalCount: runItems.length,
+            latest,
+            ticket,
+            isInitiative,
+            initId,
+            initItem,
+            active,
+            failed,
+            paused,
+            startedAt,
+            endedAt,
+            latestTraceId,
+          }
+        })
+        // Completed execution records live in the Trace panel & reply metrics bar; only show live/paused/failed runs inline
+        .filter((g) => g.active || g.paused || g.failed)
+    }, [activities, debugTraces, initiativeById, ticketById])
 
     const attentionTickets = useMemo(
       () => tickets.filter((t) => Boolean(t.question || t.attention)),
@@ -322,9 +381,38 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
 
         {chatEvents.map((ev) => {
           if (ev.kind === 'user' || ev.kind === 'answer') {
+            const userTrace = traceByChatMsgId.get(ev.id) ?? traceById.get(ev.id)
+            const wasSilentlyIgnored = Boolean(
+              userTrace &&
+                userTrace.status === 'completed' &&
+                userTrace.routeKind === 'ignore' &&
+                !userTrace.initiative &&
+                userTrace.ticketIds.length === 0 &&
+                !answeredUserIds.has(ev.id) &&
+                (!userTrace.outputMessageIds || userTrace.outputMessageIds.length === 0),
+            )
             return (
               <div key={`${ev.seq}-${ev.id}`} className="turn user">
                 <div className="user-msg">{ev.text}</div>
+                {wasSilentlyIgnored && userTrace && (
+                  <button
+                    type="button"
+                    className="ignored-turn-meta mono"
+                    onClick={() => onOpenMessageTrace?.(userTrace.id)}
+                    disabled={!onOpenMessageTrace || activeRepo.legacy}
+                    title={userTrace.routeReason ? `路由决定忽略：${userTrace.routeReason}` : 'Main 评估后未触发回复'}
+                    data-testid={`ignored-turn-note-${ev.id}`}
+                  >
+                    <span>
+                      已评估（未触发回复
+                      {userTrace.routeReason ? `：${userTrace.routeReason.slice(0, 36)}${userTrace.routeReason.length > 36 ? '…' : ''}` : ''}
+                      ）
+                    </span>
+                    {onOpenMessageTrace && !activeRepo.legacy && (
+                      <span className="reply-metrics-hint">查看 Trace ↗</span>
+                    )}
+                  </button>
+                )}
               </div>
             )
           }
@@ -574,6 +662,17 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
                         onClick={() => onOpenInitiativeArtifact(group.initId!)}
                       >
                         查看文档
+                      </button>
+                    )}
+                    {onOpenMessageTrace && !activeRepo.legacy && group.latestTraceId && (
+                      <button
+                        type="button"
+                        className="flat-btn subtle mono"
+                        style={{ height: 24, padding: '0 7px', fontSize: 11.5 }}
+                        onClick={() => onOpenMessageTrace(group.latestTraceId!)}
+                        data-testid={`sse-trace-${group.owner}`}
+                      >
+                        Trace ↗
                       </button>
                     )}
                     {!group.active && group.items.length > 0 && (

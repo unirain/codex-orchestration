@@ -1616,8 +1616,29 @@ body.resizing * {
 }
 
 .reply-metrics-bar.clickable:hover .reply-metrics-hint,
-.reply-metrics-bar.clickable:focus-visible .reply-metrics-hint {
+.reply-metrics-bar.clickable:focus-visible .reply-metrics-hint,
+.ignored-turn-meta:hover .reply-metrics-hint,
+.ignored-turn-meta:focus-visible .reply-metrics-hint {
   opacity: 1;
+}
+
+.ignored-turn-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--text-3);
+  padding: 2px 7px;
+  border-radius: 5px;
+  max-width: 82%;
+  text-align: right;
+  transition: background 0.12s, color 0.12s;
+}
+
+.ignored-turn-meta:hover:not(:disabled) {
+  background: var(--bg-surface);
+  color: var(--text-2);
 }
 
 .trace-panel {

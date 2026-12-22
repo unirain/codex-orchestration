@@ -652,4 +652,96 @@ describe('Local Web Workbench — Project Onboarding & Binding Management', () =
     fireEvent.doubleClick(sideResizer)
     expect(body.style.getPropertyValue('--sidebar-w')).toBe('248px')
   })
+
+  it('hides completed Main/Design activity cards from conversation stream (merged into Trace), keeps live runs with Trace link, and explains silently ignored turns', async () => {
+    const state = createDefaultFixtureState()
+    state.chatEvents['org__demo'] = [
+      { seq: 1, id: 'q-greet', kind: 'user', text: '你好呀' },
+    ]
+    state.activities['org__demo'] = [
+      {
+        seq: 1,
+        instanceId: 'inst-demo-1',
+        owner: 'main',
+        kind: 'lifecycle',
+        status: 'completed',
+        summary: 'Turn completed',
+        startedAt: 1797830000000,
+        endedAt: 1797830001200,
+      },
+      {
+        seq: 2,
+        instanceId: 'inst-demo-1',
+        owner: 'initiative:init-done',
+        kind: 'lifecycle',
+        status: 'completed',
+        summary: 'Turn completed',
+        startedAt: 1797830002000,
+        endedAt: 1797830033000,
+      },
+      {
+        seq: 3,
+        instanceId: 'inst-demo-1',
+        owner: 'initiative:init-live',
+        kind: 'tool',
+        status: 'running',
+        summary: 'Call tool: initiative_read_file',
+        startedAt: 1797830040000,
+      },
+    ]
+    state.debugTraces = {
+      org__demo: [
+        {
+          repo: 'org/demo',
+          summary: {
+            id: 'q-greet',
+            chatMessageId: 'q-greet',
+            outputMessageIds: [],
+            source: 'chat',
+            question: '你好呀',
+            createdAt: 1797830000000,
+            status: 'completed',
+            durationMs: 1200,
+            routeKind: 'ignore',
+            routeReason: '这是一句普通问候',
+            initiative: null,
+            ticketIds: [],
+            components: ['Engine', 'Main'],
+            models: [{ component: 'Main', role: 'main', provider: 'deepseek', model: 'deepseek-flash' }],
+            toolCounts: { orchestrator_read: 1, orchestrator_route: 1 },
+            totalToolCalls: 2,
+            totalTokens: 500,
+            errorCount: 0,
+            hasRecordedSpans: true,
+          },
+          decision: null,
+          turns: [],
+          outputs: [],
+          tests: [],
+          faults: [],
+        },
+      ],
+    }
+
+    const harness = createContractHarness(state)
+    render(<App storeOptions={{ apiClient: harness.apiClient, eventSourceFactory: harness.eventSourceFactory, batchWindowMs: 5 }} />)
+
+    // Completed Main & Design cards are NOT rendered in the conversation stream
+    const ignoredNote = await screen.findByTestId('ignored-turn-note-q-greet')
+    expect(ignoredNote).toHaveTextContent('已评估（未触发回复：这是一句普通问候）')
+    expect(screen.queryByTestId('sse-timeline-main')).toBeNull()
+    expect(screen.queryByTestId('sse-timeline-initiative:init-done')).toBeNull()
+
+    // Actively running initiative card IS still shown inline
+    expect(screen.getByTestId('sse-timeline-initiative:init-live')).toHaveTextContent(
+      'Call tool: initiative_read_file',
+    )
+
+    // Clicking the ignored note opens Trace panel focused on that trace
+    fireEvent.click(ignoredNote)
+    await screen.findByTestId('trace-panel')
+    await waitFor(() => {
+      expect(screen.getByTestId('trace-panel-detail')).toHaveTextContent('这是一句普通问候')
+    })
+  })
 })

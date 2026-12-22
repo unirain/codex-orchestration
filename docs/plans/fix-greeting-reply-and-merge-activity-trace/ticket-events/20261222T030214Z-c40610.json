@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20261222T030214Z-c40610",
+  "ticket": "fix-greeting-reply-and-merge-activity-trace",
+  "type": "phase",
+  "at": "2026-12-22T03:02:14Z",
+  "seq": 1797908534896367000,
+  "branch": "master",
+  "data": {
+    "phase": "Done",
+    "reason": ""
+  }
+}

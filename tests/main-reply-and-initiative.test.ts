@@ -12,7 +12,7 @@ import { test } from 'node:test'
 import { Host } from '../src/host/runtime.ts'
 import type { Config } from '../src/host/config.ts'
 import { terminalTrigger } from '../src/domain.ts'
-import { RoleHandlers } from '../src/host/tools.ts'
+import { MAIN_INSTRUCTIONS, RoleHandlers } from '../src/host/tools.ts'
 
 /**
  * Controllable App Server binary implementing WS transport (main-guard compatible).
@@ -685,4 +685,9 @@ test('TraceRecorder computes per-turn token & cache deltas across multi-turn thr
   assert.equal(replyEv2?.metrics?.cachedInputTokens, 1280)
   assert.equal(replyEv2?.metrics?.cacheHitRate, 0.8)
   assert.equal(replyEv2?.metrics?.totalToolCalls, 2)
+
+  // MAIN_INSTRUCTIONS must guide Main to answer direct human greetings/chitchat via kind='reply'
+  assert.match(MAIN_INSTRUCTIONS, /greetings/i)
+  assert.match(MAIN_INSTRUCTIONS, /kind='reply'/)
+  assert.match(MAIN_INSTRUCTIONS, /never leave a direct human greeting/i)
 })

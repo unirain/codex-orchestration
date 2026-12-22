@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "id": "20261222T030121Z-c7ec1a",
+  "ticket": "fix-greeting-reply-and-merge-activity-trace",
+  "type": "created",
+  "at": "2026-12-22T03:01:21Z",
+  "seq": 1797908481969709000,
+  "branch": "master",
+  "data": {
+    "kind": "fix",
+    "title": "Reply to greetings in Main and merge completed activity records into Trace",
+    "parent": null,
+    "goal": "Update MAIN_INSTRUCTIONS so direct user greetings and casual chat receive kind='reply' instead of silent ignore, and remove completed Main/Design/Worker activity cards from ConversationStream so execution history lives cleanly in Trace."
+  }
+}
