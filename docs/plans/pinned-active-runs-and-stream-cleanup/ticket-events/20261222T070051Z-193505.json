@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "id": "20261222T070051Z-193505",
+  "ticket": "pinned-active-runs-and-stream-cleanup",
+  "type": "created",
+  "at": "2026-12-22T07:00:51Z",
+  "seq": 1797922851015674000,
+  "branch": "master",
+  "data": {
+    "kind": "fix",
+    "title": "Move live run progress to pinned top bar, filter low-level noise, and deduplicate stream notices/doc cards",
+    "parent": null,
+    "goal": "Move live/paused/failed Main/Design/Worker execution progress out of the bottom of ConversationStream into a compact expandable pinned bar above the stream, filter low-level protocol noise from live steps, soften duplicate initiative routing notices, and show initiative doc cards only when relevant (doc written/updated or awaiting approval)."
+  }
+}

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { ActiveRunsBar } from './components/ActiveRunsBar.tsx'
 import { Composer } from './components/Composer.tsx'
 import { ControlPanel } from './components/ControlPanel.tsx'
 import { ConversationStream } from './components/ConversationStream.tsx'
@@ -373,6 +374,18 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
         )}
 
         <main className="center">
+          <ActiveRunsBar
+            activeRepo={store.activeRepo}
+            canUseInitiatives={store.canUseInitiatives}
+            activities={store.activeData.activities}
+            debugTraces={store.activeData.debugTraces}
+            tickets={tickets}
+            initiatives={initiatives}
+            onOpenInitiativeArtifact={(id) => store.selectInitiative(id, true)}
+            onOpenMessageTrace={(traceId) => void store.openTraceInPanel(traceId)}
+            onPauseTicket={(tid) => void store.pauseTicket(tid)}
+          />
+
           <ConversationStream
             activeRepo={store.activeRepo}
             canUseInitiatives={store.canUseInitiatives}
@@ -393,7 +406,6 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
             onOpenTicketArtifact={(tid) => store.selectTicket(tid, true)}
             onOpenInitiativeArtifact={(id) => store.selectInitiative(id, true)}
             onOpenMessageTrace={(traceId) => void store.openTraceInPanel(traceId)}
-            onPauseTicket={(tid) => void store.pauseTicket(tid)}
             onStartDirected={store.startDirectedReply}
           />
 

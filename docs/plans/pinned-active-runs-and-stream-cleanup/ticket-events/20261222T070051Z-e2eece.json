@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20261222T070051Z-e2eece",
+  "ticket": "pinned-active-runs-and-stream-cleanup",
+  "type": "phase",
+  "at": "2026-12-22T07:00:51Z",
+  "seq": 1797922851016111000,
+  "branch": "master",
+  "data": {
+    "phase": "Executing",
+    "reason": "created"
+  }
+}

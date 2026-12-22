@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it } from 'vitest'
 import { App } from './App.tsx'
+import { isLowLevelActivityNoise } from './components/ActiveRunsBar.tsx'
 import { createContractHarness, createDefaultFixtureState } from './test/contractFixture.ts'
 
 afterEach(() => {
@@ -767,5 +768,280 @@ describe('Local Web Workbench — Project Onboarding & Binding Management', () =
       expect(screen.getByTestId('activate-repo-btn')).toBeInTheDocument()
     })
     expect(harness.calls.some((c) => c.url.endsWith('/org__demo/stop'))).toBe(true)
+  })
+
+  it('pins active runs above conversation stream, filters low-level noise, expands on demand, softens routing notices, and hides redundant doc cards', async () => {
+    const state = createDefaultFixtureState()
+    const repo = state.repos[0]
+    repo.capabilities.initiatives = true
+    state.workbenches['org__demo'].capabilities.initiatives = true
+    state.workbenches['org__demo'].activeInitiatives = [
+      {
+        id: 'init-proj',
+        title: '梳理工程结构与架构',
+        slug: 'project-overview',
+        stage: 'discovery',
+        docCount: 1,
+        running: true,
+        pendingApproval: false,
+        ticketIds: [],
+        updatedAt: Date.now(),
+      },
+    ]
+    state.initiatives = {
+      org__demo: [
+        {
+          repo: 'org/demo',
+          initiative: {
+            id: 'init-proj',
+            title: '梳理工程结构与架构',
+            slug: 'project-overview',
+            stage: 'discovery',
+            hasSession: true,
+            running: true,
+            createdAt: Date.now() - 5000,
+            updatedAt: Date.now(),
+            archivedAt: null,
+          },
+          docs: [
+            {
+              filename: 'discovery.md',
+              path: 'docs/initiatives/project-overview/discovery.md',
+              bytes: 1200,
+              sha256: 'abc1234567890',
+              content: '# Discovery',
+              approvalStatus: 'unapproved',
+            },
+          ],
+          approvals: [],
+          tickets: [],
+          turns: [],
+        },
+      ],
+    }
+    state.chatEvents['org__demo'] = [
+      { seq: 1, id: 'u-1', kind: 'user', text: '梳理下工程' },
+      {
+        seq: 2,
+        id: 'n-1',
+        kind: 'notice',
+        initiative: 'init-proj',
+        text: '已开启探索主题「梳理工程结构与架构」(project-overview)。',
+      },
+      {
+        seq: 3,
+        id: 'r-1',
+        kind: 'reply',
+        initiative: 'init-proj',
+        text: '已完成工程梳理并写入 `docs/initiatives/project-overview/discovery.md`。',
+        traceId: 'u-1',
+      },
+      { seq: 4, id: 'u-2', kind: 'user', text: '我们接下来可以做什么' },
+      {
+        seq: 5,
+        id: 'n-2',
+        kind: 'notice',
+        initiative: 'init-proj',
+        text: '已继续探索主题「梳理工程结构与架构」(project-overview)。',
+      },
+      {
+        seq: 6,
+        id: 'r-2',
+        kind: 'reply',
+        initiative: 'init-proj',
+        text: '基于现有梳理，建议下一步从架构风险深挖或安全边界设计中选一个继续。',
+        traceId: 'u-2',
+      },
+    ]
+    state.debugTraces = {
+      org__demo: [
+        {
+          repo: 'org/demo',
+          summary: {
+            id: 'u-1',
+            chatMessageId: 'u-1',
+            outputMessageIds: ['r-1'],
+            source: 'chat',
+            question: '梳理下工程',
+            createdAt: 1797830000000,
+            status: 'completed',
+            durationMs: 41400,
+            routeKind: 'initiative',
+            routeReason: 'Create overview initiative',
+            initiative: { id: 'init-proj', title: '梳理工程结构与架构', slug: 'project-overview', stage: 'discovery' },
+            ticketIds: [],
+            components: ['Engine', 'Main', 'Design'],
+            models: [{ component: 'Design', role: 'design', provider: 'deepseek', model: 'deepseek-flash' }],
+            toolCounts: { orchestrator_read: 1, orchestrator_route: 1, initiative_write_doc: 1, initiative_reply: 1 },
+            totalToolCalls: 4,
+            totalTokens: 735100,
+            errorCount: 0,
+            hasRecordedSpans: true,
+          },
+          decision: null,
+          turns: [],
+          outputs: [],
+          tests: [],
+          faults: [],
+        },
+        {
+          repo: 'org/demo',
+          summary: {
+            id: 'u-2',
+            chatMessageId: 'u-2',
+            outputMessageIds: ['r-2'],
+            source: 'chat',
+            question: '我们接下来可以做什么',
+            createdAt: 1797830100000,
+            status: 'completed',
+            durationMs: 11100,
+            routeKind: 'initiative',
+            routeReason: 'Continue initiative',
+            initiative: { id: 'init-proj', title: '梳理工程结构与架构', slug: 'project-overview', stage: 'discovery' },
+            ticketIds: [],
+            components: ['Engine', 'Main', 'Design'],
+            models: [{ component: 'Design', role: 'design', provider: 'deepseek', model: 'deepseek-flash' }],
+            toolCounts: { orchestrator_read: 1, orchestrator_route: 1, initiative_reply: 1 },
+            totalToolCalls: 3,
+            totalTokens: 211700,
+            errorCount: 0,
+            hasRecordedSpans: true,
+          },
+          decision: null,
+          turns: [],
+          outputs: [],
+          tests: [],
+          faults: [],
+        },
+      ],
+    }
+    state.activities['org__demo'] = [
+      {
+        seq: 1,
+        instanceId: 'inst-1',
+        owner: 'initiative:init-proj',
+        kind: 'lifecycle',
+        status: 'info',
+        summary: 'Routed message to initiative: 梳理工程结构与架构',
+        startedAt: 1797830200000,
+      },
+      {
+        seq: 2,
+        instanceId: 'inst-1',
+        owner: 'initiative:init-proj',
+        kind: 'lifecycle',
+        status: 'completed',
+        summary: 'Design session resumed (deepseek-flash)',
+        startedAt: 1797830200100,
+        endedAt: 1797830200200,
+      },
+      {
+        seq: 3,
+        instanceId: 'inst-1',
+        owner: 'initiative:init-proj',
+        kind: 'lifecycle',
+        status: 'started',
+        summary: 'Exploring initiative: 梳理工程结构与架构',
+        startedAt: 1797830200250,
+      },
+      {
+        seq: 4,
+        instanceId: 'inst-1',
+        owner: 'initiative:init-proj',
+        kind: 'lifecycle',
+        status: 'info',
+        summary: 'Token usage: 717538',
+        startedAt: 1797830200300,
+      },
+      {
+        seq: 5,
+        instanceId: 'inst-1',
+        owner: 'initiative:init-proj',
+        kind: 'lifecycle',
+        status: 'completed',
+        summary: 'Completed userMessage',
+        startedAt: 1797830200350,
+      },
+      {
+        seq: 6,
+        instanceId: 'inst-1',
+        owner: 'initiative:init-proj',
+        kind: 'reasoning',
+        status: 'started',
+        summary: 'Thinking',
+        startedAt: 1797830201000,
+      },
+    ]
+
+    const harness = createContractHarness(state)
+    render(
+      <App
+        storeOptions={{
+          apiClient: harness.apiClient,
+          eventSourceFactory: harness.eventSourceFactory,
+          batchWindowMs: 5,
+        }}
+      />,
+    )
+
+    // Pinned bar lives outside & above the scrolling conversation stream
+    const activeBar = await screen.findByTestId('active-runs-bar')
+    const stream = screen.getByTestId('conversation-stream')
+    expect(stream.contains(activeBar)).toBe(false)
+    expect(
+      Boolean(activeBar.compareDocumentPosition(stream) & Node.DOCUMENT_POSITION_FOLLOWING),
+    ).toBe(true)
+
+    // Default compact row shows latest meaningful step ('Thinking') and filters out low-level noise
+    const designRow = screen.getByTestId('sse-timeline-initiative:init-proj')
+    expect(activeBar.contains(designRow)).toBe(true)
+    expect(designRow).toHaveTextContent('Design · 梳理工程结构与架构')
+    expect(designRow).toHaveTextContent('Thinking')
+    expect(designRow).not.toHaveTextContent('Token usage: 717538')
+    expect(designRow).not.toHaveTextContent('Completed userMessage')
+    expect(designRow).not.toHaveTextContent('Exploring initiative:')
+    expect(designRow).not.toHaveTextContent('Routed message to initiative:')
+    // Collapsed by default: earlier step not visible until expanded
+    expect(designRow).not.toHaveTextContent('Design session resumed (deepseek-flash)')
+
+    // Expand toggle reveals filtered meaningful steps only (still excludes noise)
+    fireEvent.click(screen.getByTestId('sse-expand-initiative:init-proj'))
+    expect(designRow).toHaveTextContent('Design session resumed (deepseek-flash)')
+    expect(designRow).toHaveTextContent('Thinking')
+    expect(designRow).not.toHaveTextContent('Token usage: 717538')
+    expect(designRow).not.toHaveTextContent('Completed userMessage')
+
+    // Routing notice renders as lightweight inline meta without duplicate turn-head badge
+    const routeNotice = screen.getByTestId('route-notice-n-2')
+    expect(routeNotice).toHaveTextContent('已继续探索主题「梳理工程结构与架构」')
+    expect(routeNotice.querySelector('.turn-tag')).toBeNull()
+
+    // Doc card appears ONLY for r-1 (wrote doc), NOT duplicated under plain follow-up r-2
+    const docCards = screen.getAllByTestId('artifact-init-init-proj')
+    expect(docCards.length).toBe(1)
+
+    // Clicking expand button again collapses the step list back to compact single line
+    fireEvent.click(screen.getByTestId('sse-expand-initiative:init-proj'))
+    expect(designRow).not.toHaveTextContent('Design session resumed (deepseek-flash)')
+    expect(designRow).toHaveTextContent('Thinking')
+
+    // Raw unfiltered activities remain visible in ControlPanel ("过程") for debugging
+    fireEvent.click(screen.getByTestId('tab-ctrl'))
+    const ctrlPanel = await screen.findByTestId('control-panel')
+    expect(ctrlPanel).toHaveTextContent('Token usage: 717538')
+    expect(ctrlPanel).toHaveTextContent('Completed userMessage')
+
+    // Error steps are NEVER filtered out even if summary matches noise patterns
+    expect(
+      isLowLevelActivityNoise({
+        seq: 99,
+        instanceId: 'inst-1',
+        owner: 'main',
+        kind: 'error',
+        status: 'failed',
+        summary: 'Token usage: parse failed',
+        startedAt: Date.now(),
+      }),
+    ).toBe(false)
   })
 })

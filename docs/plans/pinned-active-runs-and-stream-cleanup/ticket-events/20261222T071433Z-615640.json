@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "id": "20261222T071433Z-615640",
+  "ticket": "pinned-active-runs-and-stream-cleanup",
+  "type": "verification",
+  "at": "2026-12-22T07:14:33Z",
+  "seq": 1797923673060062000,
+  "branch": "master",
+  "data": {
+    "stage": "check",
+    "verdict": "pass-with-followups",
+    "scope": "fix",
+    "task": "",
+    "evaluator_mode": "isolated-subagent",
+    "commit": "8144af584480bd0f3247d04e617c2d9f26246d22",
+    "report": ".codex/tickets/reviews/pinned-active-runs-and-stream-cleanup-check-8144af58.md",
+    "note": "Verified pinned ActiveRunsBar, noise filtering (error-safe, raw activities intact), softened routing notices, and smart doc cards; 35/35 web tests, build, and 6/6 Phase A/B E2E pass. Follow-ups: long-title overflow in .active-run-head and minor a11y/edge-case test polish.",
+    "mandate_docs": []
+  }
+}

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useMemo } from 'react'
 import type {
   ActivitySummary,
   ChatEvent,
@@ -9,7 +9,6 @@ import type {
   RepoSummary,
   WorkbenchTicket,
 } from '../types.ts'
-import { formatClockTime, formatDurationSec } from '../utils/id.ts'
 import { renderSafeMarkdown } from '../utils/markdown.ts'
 import {
   computeCacheHitRate,
@@ -19,13 +18,14 @@ import {
   formatTokens,
   summaryToMetrics,
 } from '../utils/traceFormat.ts'
+import { deriveActiveRunGroups } from './ActiveRunsBar.tsx'
 
 export interface ConversationStreamProps {
   activeRepo: RepoSummary | null
   canUseInitiatives: boolean
   chatEvents: ChatEvent[]
   optimisticMessages: OptimisticMessage[]
-  activities: ActivitySummary[]
+  activities?: ActivitySummary[]
   debugTraces?: DebugTraceSummary[]
   tickets: WorkbenchTicket[]
   initiatives: InitiativeListItem[]
@@ -38,34 +38,7 @@ export interface ConversationStreamProps {
   onOpenTicketArtifact: (ticketId: string) => void
   onOpenInitiativeArtifact: (initiativeId: string) => void
   onOpenMessageTrace?: (traceId: string) => void
-  onPauseTicket: (ticketId: string) => void
   onStartDirected: (ticketId: string) => void
-}
-
-const Stopwatch: React.FC<{ active: boolean; startedAt: number; endedAt?: number }> = ({
-  active,
-  startedAt,
-  endedAt,
-}) => {
-  const [now, setNow] = useState(() => endedAt ?? Date.now())
-
-  useEffect(() => {
-    if (!active) {
-      if (endedAt !== undefined) setNow(endedAt)
-      return
-    }
-    setNow(Date.now())
-    const timer = setInterval(() => setNow(Date.now()), 1000)
-    return () => clearInterval(timer)
-  }, [active, endedAt])
-
-  const refTime = active ? now : (endedAt ?? now)
-  const elapsedSec = Math.max(0, Math.floor((refTime - startedAt) / 1000))
-  return (
-    <span className="mono" style={{ color: 'var(--text-3)' }}>
-      {formatDurationSec(elapsedSec)}
-    </span>
-  )
 }
 
 const SafeMarkdownContent: React.FC<{ text: string }> = React.memo(function SafeMarkdownContent({
@@ -81,7 +54,7 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
     canUseInitiatives,
     chatEvents,
     optimisticMessages,
-    activities,
+    activities = [],
     debugTraces = [],
     tickets,
     initiatives,
@@ -94,11 +67,8 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
     onOpenTicketArtifact,
     onOpenInitiativeArtifact,
     onOpenMessageTrace,
-    onPauseTicket,
     onStartDirected,
   }) {
-    const [collapsedRuns, setCollapsedRuns] = useState<Record<string, boolean>>({})
-
     const ticketById = useMemo(() => {
       const m = new Map<string, WorkbenchTicket>()
       for (const t of tickets) m.set(t.id, t)
@@ -174,87 +144,23 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
       return { fallbackTraceByEventId: map, answeredUserIds: answered }
     }, [chatEvents, traceByChatMsgId, traceById, traceByOutputMsgId])
 
-    const activityGroups = useMemo(() => {
-      if (!activities.length) return []
-      const byOwner = new Map<string, ActivitySummary[]>()
-      for (const act of activities) {
-        const list = byOwner.get(act.owner) ?? []
-        list.push(act)
-        byOwner.set(act.owner, list)
+    const { firstInitReplyId, latestInitReplyId } = useMemo(() => {
+      const first = new Map<string, string>()
+      const latest = new Map<string, string>()
+      for (const ev of chatEvents) {
+        if (ev.initiative && ev.kind !== 'notice' && ev.kind !== 'user' && ev.kind !== 'answer') {
+          if (!first.has(ev.initiative)) first.set(ev.initiative, ev.id)
+          latest.set(ev.initiative, ev.id)
+        }
       }
-      const isStepRunning = (it: ActivitySummary) =>
-        it.status === 'started' || it.status === 'running' || it.status === 'in_progress'
-      const isTurnTerminal = (it: ActivitySummary) =>
-        it.kind === 'lifecycle' &&
-        (it.status === 'completed' || it.status === 'failed' || it.status === 'error') &&
-        /^Turn\s+/i.test(it.summary)
+      return { firstInitReplyId: first, latestInitReplyId: latest }
+    }, [chatEvents])
 
-      return Array.from(byOwner.entries())
-        .map(([owner, allItems]) => {
-          // Scope timeline & stopwatch to the current/latest run instead of spanning prior completed turns
-          let runStartIdx = 0
-          for (let i = allItems.length - 1; i >= 0; i--) {
-            if (isTurnTerminal(allItems[i])) {
-              if (i < allItems.length - 1) {
-                runStartIdx = i + 1
-              } else {
-                // Find start of this most recently terminated run (after the prior terminal boundary)
-                let prevTerm = -1
-                for (let j = i - 1; j >= 0; j--) {
-                  if (isTurnTerminal(allItems[j])) {
-                    prevTerm = j
-                    break
-                  }
-                }
-                runStartIdx = prevTerm + 1
-              }
-              break
-            }
-          }
-          const runItems = allItems.slice(runStartIdx)
-          const latest = runItems[runItems.length - 1]
-          const ticket = ticketById.get(owner)
-          const isInitiative = owner.startsWith('initiative:')
-          const initId = isInitiative ? owner.slice('initiative:'.length) : null
-          const initItem = initId ? initiativeById.get(initId) : undefined
-          const isTicketRunning = ticket?.status === 'running' && !ticket.pauseCause
-          const isInitRunning = Boolean(initItem?.running)
-          const failed = Boolean(latest && (latest.status === 'failed' || latest.status === 'error'))
-          const endedWithTerminalLifecycle = Boolean(
-            latest && latest.kind === 'lifecycle' && latest.status === 'completed' && /^Turn\s+/i.test(latest.summary),
-          )
-          const hasRunningStep = !endedWithTerminalLifecycle && runItems.some(isStepRunning)
-          const active = Boolean(isTicketRunning || isInitRunning || (hasRunningStep && !failed))
-          const paused = Boolean(ticket?.pauseCause || ticket?.status === 'paused')
-          const startedAt = runItems[0]?.startedAt ?? Date.now()
-          const endedAt = active ? undefined : (latest?.endedAt ?? latest?.startedAt)
-          const latestTraceId = isInitiative
-            ? (debugTraces.find(
-                (tr) => tr.initiative?.id === initId || tr.initiative?.slug === initId,
-              )?.id ?? null)
-            : ticket
-              ? (debugTraces.find((tr) => tr.ticketIds.includes(ticket.id))?.id ?? null)
-              : (debugTraces[0]?.id ?? null)
-          return {
-            owner,
-            items: runItems.slice(-6),
-            totalCount: runItems.length,
-            latest,
-            ticket,
-            isInitiative,
-            initId,
-            initItem,
-            active,
-            failed,
-            paused,
-            startedAt,
-            endedAt,
-            latestTraceId,
-          }
-        })
-        // Completed execution records live in the Trace panel & reply metrics bar; only show live/paused/failed runs inline
-        .filter((g) => g.active || g.paused || g.failed)
-    }, [activities, debugTraces, initiativeById, ticketById])
+    const hasActiveRuns = useMemo(
+      () =>
+        deriveActiveRunGroups({ activities, debugTraces, tickets, initiatives }).length > 0,
+      [activities, debugTraces, initiatives, tickets],
+    )
 
     const attentionTickets = useMemo(
       () => tickets.filter((t) => Boolean(t.question || t.attention)),
@@ -365,7 +271,7 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
           </div>
         )}
 
-        {chatEvents.length === 0 && optimisticMessages.length === 0 && activityGroups.length === 0 && (
+        {chatEvents.length === 0 && optimisticMessages.length === 0 && !hasActiveRuns && (
           <div
             style={{
               margin: 'auto',
@@ -438,17 +344,45 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
           )
 
           const isInitiativeRoutingNotice = ev.kind === 'notice' && Boolean(ev.initiative)
-          const matchedTrace = !isInitiativeRoutingNotice
-            ? ((ev.traceId ? traceById.get(ev.traceId) : undefined) ??
-              traceByOutputMsgId.get(ev.id) ??
-              fallbackTraceByEventId.get(ev.id))
-            : undefined
-          const resolvedTraceId = !isInitiativeRoutingNotice
-            ? (matchedTrace?.id ?? ev.traceId ?? null)
-            : null
-          const resolvedMetrics: ChatEventMetrics | null = !isInitiativeRoutingNotice
-            ? (matchedTrace ? summaryToMetrics(matchedTrace) : (ev.metrics ?? null))
-            : null
+          if (isInitiativeRoutingNotice) {
+            return (
+              <div
+                key={`${ev.seq}-${ev.id}`}
+                className="turn route-notice"
+                data-testid={`route-notice-${ev.id}`}
+              >
+                <span className="route-notice-dot" aria-hidden="true" />
+                <span>{ev.text}</span>
+              </div>
+            )
+          }
+
+          const matchedTrace =
+            (ev.traceId ? traceById.get(ev.traceId) : undefined) ??
+            traceByOutputMsgId.get(ev.id) ??
+            fallbackTraceByEventId.get(ev.id)
+          const resolvedTraceId = matchedTrace?.id ?? ev.traceId ?? null
+          const resolvedMetrics: ChatEventMetrics | null = matchedTrace
+            ? summaryToMetrics(matchedTrace)
+            : (ev.metrics ?? null)
+
+          const hasDocWriteTool = Boolean(
+            matchedTrace?.toolCounts && (matchedTrace.toolCounts['initiative_write_doc'] ?? 0) > 0,
+          )
+          const traceHasKnownTools = Boolean(
+            matchedTrace && Object.keys(matchedTrace.toolCounts ?? {}).length > 0,
+          )
+          const mentionsInitiativeDoc = /docs\/initiatives\/[^\s`'"]+\.md/i.test(ev.text)
+          const showInitDocCard = Boolean(
+            ev.initiative &&
+              canUseInitiatives &&
+              (hasDocWriteTool ||
+                mentionsInitiativeDoc ||
+                (initNeedsApproval && latestInitReplyId.get(ev.initiative) === ev.id) ||
+                (!traceHasKnownTools &&
+                  firstInitReplyId.get(ev.initiative) === ev.id &&
+                  (linkedInit?.docCount ?? 0) > 0)),
+          )
 
           const cachePct = resolvedMetrics
             ? formatCachePct(
@@ -476,10 +410,9 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
           }
           const canOpenTrace = Boolean(resolvedTraceId && onOpenMessageTrace && !activeRepo.legacy)
           const showFooter =
-            !isInitiativeRoutingNotice &&
-            (metricSegments.length > 0 ||
-              resolvedMetrics?.status === 'running' ||
-              canOpenTrace)
+            metricSegments.length > 0 ||
+            resolvedMetrics?.status === 'running' ||
+            canOpenTrace
           const metricsTooltip = resolvedMetrics
             ? formatReplyMetricsTooltip(resolvedMetrics, canOpenTrace)
             : canOpenTrace
@@ -494,7 +427,7 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
                 {linkedInit && <span>{linkedInit.stage}</span>}
               </div>
               <SafeMarkdownContent text={ev.text} />
-              {ev.initiative && canUseInitiatives && ev.kind !== 'notice' && (
+              {showInitDocCard && ev.initiative && (
                 <button
                   type="button"
                   className="artifact-strip"
@@ -594,153 +527,6 @@ export const ConversationStream: React.FC<ConversationStreamProps> = React.memo(
             </div>
           </div>
         ))}
-
-        {activityGroups.map((group) => {
-          const isCollapsed = collapsedRuns[group.owner] ?? (!group.active && !group.failed)
-          const done = !group.active && !group.paused && !group.failed
-          const canPause = Boolean(group.ticket && group.active && !group.paused)
-          let title = ''
-          if (group.owner === 'main') {
-            title = group.active
-              ? 'Main 正在评估路由…'
-              : group.failed
-                ? 'Main 执行异常'
-                : 'Main 路由评估记录'
-          } else if (group.isInitiative) {
-            const label = group.initItem?.title || group.initId || '主题'
-            title = group.active
-              ? `Design 探索「${label}」推进中…`
-              : group.failed
-                ? `Design 探索「${label}」异常`
-                : `Design 探索「${label}」记录`
-          } else {
-            title = group.active
-              ? `${group.owner} · 实时推进中…`
-              : group.failed
-                ? `${group.owner} · 执行异常`
-                : group.paused
-                  ? `${group.owner} · 已暂停`
-                  : `${group.owner} · 最近执行过程`
-          }
-
-          return (
-            <div key={`sse-${group.owner}`} className="turn" data-testid={`sse-timeline-${group.owner}`}>
-              <div
-                className={`sse-live ${done ? 'done' : ''} ${group.paused ? 'paused' : ''} ${group.failed ? 'failed' : ''}`}
-              >
-                <div className="sse-head">
-                  <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    {group.active ? (
-                      <span className="spin" />
-                    ) : group.failed ? (
-                      <span className="dot red" />
-                    ) : group.paused ? (
-                      <span className="dot amber" />
-                    ) : (
-                      <span className="dot green" />
-                    )}
-                    <strong>{title}</strong>
-                  </span>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <Stopwatch active={group.active} startedAt={group.startedAt} endedAt={group.endedAt} />
-                    {canPause && (
-                      <button
-                        type="button"
-                        className="flat-btn subtle"
-                        style={{ height: 24, padding: '0 7px', fontSize: 12 }}
-                        onClick={() => onPauseTicket(group.owner)}
-                        data-testid={`sse-pause-${group.owner}`}
-                      >
-                        暂停
-                      </button>
-                    )}
-                    {group.isInitiative && group.initId && canUseInitiatives && (
-                      <button
-                        type="button"
-                        className="flat-btn subtle"
-                        style={{ height: 24, padding: '0 7px', fontSize: 12, color: 'var(--accent)' }}
-                        onClick={() => onOpenInitiativeArtifact(group.initId!)}
-                      >
-                        查看文档
-                      </button>
-                    )}
-                    {onOpenMessageTrace && !activeRepo.legacy && group.latestTraceId && (
-                      <button
-                        type="button"
-                        className="flat-btn subtle mono"
-                        style={{ height: 24, padding: '0 7px', fontSize: 11.5 }}
-                        onClick={() => onOpenMessageTrace(group.latestTraceId!)}
-                        data-testid={`sse-trace-${group.owner}`}
-                      >
-                        Trace ↗
-                      </button>
-                    )}
-                    {!group.active && group.items.length > 0 && (
-                      <button
-                        type="button"
-                        className="flat-btn subtle"
-                        style={{ height: 24, padding: '0 7px', fontSize: 12 }}
-                        onClick={() =>
-                          setCollapsedRuns((prev) => ({
-                            ...prev,
-                            [group.owner]: !isCollapsed,
-                          }))
-                        }
-                      >
-                        {isCollapsed ? `展开 ${group.items.length} 步` : '收起'}
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                {!isCollapsed && (
-                  <div className="sse-steps">
-                    {group.items.map((step) => {
-                      const isStepActive =
-                        step.status === 'started' ||
-                        step.status === 'running' ||
-                        step.status === 'in_progress'
-                      const isStepErr = step.status === 'failed' || step.status === 'error'
-                      return (
-                        <div
-                          key={step.seq}
-                          className={`sse-step ${isStepActive ? 'active' : ''}`}
-                        >
-                          <span className="sse-step-l">
-                            <span
-                              style={{
-                                width: 14,
-                                display: 'inline-flex',
-                                justifyContent: 'center',
-                              }}
-                            >
-                              {isStepErr ? '!' : isStepActive ? <span className="spin" /> : '✓'}
-                            </span>
-                            <span>{step.summary}</span>
-                          </span>
-                          <span
-                            className="mono"
-                            style={{ color: 'var(--text-3)', fontSize: 11.5 }}
-                          >
-                            {formatClockTime(step.endedAt ?? step.startedAt)}
-                          </span>
-                        </div>
-                      )
-                    })}
-                  </div>
-                )}
-
-                {group.active && (
-                  <div style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
-                    {group.isInitiative
-                      ? '独立零 Shell 探索中 · 仅只读源码并写入受控 Markdown 目录'
-                      : '可切库或关页继续后台推进'}
-                  </div>
-                )}
-              </div>
-            </div>
-          )
-        })}
 
         {attentionTickets.map((t) => {
           const qText = t.question?.text ?? t.attention ?? ''

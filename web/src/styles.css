@@ -525,6 +525,161 @@ body.resizing * {
   overflow: hidden;
 }
 
+/* ================= PINNED ACTIVE RUNS BAR ================= */
+.active-runs-bar {
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-side);
+  padding: 6px 32px;
+  max-height: 40vh;
+  overflow-y: auto;
+  z-index: 2;
+}
+
+.active-runs-inner {
+  width: 100%;
+  max-width: 720px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.active-run-row {
+  display: flex;
+  flex-direction: column;
+  border-radius: 7px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-left: 2.5px solid var(--accent);
+}
+
+.active-run-row.paused {
+  border-left-color: var(--amber);
+}
+
+.active-run-row.failed {
+  border-left-color: var(--red);
+}
+
+.active-run-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 6px 10px;
+  min-height: 34px;
+}
+
+.active-run-toggle-area {
+  flex: 1 1 160px;
+  min-width: 0;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  text-align: left;
+  font-size: 12.5px;
+  color: var(--text);
+  background: transparent;
+  padding: 0;
+}
+
+.active-run-toggle-area:disabled {
+  cursor: default;
+}
+
+.active-run-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+.active-run-sep {
+  flex-shrink: 0;
+  color: var(--text-3);
+}
+
+.active-run-step {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.active-run-actions {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.active-run-timer {
+  font-size: 11.5px;
+  color: var(--text-3);
+  margin-right: 2px;
+}
+
+.active-run-btn {
+  height: 22px;
+  padding: 0 7px;
+  font-size: 11.5px;
+}
+
+.active-run-btn.accent {
+  color: var(--accent);
+}
+
+.active-run-body {
+  padding: 6px 12px 9px 26px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.active-run-step-icon {
+  width: 14px;
+  flex-shrink: 0;
+  display: inline-flex;
+  justify-content: center;
+}
+
+.active-run-footnote {
+  font-size: 11px;
+  color: var(--text-3);
+  padding-top: 2px;
+}
+
+/* Lightweight inline routing notice (avoids duplicate initiative turn header) */
+.turn.route-notice {
+  flex-direction: row;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--text-3);
+  margin-top: -10px;
+  margin-bottom: -10px;
+}
+
+.route-notice-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+  opacity: 0.7;
+  flex-shrink: 0;
+}
+
 .stream {
   flex: 1;
   overflow-y: auto;
@@ -2254,6 +2409,7 @@ body.resizing * {
     max-width: 500px;
     z-index: 25;
   }
+  .active-runs-bar,
   .stream,
   .composer-area {
     padding-left: 16px;

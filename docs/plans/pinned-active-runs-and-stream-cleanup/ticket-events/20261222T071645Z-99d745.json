@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20261222T071645Z-99d745",
+  "ticket": "pinned-active-runs-and-stream-cleanup",
+  "type": "phase",
+  "at": "2026-12-22T07:16:45Z",
+  "seq": 1797923805062148000,
+  "branch": "master",
+  "data": {
+    "phase": "Done",
+    "reason": "Verified with web unit tests (35/35), web build, Phase A/B E2E (6/6), and independent implementation-check audit"
+  }
+}
