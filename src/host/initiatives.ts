@@ -90,6 +90,37 @@ export interface ProposedTicketTask {
 
 export type DocApprovalStatus = 'valid' | 'stale' | 'unapproved'
 
+/**
+ * Reserved approval key for the aggregate plan bundle (`plan.md` + `plans/**\/*.md`), stored in
+ * `host_initiative_approvals.docPath` together with the bundle_sha256 (DR-002, MVP-0 keeps v4).
+ */
+export const PLAN_BUNDLE_DOC_PATH = '__plan_bundle__'
+/** Pre-MVP-0 single-file plan approvals. They are fail-closed and must be re-approved once as a bundle. */
+export const LEGACY_PLAN_DOC_PATH = 'plan.md'
+export const INVALID_PLAN_APPROVAL_TARGET = 'INVALID_PLAN_APPROVAL_TARGET'
+
+/**
+ * True for documents that belong to the plan bundle and therefore can only be approved through
+ * `docPath = '__plan_bundle__'` (`plan.md` itself and anything below `plans/`).
+ */
+export function isPlanBundleMember(docPath: string): boolean {
+  const normalized = String(docPath ?? '')
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^(?:\.\/)+/, '')
+    .toLowerCase()
+  return normalized === LEGACY_PLAN_DOC_PATH || normalized.startsWith('plans/')
+}
+
+export interface PlanBundleApprovalStatus {
+  status: DocApprovalStatus
+  latestApproval: InitiativeApproval | null
+  /** Latest legacy single-file `plan.md` approval, if any (informational, never authorizes spawn). */
+  legacyApproval: InitiativeApproval | null
+  /** True when only a legacy `plan.md` approval exists: a one-time `__plan_bundle__` re-approval is required. */
+  requiresReapproval: boolean
+}
+
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,62}$/
 const SHA256_RE = /^[a-f0-9]{64}$/i
 
@@ -582,6 +613,11 @@ export class InitiativeStore {
     if (!docPath) throw new Error('Approval requires a document path')
     if (!sha256 || !SHA256_RE.test(sha256)) throw new Error('Approval requires a valid SHA-256 hex digest')
     if (!approver) throw new Error('Approval requires an approver')
+    if (isPlanBundleMember(docPath)) {
+      throw new Error(
+        `${INVALID_PLAN_APPROVAL_TARGET}: plan documents must be approved as the aggregate ${PLAN_BUNDLE_DOC_PATH}`,
+      )
+    }
 
     const id = input.id?.trim() || randomUUID()
     const ts = this.now()
@@ -626,6 +662,23 @@ export class InitiativeStore {
     if (!latest) return { status: 'unapproved', latestApproval: null }
     const valid = latest.sha256.toLowerCase() === currentSha256.trim().toLowerCase()
     return { status: valid ? 'valid' : 'stale', latestApproval: latest }
+  }
+
+  /**
+   * Aggregate plan bundle status. Only `docPath = '__plan_bundle__'` approvals can be `valid`;
+   * a legacy `plan.md` approval without any bundle approval is reported as `stale` with
+   * `requiresReapproval = true` (fail-closed, one-time re-approval as a bundle).
+   */
+  planBundleApprovalStatus(initiativeId: string, currentBundleSha256: string | null): PlanBundleApprovalStatus {
+    const latest = this.latestApproval(initiativeId, PLAN_BUNDLE_DOC_PATH) ?? null
+    const legacy = this.latestApproval(initiativeId, LEGACY_PLAN_DOC_PATH) ?? null
+    if (latest) {
+      const valid =
+        currentBundleSha256 !== null && latest.sha256.toLowerCase() === currentBundleSha256.trim().toLowerCase()
+      return { status: valid ? 'valid' : 'stale', latestApproval: latest, legacyApproval: legacy, requiresReapproval: false }
+    }
+    if (legacy) return { status: 'stale', latestApproval: null, legacyApproval: legacy, requiresReapproval: true }
+    return { status: 'unapproved', latestApproval: null, legacyApproval: null, requiresReapproval: false }
   }
 
   linkTicket(input: {

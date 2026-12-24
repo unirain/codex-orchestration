@@ -3,8 +3,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { computeDocSha256, writeDoc } from '../src/host/initiative-fs.ts'
-import { extractPlanTasks, InitiativeStore } from '../src/host/initiatives.ts'
+import { computeDocSha256, computePlanBundleSha256, writeDoc } from '../src/host/initiative-fs.ts'
+import { extractPlanTasks, InitiativeStore, PLAN_BUNDLE_DOC_PATH } from '../src/host/initiatives.ts'
+import { readHandoffManifest } from '../src/host/handoff.ts'
 import { Host } from '../src/host/runtime.ts'
 
 function setupHost(t: test.TestContext) {
@@ -86,14 +87,22 @@ test('AC-007 approval hash enforcement, stale detection on 1-byte edit, zero-tur
   const planV1Content =
     '# Implementation Plan\n\n- [ ] Graph Schema: Add graph tables\n- [ ] Graph Query API: Expose query endpoint\n- [ ] Optional Docs: Write user guide\n'
   const planV1 = writeDoc(repoDir, 'creator-kg', 'plan.md', planV1Content, { expectedSlug: 'creator-kg' })
+  const task1Doc = writeDoc(
+    repoDir,
+    'creator-kg',
+    'plans/tasks/TASK-001.md',
+    '# Task Plan: Graph Schema\nID: TASK-001\n',
+    { expectedSlug: 'creator-kg' },
+  )
+  const bundleShaV1 = computePlanBundleSha256(repoDir, 'creator-kg', { expectedSlug: 'creator-kg' })
 
   const hostTurnsBefore = Number(host.domain.db.prepare('SELECT COUNT(*) AS n FROM host_turns').get()!.n)
   const initTurnsBefore = Number(host.domain.db.prepare('SELECT COUNT(*) AS n FROM host_initiative_turns').get()!.n)
 
-  // 1. initiatives-list & initiative-show (redacted content + exact raw sha256 + unapproved status)
+  // 1. initiatives-list & initiative-show (redacted content + exact raw sha256 + nested docTree + chain fields)
   const listed: any = await host.command('initiatives-list', { repo: 'org/phase-b-approval' })
   assert.equal(listed.initiatives.length, 1)
-  assert.equal(listed.initiatives[0].docCount, 2)
+  assert.equal(listed.initiatives[0].docCount, 3)
   assert.equal(listed.initiatives[0].pendingApproval, true)
 
   const shownV1: any = await host.command('initiative-show', {
@@ -102,13 +111,21 @@ test('AC-007 approval hash enforcement, stale detection on 1-byte edit, zero-tur
   })
   assert.equal(shownV1.initiative.id, init.id)
   assert.equal('threadId' in shownV1.initiative, false)
+  assert.equal(shownV1.intentSha256, intentDoc.sha256)
+  assert.equal(shownV1.specSha256, null)
+  assert.equal(shownV1.planBundleSha256, bundleShaV1)
+  assert.equal(shownV1.chainValid, false)
+  assert.deepEqual(shownV1.staleDocs, [])
+  assert.deepEqual(shownV1.unapprovedDocs, ['intent.md', PLAN_BUNDLE_DOC_PATH])
+  assert.ok(shownV1.docs.some((d: any) => d.filename === 'plans/tasks/TASK-001.md' && d.sha256 === task1Doc.sha256))
+  assert.ok(shownV1.docTree.some((n: any) => n.kind === 'dir' && n.path === 'plans'))
   const shownIntent = shownV1.docs.find((d: any) => d.filename === 'intent.md')
   assert.equal(shownIntent.sha256, intentDoc.sha256)
   assert.ok(!shownIntent.content.includes('sk-approval-secret-55667788'))
   assert.ok(shownIntent.content.includes('[REDACTED]'))
   assert.equal(shownIntent.approvalStatus, 'unapproved')
 
-  // 2. Unapproved plan.md refuses spawn
+  // 2. Unapproved plan refuses spawn
   await assert.rejects(
     host.command('initiative-spawn', {
       repo: 'org/phase-b-approval',
@@ -120,12 +137,30 @@ test('AC-007 approval hash enforcement, stale detection on 1-byte edit, zero-tur
     /APPROVAL_REQUIRED/,
   )
 
-  // 3. Mismatched hash & non-controlled docPath fail approve
+  // 3. Direct plan.md / plans/** approval is fail-closed rejected; mismatched hash & non-controlled docPath fail approve
   await assert.rejects(
     host.command('initiative-approve', {
       repo: 'org/phase-b-approval',
       initiative: init.id,
       docPath: 'plan.md',
+      sha256: planV1.sha256,
+    }),
+    /INVALID_PLAN_APPROVAL_TARGET/,
+  )
+  await assert.rejects(
+    host.command('initiative-approve', {
+      repo: 'org/phase-b-approval',
+      initiative: init.id,
+      docPath: 'plans/tasks/TASK-001.md',
+      sha256: task1Doc.sha256,
+    }),
+    /INVALID_PLAN_APPROVAL_TARGET/,
+  )
+  await assert.rejects(
+    host.command('initiative-approve', {
+      repo: 'org/phase-b-approval',
+      initiative: init.id,
+      docPath: PLAN_BUNDLE_DOC_PATH,
       sha256: '0'.repeat(64),
     }),
     /DOC_HASH_MISMATCH/,
@@ -140,28 +175,55 @@ test('AC-007 approval hash enforcement, stale detection on 1-byte edit, zero-tur
     /PATH_TRAVERSAL/,
   )
 
-  // 4. Approve plan.md v1 -> stage awaiting_approval, deterministic proposedTickets, zero model turns
+  // 4. Approve __plan_bundle__ v1 -> stage awaiting_approval, deterministic proposedTickets, zero model turns
   const approveV1: any = await host.command('initiative-approve', {
     repo: 'org/phase-b-approval',
     initiative: init.id,
-    docPath: 'plan.md',
-    sha256: planV1.sha256,
+    docPath: PLAN_BUNDLE_DOC_PATH,
+    sha256: bundleShaV1,
     approver: 'me',
   })
   assert.equal(approveV1.ok, true)
   assert.equal(approveV1.stage, 'awaiting_approval')
-  assert.equal(approveV1.approval.sha256, planV1.sha256)
+  assert.equal(approveV1.approval.docPath, PLAN_BUNDLE_DOC_PATH)
+  assert.equal(approveV1.approval.sha256, bundleShaV1)
   assert.equal(approveV1.proposedTickets.length, 3)
 
-  // 5. Mutate plan.md by 1 byte -> marks stale and blocks spawn
+  // Upstream intent.md exists and is unapproved -> spawn MUST block with APPROVAL_REQUIRED
+  await assert.rejects(
+    host.command('initiative-spawn', {
+      repo: 'org/phase-b-approval',
+      id: 'spawn-upstream-unapproved',
+      initiative: init.id,
+      approvalId: approveV1.approval.id,
+      tasks: [{ title: 'Graph Schema', scope: 'Add graph tables', selected: true }],
+    }),
+    /APPROVAL_REQUIRED/,
+  )
+
+  // Approve intent.md so upstream chain is valid
+  await host.command('initiative-approve', {
+    repo: 'org/phase-b-approval',
+    initiative: init.id,
+    docPath: 'intent.md',
+    sha256: intentDoc.sha256,
+    approver: 'me',
+  })
+
+  // 5. Mutate plan.md by 1 byte -> marks __plan_bundle__ stale and blocks spawn
   const planV2Content = planV1Content + ' '
   const planV2 = writeDoc(repoDir, 'creator-kg', 'plan.md', planV2Content, { expectedSlug: 'creator-kg' })
   assert.notEqual(planV2.sha256, planV1.sha256)
+  const bundleShaV2 = computePlanBundleSha256(repoDir, 'creator-kg', { expectedSlug: 'creator-kg' })
+  assert.notEqual(bundleShaV2, bundleShaV1)
 
   const shownStale: any = await host.command('initiative-show', { initiative: init.id })
   const stalePlanDoc = shownStale.docs.find((d: any) => d.filename === 'plan.md')
   assert.equal(stalePlanDoc.approvalStatus, 'stale')
   assert.equal(stalePlanDoc.sha256, planV2.sha256)
+  assert.equal(shownStale.planBundleSha256, bundleShaV2)
+  assert.equal(shownStale.chainValid, false)
+  assert.deepEqual(shownStale.staleDocs, [PLAN_BUNDLE_DOC_PATH])
 
   await assert.rejects(
     host.command('initiative-spawn', {
@@ -181,14 +243,14 @@ test('AC-007 approval hash enforcement, stale detection on 1-byte edit, zero-tur
     initTurnsBefore,
   )
 
-  // 6. Re-approve plan.md v2, then spawn 2 selected tasks (skipping 3rd unselected task)
+  // 6. Re-approve __plan_bundle__ v2, then spawn 2 selected tasks (skipping 3rd unselected task)
   const approveV2: any = await host.command('initiative-approve', {
     repo: 'org/phase-b-approval',
     initiative: init.id,
-    docPath: 'plan.md',
-    sha256: computeDocSha256(planV2Content),
+    docPath: PLAN_BUNDLE_DOC_PATH,
+    sha256: bundleShaV2,
   })
-  assert.equal(approveV2.approval.sha256, planV2.sha256)
+  assert.equal(approveV2.approval.sha256, bundleShaV2)
 
   const spawnPayload = {
     repo: 'org/phase-b-approval',
@@ -204,11 +266,21 @@ test('AC-007 approval hash enforcement, stale detection on 1-byte edit, zero-tur
   const spawned1: any = await host.command('initiative-spawn', spawnPayload)
   assert.equal(spawned1.ok, true)
   assert.equal(spawned1.stage, 'executing')
+  assert.equal(spawned1.docPath, PLAN_BUNDLE_DOC_PATH)
+  assert.equal(spawned1.docSha256, bundleShaV2)
+  assert.equal(spawned1.handoffRevision, 'rev-1')
   assert.equal(spawned1.tickets.length, 2)
   assert.equal(spawned1.tickets[0].mandate.strength, 'explicit')
   assert.equal(spawned1.tickets[0].mandate.scope, 'Add graph tables (adjusted scope)')
   assert.equal(spawned1.tickets[1].mandate.strength, 'explicit')
   assert.equal(spawned1.tickets[1].mandate.scope, 'Expose query endpoint')
+
+  // Verify frozen snapshot exists under {stateDir}/initiatives/{id}/revisions/rev-1/
+  const snapshotDir = join(host.dir, 'initiatives', init.id, 'revisions', 'rev-1')
+  const manifest = readHandoffManifest(snapshotDir)
+  assert.equal(manifest.planBundleSha256, bundleShaV2)
+  assert.equal(manifest.intentSha256, intentDoc.sha256)
+  assert.deepEqual(manifest.allowedTestPaths, [])
 
   // Zero LLM Eval turns were queued to spawn those 2 tickets
   assert.equal(Number(host.domain.db.prepare('SELECT COUNT(*) AS n FROM host_turns').get()!.n), hostTurnsBefore)
@@ -252,7 +324,9 @@ test('AC-007 approval hash enforcement, stale detection on 1-byte edit, zero-tur
   const traceByTrigger: any = await host.command('trace', { trigger: spawned1.tickets[0].triggerId })
   assert.equal(traceByTrigger.tickets[0].initiative.initiativeId, init.id)
   assert.equal(traceByTrigger.tickets[0].initiative.approvalId, approveV2.approval.id)
-  assert.equal(traceByTrigger.tickets[0].initiative.docSha256, planV2.sha256)
+  assert.equal(traceByTrigger.tickets[0].initiative.docPath, PLAN_BUNDLE_DOC_PATH)
+  assert.equal(traceByTrigger.tickets[0].initiative.docSha256, bundleShaV2)
+  assert.equal(traceByTrigger.tickets[0].initiative.handoffRevision, 'rev-1')
 
   const traceByTicket: any = await host.command('trace', { ticket: spawned1.tickets[0].ticketId })
   assert.equal(traceByTicket.initiative.initiativeId, init.id)
@@ -260,7 +334,7 @@ test('AC-007 approval hash enforcement, stale detection on 1-byte edit, zero-tur
 
   const traceByInit: any = await host.command('trace', { initiative: 'creator-kg' })
   assert.equal(traceByInit.initiative.id, init.id)
-  assert.equal(traceByInit.approvals.length, 2)
+  assert.equal(traceByInit.approvals.length, 3)
   assert.equal(traceByInit.tickets.length, 2)
 
   // 8. initiative-message idempotency + queue, then archive blocks new messages/approvals/spawns
@@ -314,7 +388,11 @@ test('AC-007 approval hash enforcement, stale detection on 1-byte edit, zero-tur
     /INITIATIVE_ARCHIVED/,
   )
   await assert.rejects(
-    host.command('initiative-approve', { initiative: init.id, docPath: 'plan.md', sha256: planV2.sha256 }),
+    host.command('initiative-approve', {
+      initiative: init.id,
+      docPath: PLAN_BUNDLE_DOC_PATH,
+      sha256: bundleShaV2,
+    }),
     /INITIATIVE_ARCHIVED/,
   )
   await assert.rejects(
@@ -402,4 +480,127 @@ test('Exploration-only docs do not trigger pendingApproval, running reflects act
   wbFault = await host.command('workbench-view', { repo: 'org/phase-b-approval' })
   assert.equal(wbFault.faults.length, 1)
   assert.ok(wbFault.faults[0].message.includes('SENSITIVE_PATH'))
+})
+
+test('FR-006 full-chain freshness: stale spec.md blocks spawn even when __plan_bundle__ is valid; plan-only legacy initiative fails closed on plan.md row and succeeds after __plan_bundle__ re-approval', async (t) => {
+  const { repoDir, host } = setupHost(t)
+  const store = new InitiativeStore(host.domain.db)
+
+  // Case 1: Full chain (intent + spec + plan + nested task card) -> mutate spec.md -> spawn blocked
+  const full = store.create({ title: 'Full Chain', slug: 'full-chain', stage: 'plan' })
+  const intent = writeDoc(repoDir, 'full-chain', 'intent.md', '# Intent\nGoal\n', { expectedSlug: 'full-chain' })
+  const specV1 = writeDoc(repoDir, 'full-chain', 'spec.md', '# Spec\nVersion 1\n', { expectedSlug: 'full-chain' })
+  writeDoc(repoDir, 'full-chain', 'plan.md', '# Plan\n- [ ] Build core: Implement core\n', {
+    expectedSlug: 'full-chain',
+  })
+  writeDoc(repoDir, 'full-chain', 'plans/tasks/TASK-001.md', '# Task 1\nBody\n', { expectedSlug: 'full-chain' })
+  const bundleSha = computePlanBundleSha256(repoDir, 'full-chain', { expectedSlug: 'full-chain' })
+
+  await host.command('initiative-approve', { initiative: full.id, docPath: 'intent.md', sha256: intent.sha256 })
+  await host.command('initiative-approve', { initiative: full.id, docPath: 'spec.md', sha256: specV1.sha256 })
+  const planAppr: any = await host.command('initiative-approve', {
+    initiative: full.id,
+    docPath: PLAN_BUNDLE_DOC_PATH,
+    sha256: bundleSha,
+  })
+
+  // Modify spec.md while keeping plan.md + plans/** untouched -> spec becomes stale, spawn MUST block
+  const specV2 = writeDoc(repoDir, 'full-chain', 'spec.md', '# Spec\nVersion 2 changed!\n', {
+    expectedSlug: 'full-chain',
+  })
+  const shownStaleSpec: any = await host.command('initiative-show', { initiative: full.id })
+  assert.equal(shownStaleSpec.planBundle.approvalStatus, 'valid')
+  assert.equal(shownStaleSpec.chainValid, false)
+  assert.deepEqual(shownStaleSpec.staleDocs, ['spec.md'])
+
+  await assert.rejects(
+    host.command('initiative-spawn', {
+      id: 'spawn-stale-spec',
+      initiative: full.id,
+      approvalId: planAppr.approval.id,
+      tasks: [{ title: 'Build core', scope: 'Implement core', selected: true }],
+    }),
+    /APPROVAL_STALE.*spec\.md/,
+  )
+
+  // Re-approve spec.md -> chain becomes valid and spawn succeeds
+  await host.command('initiative-approve', { initiative: full.id, docPath: 'spec.md', sha256: specV2.sha256 })
+  const spawnedFull: any = await host.command('initiative-spawn', {
+    id: 'spawn-after-spec-reapprove',
+    initiative: full.id,
+    approvalId: planAppr.approval.id,
+    tasks: [{ title: 'Build core', scope: 'Implement core', selected: true }],
+  })
+  assert.equal(spawnedFull.ok, true)
+  assert.equal(spawnedFull.handoffRevision, 'rev-1')
+
+  // Mutating nested plans/tasks/TASK-001.md invalidates __plan_bundle__ and blocks spawn
+  writeDoc(repoDir, 'full-chain', 'plans/tasks/TASK-001.md', '# Task 1\nChanged task card\n', {
+    expectedSlug: 'full-chain',
+  })
+  await assert.rejects(
+    host.command('initiative-spawn', {
+      id: 'spawn-nested-mutated',
+      initiative: full.id,
+      approvalId: planAppr.approval.id,
+      tasks: [{ title: 'Build core', scope: 'Implement core', selected: true }],
+    }),
+    /APPROVAL_STALE/,
+  )
+
+  // Case 2: Plan-only legacy initiative with a pre-MVP-0 DB row `docPath = 'plan.md'`
+  const legacyInit = store.create({ title: 'Legacy Plan Only', slug: 'legacy-plan', stage: 'awaiting_approval' })
+  const legacyPlan = writeDoc(repoDir, 'legacy-plan', 'plan.md', '# Plan\n- [ ] Legacy task: Ship fix\n', {
+    expectedSlug: 'legacy-plan',
+  })
+  // Seed pre-MVP-0 DB row directly (recordApproval now rejects plan.md)
+  host.domain.db
+    .prepare(
+      'INSERT INTO host_initiative_approvals(id, initiativeId, docPath, sha256, approver, approvedAt) VALUES(?, ?, ?, ?, ?, ?)',
+    )
+    .run('appr-legacy-plan-1', legacyInit.id, 'plan.md', legacyPlan.sha256, 'me', Date.now())
+
+  const shownLegacy: any = await host.command('initiative-show', { initiative: legacyInit.id })
+  assert.equal(shownLegacy.intentSha256, null)
+  assert.equal(shownLegacy.specSha256, null)
+  assert.equal(shownLegacy.planBundle.approvalStatus, 'stale')
+  assert.equal(shownLegacy.planBundle.requiresReapproval, true)
+  assert.equal(shownLegacy.planBundle.legacyApproval.id, 'appr-legacy-plan-1')
+  assert.equal(shownLegacy.chainValid, false)
+
+  // Fail-closed: legacy plan.md approvalId is rejected at spawn
+  await assert.rejects(
+    host.command('initiative-spawn', {
+      id: 'spawn-legacy-fail-closed',
+      initiative: legacyInit.id,
+      approvalId: 'appr-legacy-plan-1',
+      tasks: [{ title: 'Legacy task', scope: 'Ship fix', selected: true }],
+    }),
+    /APPROVAL_STALE/,
+  )
+
+  // One-time re-approval as __plan_bundle__ succeeds without intent.md / spec.md
+  const legacyBundleSha = computePlanBundleSha256(repoDir, 'legacy-plan', { expectedSlug: 'legacy-plan' })
+  const reapproved: any = await host.command('initiative-approve', {
+    initiative: legacyInit.id,
+    docPath: PLAN_BUNDLE_DOC_PATH,
+    sha256: legacyBundleSha,
+  })
+  const shownReady: any = await host.command('initiative-show', { initiative: legacyInit.id })
+  assert.equal(shownReady.chainValid, true)
+  assert.equal(shownReady.planBundle.requiresReapproval, false)
+
+  const spawnedLegacy: any = await host.command('initiative-spawn', {
+    id: 'spawn-legacy-ok',
+    initiative: legacyInit.id,
+    approvalId: reapproved.approval.id,
+    tasks: [{ title: 'Legacy task', scope: 'Ship fix', selected: true }],
+  })
+  assert.equal(spawnedLegacy.ok, true)
+  assert.equal(spawnedLegacy.handoffRevision, 'rev-1')
+  const legacyManifest = readHandoffManifest(join(host.dir, 'initiatives', legacyInit.id, 'revisions', 'rev-1'))
+  assert.equal(legacyManifest.intentSha256, null)
+  assert.equal(legacyManifest.specSha256, null)
+  assert.equal(legacyManifest.planBundleSha256, legacyBundleSha)
+  assert.deepEqual(legacyManifest.allowedTestPaths, [])
 })

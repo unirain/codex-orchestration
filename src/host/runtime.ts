@@ -32,15 +32,33 @@ import {
   InitiativeStore,
   extractPlanTasks,
   validateSlug,
+  isPlanBundleMember,
+  INVALID_PLAN_APPROVAL_TARGET,
+  LEGACY_PLAN_DOC_PATH,
+  PLAN_BUNDLE_DOC_PATH,
   type InitiativeRecord,
   type InitiativeStage,
   type InitiativeTurn,
 } from './initiatives.ts'
 import {
+  computePlanBundle,
   listInitiativeDocs,
   readInitiativeDoc,
   type InitiativeFsViolation,
 } from './initiative-fs.ts'
+import {
+  buildDocTree,
+  chainFromDocMetas,
+  discardUnreferencedHandoff,
+  freezeHandoffSnapshot,
+  plannedBaseCommit,
+  readApprovalChain,
+  resolveHandoffDir,
+  ticketHandoffRef,
+  upstreamChainBlocker,
+  workerHandoffBrief,
+  type FrozenHandoff,
+} from './handoff.ts'
 import { ActivityFeed, sanitizeSummary } from './activity.ts'
 import type { ActivityInput, ReadOnlyActivityFeed } from './activity.ts'
 import { TraceRecorder } from './trace.ts'
@@ -74,7 +92,6 @@ type Live = { session: CodexSession; environment?: Environment; workspace?: Work
 const MAIN = 'main'
 const INITIATIVE_OWNER_PREFIX = 'initiative:'
 const MAX_DESIGN_CONCURRENCY = 2
-const APPROVAL_GATE_DOCS = new Set(['intent.md', 'spec.md', 'plan.md'])
 function initiativeOwner(id: string) {
   return INITIATIVE_OWNER_PREFIX + id
 }
@@ -289,11 +306,19 @@ export class Host {
   ): boolean {
     if (init.stage === 'archived') return false
     if (init.stage === 'awaiting_approval') return true
-    return docs.some(
-      (doc) =>
-        APPROVAL_GATE_DOCS.has(doc.filename.toLowerCase()) &&
-        this.initiatives.docApprovalStatus(init.id, doc.filename, doc.sha256).status !== 'valid',
-    )
+    const chain = chainFromDocMetas(this.initiatives, init.id, docs)
+    return chain.staleDocs.length > 0 || chain.unapprovedDocs.length > 0
+  }
+  /**
+   * Frozen `/handoff` snapshot of a Ticket spawned from an approved initiative (undefined for other
+   * Tickets). Fail-closed: a Ticket bound to a snapshot never starts without that exact snapshot.
+   */
+  private ticketHandoff(ticketId: string): { dir: string; revisionId: string } | undefined {
+    const ticket = this.domain.store.tickets.get(ticketId)
+    if (!ticket) return undefined
+    const ref = ticketHandoffRef(this.domain.store.triggers.get(ticket.origin.triggerId)?.meta)
+    if (!ref) return undefined
+    return { dir: resolveHandoffDir(this.dir, ref), revisionId: ref.revisionId }
   }
   private runningInitiativeIds(): Set<string> {
     const rows = this.db
@@ -655,12 +680,16 @@ export class Host {
       if (!init) throw Error('Unknown initiative')
       const secrets = this.secretsList()
       const metas = this.safeListInitiativeDocs(init.slug, secrets)
+      const chain = readApprovalChain(this.config.repoDir, this.initiatives, init, secrets)
       const docs = metas.map((meta) => {
         const read = readInitiativeDoc(this.config.repoDir, init.slug, meta.filename, {
           expectedSlug: init.slug,
           secrets,
         })
-        const statusInfo = this.initiatives.docApprovalStatus(init.id, meta.filename, read.sha256)
+        const inPlanBundle = isPlanBundleMember(read.filename)
+        const statusInfo = inPlanBundle
+          ? { status: chain.plan.status, latestApproval: chain.plan.latestApproval }
+          : this.initiatives.docApprovalStatus(init.id, meta.filename, read.sha256)
         return {
           filename: read.filename,
           path: read.path,
@@ -669,11 +698,13 @@ export class Host {
           content: read.content,
           approvalStatus: statusInfo.status,
           latestApproval: statusInfo.latestApproval,
+          approvalTarget: inPlanBundle ? PLAN_BUNDLE_DOC_PATH : 'doc',
+          inPlanBundle,
         }
       })
       const planDoc = docs.find((d) => d.filename === 'plan.md')
       const proposedTickets =
-        planDoc && planDoc.approvalStatus === 'valid'
+        planDoc && chain.plan.status === 'valid'
           ? extractPlanTasks(planDoc.content, init.title)
           : []
       const links = this.initiatives.listTickets(init.id)
@@ -723,7 +754,35 @@ export class Host {
           archivedAt: init.archivedAt,
         },
         docs,
+        docTree: buildDocTree(docs),
         approvals: this.initiatives.listApprovals(init.id),
+        intentSha256: chain.intent.sha256,
+        specSha256: chain.spec.sha256,
+        planBundleSha256: chain.plan.sha256,
+        planBundle: {
+          sha256: chain.plan.sha256,
+          entries: chain.plan.entries,
+          approvalStatus: chain.plan.status,
+          latestApproval: chain.plan.latestApproval,
+          legacyApproval: chain.plan.legacyApproval,
+          requiresReapproval: chain.plan.requiresReapproval,
+          error: chain.plan.error ? sanitizeSummary(chain.plan.error, secrets) : null,
+        },
+        approvalChain: Object.fromEntries(
+          [chain.intent, chain.spec, chain.plan].map((d) => [
+            d.docPath,
+            {
+              present: d.present,
+              sha256: d.sha256,
+              status: d.status,
+              approvalId: d.latestApproval?.id ?? null,
+              error: d.error ? sanitizeSummary(d.error, secrets) : null,
+            },
+          ]),
+        ),
+        chainValid: chain.chainValid,
+        staleDocs: chain.staleDocs,
+        unapprovedDocs: chain.unapprovedDocs,
         proposedTickets,
         tickets,
         turns,
@@ -815,6 +874,71 @@ export class Host {
         throw Error('INITIATIVE_ARCHIVED: Cannot approve documents of an archived initiative')
       }
       const secrets = this.secretsList()
+      const approver =
+        typeof b.approver === 'string' && b.approver.trim() ? b.approver.trim() : this.config.actor
+
+      if (isPlanBundleMember(docPath)) {
+        throw Error(
+          `${INVALID_PLAN_APPROVAL_TARGET}: Plan document "${docPath}" must be approved as the aggregate "${PLAN_BUNDLE_DOC_PATH}" using planBundleSha256`,
+        )
+      }
+
+      if (docPath === PLAN_BUNDLE_DOC_PATH) {
+        let bundle
+        try {
+          bundle = computePlanBundle(this.config.repoDir, init.slug, {
+            expectedSlug: init.slug,
+            secrets,
+          })
+        } catch (err) {
+          if (err && typeof err === 'object' && (err as { code?: unknown }).code === 'ENOENT') {
+            throw Error(`Document not found: docs/initiatives/${init.slug}/plan.md`)
+          }
+          throw err
+        }
+        if (bundle.bundleSha256.toLowerCase() !== expectedSha) {
+          throw Error(
+            `DOC_HASH_MISMATCH: Plan bundle changed since review (expected ${expectedSha}, current ${bundle.bundleSha256})`,
+          )
+        }
+        const planDoc = readInitiativeDoc(this.config.repoDir, init.slug, LEGACY_PLAN_DOC_PATH, {
+          expectedSlug: init.slug,
+          secrets,
+        })
+        return this.domain.store.atomic(() => {
+          const freshInit = this.initiatives.get(init.id)!
+          if (freshInit.stage === 'archived') {
+            throw Error('INITIATIVE_ARCHIVED: Cannot approve documents of an archived initiative')
+          }
+          const approval = this.initiatives.recordApproval({
+            initiativeId: freshInit.id,
+            docPath: PLAN_BUNDLE_DOC_PATH,
+            sha256: bundle.bundleSha256,
+            approver,
+          })
+          let stage = freshInit.stage
+          if (['discovery', 'intent', 'spec', 'plan'].includes(freshInit.stage)) {
+            stage = this.initiatives.updateStage(freshInit.id, 'awaiting_approval').stage
+          }
+          const proposedTickets = extractPlanTasks(planDoc.content, freshInit.title)
+          this.recordActivity({
+            owner: initiativeOwner(freshInit.id),
+            kind: 'lifecycle',
+            status: 'completed',
+            summary: `Approved ${PLAN_BUNDLE_DOC_PATH} (${bundle.bundleSha256.slice(0, 12)}, ${bundle.entries.length} doc(s))`,
+          })
+          return {
+            ok: true,
+            initiativeId: freshInit.id,
+            slug: freshInit.slug,
+            stage,
+            approval,
+            planBundleSha256: bundle.bundleSha256,
+            proposedTickets,
+          }
+        })
+      }
+
       const doc = readInitiativeDoc(this.config.repoDir, init.slug, docPath, {
         expectedSlug: init.slug,
         secrets,
@@ -824,8 +948,6 @@ export class Host {
           `DOC_HASH_MISMATCH: Document content changed since review (expected ${expectedSha}, current ${doc.sha256})`,
         )
       }
-      const approver =
-        typeof b.approver === 'string' && b.approver.trim() ? b.approver.trim() : this.config.actor
       return this.domain.store.atomic(() => {
         const freshInit = this.initiatives.get(init.id)!
         if (freshInit.stage === 'archived') {
@@ -837,15 +959,6 @@ export class Host {
           sha256: doc.sha256,
           approver,
         })
-        let stage = freshInit.stage
-        if (
-          doc.filename === 'plan.md' &&
-          ['discovery', 'intent', 'spec', 'plan'].includes(freshInit.stage)
-        ) {
-          stage = this.initiatives.updateStage(freshInit.id, 'awaiting_approval').stage
-        }
-        const proposedTickets =
-          doc.filename === 'plan.md' ? extractPlanTasks(doc.content, freshInit.title) : []
         this.recordActivity({
           owner: initiativeOwner(freshInit.id),
           kind: 'lifecycle',
@@ -856,9 +969,9 @@ export class Host {
           ok: true,
           initiativeId: freshInit.id,
           slug: freshInit.slug,
-          stage,
+          stage: freshInit.stage,
           approval,
-          proposedTickets,
+          proposedTickets: [],
         }
       })
     }
@@ -911,118 +1024,165 @@ export class Host {
         throw Error('INITIATIVE_ARCHIVED: Cannot spawn tickets from an archived initiative')
       }
       const approval = this.initiatives.getApproval(approvalId)
-      if (!approval || approval.initiativeId !== init.id || approval.docPath !== 'plan.md') {
-        throw Error('APPROVAL_REQUIRED: A valid plan.md approvalId for this initiative is required')
+      if (!approval || approval.initiativeId !== init.id) {
+        throw Error(
+          `APPROVAL_REQUIRED: A valid ${PLAN_BUNDLE_DOC_PATH} approvalId for this initiative is required`,
+        )
       }
-      const latestPlanApproval = this.initiatives.latestApproval(init.id, 'plan.md')
+      if (isPlanBundleMember(approval.docPath)) {
+        throw Error(
+          `APPROVAL_STALE: Legacy single-file ${approval.docPath} approval (${approval.id}) requires one-time re-approval as ${PLAN_BUNDLE_DOC_PATH} before spawning`,
+        )
+      }
+      if (approval.docPath !== PLAN_BUNDLE_DOC_PATH) {
+        throw Error(
+          `APPROVAL_REQUIRED: A valid ${PLAN_BUNDLE_DOC_PATH} approvalId for this initiative is required`,
+        )
+      }
+      const latestPlanApproval = this.initiatives.latestApproval(init.id, PLAN_BUNDLE_DOC_PATH)
       if (!latestPlanApproval || latestPlanApproval.id !== approval.id) {
-        throw Error('APPROVAL_STALE: Approval has been superseded; review and approve current plan.md')
+        throw Error(
+          `APPROVAL_STALE: Approval has been superseded; review and approve current ${PLAN_BUNDLE_DOC_PATH}`,
+        )
       }
       const secrets = this.secretsList()
-      let currentPlan
-      try {
-        currentPlan = readInitiativeDoc(this.config.repoDir, init.slug, 'plan.md', {
-          expectedSlug: init.slug,
-          secrets,
-        })
-      } catch {
+      const chain = readApprovalChain(this.config.repoDir, this.initiatives, init, secrets)
+      if (!chain.plan.present) {
         throw Error('APPROVAL_STALE: plan.md is missing from controlled initiative directory')
       }
-      if (currentPlan.sha256.toLowerCase() !== approval.sha256.toLowerCase()) {
-        throw Error('APPROVAL_STALE: plan.md was modified after approval; re-approval is required')
+      if (chain.plan.error) {
+        throw Error(
+          `APPROVAL_STALE: plan bundle cannot be verified (${sanitizeSummary(chain.plan.error, secrets)}); re-approval is required`,
+        )
+      }
+      if (!chain.plan.sha256 || chain.plan.sha256.toLowerCase() !== approval.sha256.toLowerCase()) {
+        throw Error('APPROVAL_STALE: plan bundle was modified after approval; re-approval is required')
+      }
+      const upstreamBlocker = upstreamChainBlocker(chain)
+      if (upstreamBlocker) {
+        throw Error(upstreamBlocker.message)
       }
 
-      return this.domain.store.atomic(() => {
-        const recheck = this.initiatives.getSpawnReceipt(spawnId)
-        if (recheck) {
-          if (recheck.initiativeId !== init.id || recheck.payloadHash !== payloadHash) {
-            throw Error('IDEMPOTENCY_CONFLICT: initiative-spawn id reused with different payload')
-          }
-          return recheck.receipt
-        }
-        const freshInit = this.initiatives.get(init.id)!
-        if (freshInit.stage === 'archived') {
-          throw Error('INITIATIVE_ARCHIVED: Cannot spawn tickets from an archived initiative')
-        }
-        const cursor = this.db
-          .prepare('SELECT coalesce(max(rowid),0) AS cursor FROM host_messages')
-          .get()!.cursor
-        const spawned: Array<{
-          ticketId: string
-          triggerId: string
-          title: string
-          scope: string
-          mandate: unknown
-        }> = []
-        for (let idx = 0; idx < selectedTasks.length; idx++) {
-          const task = selectedTasks[idx]
-          const triggerId = key('spawn', spawnId, String(idx))
-          const triggerText = `[${freshInit.title} / ${freshInit.slug}] ${task.title}\n\n${task.scope}`
-          if (!this.domain.store.triggers.get(triggerId)) {
-            const trigger = terminalTrigger(triggerId, triggerText, this.config.actor)
-            trigger.meta = {
-              replyCursor: cursor,
-              initiativeId: freshInit.id,
-              initiativeSlug: freshInit.slug,
-              approvalId: approval.id,
-              docPath: 'plan.md',
-              docSha256: approval.sha256,
-              spawnId,
-            }
-            this.domain.store.triggers.save(trigger)
-          }
-          const decision = this.domain.engine.decide(triggerId, {
-            kind: 'accept',
-            title: task.title,
-            scope: task.scope,
-            reason: `Approved initiative ${freshInit.slug} plan (${approval.id})`,
-            acknowledgement: `已从主题「${freshInit.title}」派生工单：${task.title}`,
-          })
-          if (decision.kind !== 'accept' || !decision.ticketId) {
-            throw Error('Policy gate rejected ticket spawn: ' + decision.kind)
-          }
-          this.initiatives.linkTicket({
-            initiativeId: freshInit.id,
-            ticketId: decision.ticketId,
-            approvalId: approval.id,
-            taskTitle: task.title,
-          })
-          spawned.push({
-            ticketId: decision.ticketId,
-            triggerId,
-            title: task.title,
-            scope: task.scope,
-            mandate: decision.mandate,
-          })
-        }
-        const nextStage =
-          freshInit.stage === 'completed'
-            ? freshInit.stage
-            : this.initiatives.updateStage(freshInit.id, 'executing').stage
-        const receipt = {
-          ok: true,
-          id: spawnId,
-          initiativeId: freshInit.id,
-          slug: freshInit.slug,
-          approvalId: approval.id,
-          docSha256: approval.sha256,
-          stage: nextStage,
-          tickets: spawned,
-        }
-        this.initiatives.saveSpawnReceipt({
-          id: spawnId,
-          initiativeId: freshInit.id,
-          payloadHash,
-          receipt,
-        })
-        this.recordActivity({
-          owner: initiativeOwner(freshInit.id),
-          kind: 'lifecycle',
-          status: 'completed',
-          summary: `Spawned ${spawned.length} ticket(s) from approved plan`,
-        })
-        return receipt
+      const deselectedTasks = normalizedTasks
+        .filter((t) => !t.selected)
+        .map(({ title, scope }) => ({ title, scope }))
+      const frozen: FrozenHandoff = freezeHandoffSnapshot({
+        stateDir: this.dir,
+        repoDir: this.config.repoDir,
+        initiativeId: init.id,
+        slug: init.slug,
+        chain,
+        planApprovalId: approval.id,
+        spawnId,
+        confirmedTasks: selectedTasks.map(({ title, scope }) => ({ title, scope })),
+        deselectedTasks,
+        plannedBaseCommit: plannedBaseCommit(this.config.repoDir, secrets),
+        secrets,
       })
+
+      try {
+        return this.domain.store.atomic(() => {
+          const recheck = this.initiatives.getSpawnReceipt(spawnId)
+          if (recheck) {
+            discardUnreferencedHandoff(frozen)
+            if (recheck.initiativeId !== init.id || recheck.payloadHash !== payloadHash) {
+              throw Error('IDEMPOTENCY_CONFLICT: initiative-spawn id reused with different payload')
+            }
+            return recheck.receipt
+          }
+          const freshInit = this.initiatives.get(init.id)!
+          if (freshInit.stage === 'archived') {
+            throw Error('INITIATIVE_ARCHIVED: Cannot spawn tickets from an archived initiative')
+          }
+          const cursor = this.db
+            .prepare('SELECT coalesce(max(rowid),0) AS cursor FROM host_messages')
+            .get()!.cursor
+          const spawned: Array<{
+            ticketId: string
+            triggerId: string
+            title: string
+            scope: string
+            mandate: unknown
+          }> = []
+          for (let idx = 0; idx < selectedTasks.length; idx++) {
+            const task = selectedTasks[idx]
+            const triggerId = key('spawn', spawnId, String(idx))
+            const triggerText = `[${freshInit.title} / ${freshInit.slug}] ${task.title}\n\n${task.scope}`
+            if (!this.domain.store.triggers.get(triggerId)) {
+              const trigger = terminalTrigger(triggerId, triggerText, this.config.actor)
+              trigger.meta = {
+                replyCursor: cursor,
+                initiativeId: freshInit.id,
+                initiativeSlug: freshInit.slug,
+                approvalId: approval.id,
+                docPath: PLAN_BUNDLE_DOC_PATH,
+                docSha256: approval.sha256,
+                spawnId,
+                handoffRevision: frozen.revisionId,
+                handoffManifestSha256: frozen.manifestSha256,
+              }
+              this.domain.store.triggers.save(trigger)
+            }
+            const decision = this.domain.engine.decide(triggerId, {
+              kind: 'accept',
+              title: task.title,
+              scope: task.scope,
+              reason: `Approved initiative ${freshInit.slug} plan (${approval.id}, ${frozen.revisionId})`,
+              acknowledgement: `已从主题「${freshInit.title}」派生工单：${task.title}`,
+            })
+            if (decision.kind !== 'accept' || !decision.ticketId) {
+              throw Error('Policy gate rejected ticket spawn: ' + decision.kind)
+            }
+            this.initiatives.linkTicket({
+              initiativeId: freshInit.id,
+              ticketId: decision.ticketId,
+              approvalId: approval.id,
+              taskTitle: task.title,
+            })
+            spawned.push({
+              ticketId: decision.ticketId,
+              triggerId,
+              title: task.title,
+              scope: task.scope,
+              mandate: decision.mandate,
+            })
+          }
+          const nextStage =
+            freshInit.stage === 'completed'
+              ? freshInit.stage
+              : this.initiatives.updateStage(freshInit.id, 'executing').stage
+          const receipt = {
+            ok: true,
+            id: spawnId,
+            initiativeId: freshInit.id,
+            slug: freshInit.slug,
+            approvalId: approval.id,
+            docPath: PLAN_BUNDLE_DOC_PATH,
+            docSha256: approval.sha256,
+            planBundleSha256: approval.sha256,
+            handoffRevision: frozen.revisionId,
+            handoffManifestSha256: frozen.manifestSha256,
+            stage: nextStage,
+            tickets: spawned,
+          }
+          this.initiatives.saveSpawnReceipt({
+            id: spawnId,
+            initiativeId: freshInit.id,
+            payloadHash,
+            receipt,
+          })
+          this.recordActivity({
+            owner: initiativeOwner(freshInit.id),
+            kind: 'lifecycle',
+            status: 'completed',
+            summary: `Spawned ${spawned.length} ticket(s) from approved plan (${frozen.revisionId})`,
+          })
+          return receipt
+        })
+      } catch (err) {
+        discardUnreferencedHandoff(frozen)
+        throw err
+      }
     }
     if (action === 'initiative-archive') {
       if (b.repo !== undefined && b.repo !== this.config.repository) throw Error('Repository mismatch')
@@ -1227,6 +1387,7 @@ export class Host {
         const link = links[0]
         const linkedInit = link ? this.initiatives.get(link.initiativeId) : undefined
         const linkedApproval = link ? this.initiatives.getApproval(link.approvalId) : undefined
+        const triggerMeta = this.domain.store.triggers.get(t.origin.triggerId)?.meta
         const initiative =
           link && linkedInit
             ? {
@@ -1235,8 +1396,11 @@ export class Host {
                 title: linkedInit.title,
                 stage: linkedInit.stage,
                 approvalId: link.approvalId,
-                docPath: linkedApproval?.docPath ?? 'plan.md',
+                docPath: linkedApproval?.docPath ?? PLAN_BUNDLE_DOC_PATH,
                 docSha256: linkedApproval?.sha256 ?? null,
+                ...(triggerMeta?.handoffRevision
+                  ? { handoffRevision: String(triggerMeta.handoffRevision) }
+                  : {}),
               }
             : null
         return {
@@ -1728,6 +1892,7 @@ export class Host {
               GIT_CONFIG_VALUE_0: '!' + "'" + gh.gh.replaceAll("'", "'\\''") + "'" + ' auth git-credential',
             }
           : {}
+        const handoff = this.ticketHandoff(owner)
         workspace = await prepareTicket({
           ticketId: owner,
           repoDir: cfg.repoDir,
@@ -1742,6 +1907,7 @@ export class Host {
           apiKey,
           allow: cfg.allow,
           requireHistory: !!existing,
+          ...(handoff ? { handoffDir: handoff.dir } : {}),
           providerBaseUrl:
             cfg.provider === 'deepseek' ? 'https://api.deepseek.com/' : 'https://api.openai.com/v1',
         })
@@ -2501,6 +2667,8 @@ export class Host {
       if (!this.supervision.reserve(owner, assignment, reason)) return 'defer'
       const runs = this.supervision.tests(owner)
       const human = items.find(i => i.kind === 'trigger' && i.human && !i.context)
+      const originTrigger = this.domain.store.triggers.get(t.origin.triggerId)
+      const handoffRef = ticketHandoffRef(originTrigger?.meta)
       text = JSON.stringify({
         ...(human?.kind === 'trigger' ? {
           routing: 'Act only on the new inputs below. The original assignment is background when handling a new human message. For a greeting alone, end this turn silently without any tool call or status change. For a request or approval outside your permitted actions, hand back its trigger even if the subject is familiar. Never reply asking the user to change a mandate or reauthorize an already authorized action.',
@@ -2508,7 +2676,8 @@ export class Host {
         assignment,
         ticket: owner,
         mandate: t.mandate,
-        origin: this.domain.store.triggers.get(t.origin.triggerId)?.text,
+        origin: originTrigger?.text,
+        ...(handoffRef ? { handoff: workerHandoffBrief(handoffRef.revisionId) } : {}),
         delivery: this.delivery
           ? this.db
               .prepare(
