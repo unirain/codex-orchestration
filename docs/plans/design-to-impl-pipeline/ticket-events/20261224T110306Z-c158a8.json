@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "id": "20261224T110306Z-c158a8",
+  "ticket": "design-to-impl-pipeline",
+  "type": "verification",
+  "at": "2026-12-24T11:03:06Z",
+  "seq": 1798110186627856000,
+  "branch": "work/design-to-impl-mvp2",
+  "data": {
+    "stage": "check",
+    "verdict": "pass",
+    "scope": "full",
+    "tier": "strict",
+    "task": "",
+    "evaluator_mode": "isolated-subagent",
+    "commit": "3fa23c6ad396940f8761c0f857ffe19624d393a1",
+    "report": "/Users/lim/workspace/code/unirain/codex-orchestration/.codex/tickets/reviews/design-to-impl-pipeline-check-3fa23c6a.md",
+    "note": "Round 2 strict implementation-check PASS: all Round 1 blockers/important/code-nits resolved & verified (real Docker multi-repo reap isolation, live targetBaseRef 3-dot protectedFiles diff, slow research exec survival, auxiliary role trace span usage, gitPath forwarding, rev-2 gate readiness); 11/11 rework+outer-loop, 268/268 executed backend, 51/51 web Vitest, web build, 2/2 Continuous Evals (100%), 70/70 spec IDs verified, 0 global protected-surface diff, pure read-only fingerprint exit 0",
+    "mandate_docs": [
+      {
+        "path": "docs/plans/design-to-impl-pipeline/intent.md",
+        "sha256": "8fb9bb19490054e29cb5b48313b282aaa9aea467a517a38a3501f6184389624d"
+      },
+      {
+        "path": "docs/plans/design-to-impl-pipeline/spec.md",
+        "sha256": "8ed4a8d181251a54ee1cab13cb185280a704340203e20fc6046492b8cb64d28f"
+      },
+      {
+        "path": "docs/plans/design-to-impl-pipeline/plan.md",
+        "sha256": "e3a8aa168007d2166804c860ec7f095668be7a36394352bf2f35d0e3055d00cd"
+      }
+    ],
+    "eval_case": "evals/design-to-impl-mvp2.json"
+  }
+}
