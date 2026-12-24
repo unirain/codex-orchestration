@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20261224T101611Z-3107d6",
+  "ticket": "design-to-impl-pipeline",
+  "type": "phase",
+  "at": "2026-12-24T10:16:11Z",
+  "seq": 1798107371359067000,
+  "branch": "work/design-to-impl-mvp2",
+  "data": {
+    "phase": "Executing",
+    "reason": "auto-rework round 1/2 from check verification"
+  }
+}
