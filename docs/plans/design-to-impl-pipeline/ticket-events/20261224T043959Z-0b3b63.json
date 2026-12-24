@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "id": "20261224T043959Z-0b3b63",
+  "ticket": "design-to-impl-pipeline",
+  "type": "task",
+  "at": "2026-12-24T04:39:59Z",
+  "seq": 1798087199531746000,
+  "branch": "work/design-to-impl-mvp0",
+  "data": {
+    "task": "TASK-003",
+    "status": "Done",
+    "commit": "",
+    "note": "Added MVP-0 E2E acceptance suite (AC-001..003, NFR-001/003, real Docker /handoff/:ro) and acceptance-mvp0.md for GATE-001"
+  }
+}
