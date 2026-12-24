@@ -1,8 +1,13 @@
 import React, { useEffect, useMemo, useState } from 'react'
-import type {
-  DebugTraceDetail,
-  DebugTraceSummary,
-  RepoSummary,
+import {
+  ALL_ROLES,
+  type DebugTraceDetail,
+  type DebugTraceSummary,
+  type InitiativeDetailResponse,
+  type RepoSummary,
+  type Role,
+  type TraceResponse,
+  type WorkbenchView,
 } from '../types.ts'
 import { formatClockTime } from '../utils/id.ts'
 import {
@@ -20,6 +25,10 @@ import {
 
 export interface TracePanelProps {
   activeRepo: RepoSummary | null
+  workbench?: WorkbenchView | null
+  usageByRole?: Partial<Record<Role, number>>
+  activeInitiativeDetail?: InitiativeDetailResponse | null
+  traceByKey?: Record<string, TraceResponse>
   traces: DebugTraceSummary[]
   selectedId: string | null
   detail: DebugTraceDetail | null
@@ -33,10 +42,25 @@ export interface TracePanelProps {
   onExpandFullscreen: () => void
   onOpenInitiative?: (initiativeId: string) => void
   onOpenTicket?: (ticketId: string) => void
+  onLoadInitiativeTrace?: (initiativeId: string) => Promise<TraceResponse | null>
 }
+
+const TRACE_ROLE_FILTERS = [
+  { value: 'ALL', label: '全部' },
+  { value: 'Main', label: 'Main' },
+  { value: 'Design', label: 'Design' },
+  { value: 'Worker', label: 'Worker' },
+  { value: 'Evaluator', label: 'Evaluator' },
+  { value: 'Researcher', label: 'Researcher' },
+  { value: 'Verifier', label: 'Verifier' },
+] as const
 
 export const TracePanel: React.FC<TracePanelProps> = React.memo(function TracePanel({
   activeRepo,
+  workbench = null,
+  usageByRole = {},
+  activeInitiativeDetail = null,
+  traceByKey = {},
   traces,
   selectedId,
   detail,
@@ -50,11 +74,14 @@ export const TracePanel: React.FC<TracePanelProps> = React.memo(function TracePa
   onExpandFullscreen,
   onOpenInitiative,
   onOpenTicket,
+  onLoadInitiativeTrace,
 }) {
   const [searchQuery, setSearchQuery] = useState('')
   const [componentFilter, setComponentFilter] = useState<string>('ALL')
   const [expandedKey, setExpandedKey] = useState<string | null>(null)
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
+  const [telemetryOpen, setTelemetryOpen] = useState(true)
+  const [loadingInitTrace, setLoadingInitTrace] = useState(false)
 
   // Reset inline expansion when switching to a different trace
   useEffect(() => {
@@ -63,9 +90,12 @@ export const TracePanel: React.FC<TracePanelProps> = React.memo(function TracePa
 
   const filteredTraces = useMemo(() => {
     const q = searchQuery.trim().toLowerCase()
+    const filterLower = componentFilter.toLowerCase()
     return traces.filter((t) => {
-      if (componentFilter !== 'ALL' && !t.components.includes(componentFilter)) {
-        return false
+      if (componentFilter !== 'ALL') {
+        const compMatch = t.components.some((c) => c.toLowerCase().includes(filterLower))
+        const roleMatch = t.models.some((m) => m.role.toLowerCase().includes(filterLower))
+        if (!compMatch && !roleMatch) return false
       }
       if (!q) return true
       const haystack = [
@@ -75,7 +105,7 @@ export const TracePanel: React.FC<TracePanelProps> = React.memo(function TracePa
         t.initiative?.title ?? '',
         t.initiative?.slug ?? '',
         ...t.components,
-        ...t.models.map((m) => m.model),
+        ...t.models.map((m) => `${m.role} ${m.model}`),
         ...Object.keys(t.toolCounts),
       ]
         .join(' ')
@@ -83,6 +113,41 @@ export const TracePanel: React.FC<TracePanelProps> = React.memo(function TracePa
       return haystack.includes(q)
     })
   }, [traces, searchQuery, componentFilter])
+
+  const roleUsageMerged = useMemo(() => {
+    const out: Record<Role, number> = {
+      main: 0,
+      design: 0,
+      worker: 0,
+      evaluator: 0,
+      researcher: 0,
+      'verifier-test': 0,
+      'verifier-check': 0,
+    }
+    for (const r of ALL_ROLES) {
+      out[r] = workbench?.usageByRole?.[r] ?? usageByRole[r] ?? workbench?.tokens?.[r] ?? 0
+    }
+    return out
+  }, [usageByRole, workbench?.tokens, workbench?.usageByRole])
+
+  const roleLatencyByTrace = useMemo(() => {
+    const out: Partial<Record<Role, number>> = {}
+    if (detail) {
+      for (const turn of detail.turns) {
+        const r = turn.role as Role
+        if (ALL_ROLES.includes(r) && typeof turn.durationMs === 'number') {
+          out[r] = (out[r] ?? 0) + turn.durationMs
+        }
+      }
+    }
+    return out
+  }, [detail])
+
+  const linkedInitId = detail?.summary.initiative?.id ?? activeInitiativeDetail?.initiative.id ?? null
+  const linkedInitTrace = linkedInitId ? traceByKey[`init:${linkedInitId}`] : undefined
+  const linkedEvals = linkedInitTrace?.evals ?? activeInitiativeDetail?.evals ?? []
+  const linkedWaivers = linkedInitTrace?.waivers ?? activeInitiativeDetail?.waivers ?? []
+  const sdlcSource = linkedInitTrace?.sdlcSource ?? workbench?.sdlcSource ?? activeInitiativeDetail?.sdlcSource
 
   const maxToolDuration = useMemo(() => {
     if (!detail) return 1
@@ -194,19 +259,112 @@ export const TracePanel: React.FC<TracePanelProps> = React.memo(function TracePa
               aria-label="筛选 Trace"
             />
             <div className="trace-filter-chips">
-              {(['ALL', 'Main', 'Design', 'Worker'] as const).map((comp) => (
+              {TRACE_ROLE_FILTERS.map((comp) => (
                 <button
-                  key={comp}
+                  key={comp.value}
                   type="button"
-                  className={`file-chip ${componentFilter === comp ? 'active' : ''}`}
+                  className={`file-chip ${componentFilter === comp.value ? 'active' : ''}`}
                   style={{ height: 22, padding: '0 7px', fontSize: 11 }}
-                  onClick={() => setComponentFilter(comp)}
+                  onClick={() => setComponentFilter(comp.value)}
+                  data-testid={`trace-filter-${comp.value.toLowerCase()}`}
                 >
-                  {comp === 'ALL' ? '全部' : comp}
+                  {comp.label}
                 </button>
               ))}
             </div>
           </div>
+
+          {(workbench?.usageByRole || Object.keys(usageByRole).length > 0 || sdlcSource || linkedEvals.length > 0 || linkedWaivers.length > 0) && (
+            <div className="trace-telemetry-box" data-testid="trace-role-telemetry">
+              <div className="trace-telemetry-head">
+                <button
+                  type="button"
+                  className="flat-btn subtle compact-btn"
+                  style={{ paddingLeft: 0 }}
+                  onClick={() => setTelemetryOpen((p) => !p)}
+                >
+                  {telemetryOpen ? '▾' : '▸'} 7 角色观测与评测/豁免溯源
+                </button>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                  {sdlcSource && (
+                    <span className={`count-pill ${sdlcSource.available ? 'green' : 'red'}`}>
+                      {sdlcSource.source ?? 'sdlc'}
+                      {sdlcSource.revision ? ` @ ${sdlcSource.revision.slice(0, 7)}` : ''}
+                    </span>
+                  )}
+                  {linkedInitId && onLoadInitiativeTrace && (
+                    <button
+                      type="button"
+                      className="flat-btn subtle compact-btn"
+                      disabled={loadingInitTrace}
+                      onClick={async () => {
+                        setLoadingInitTrace(true)
+                        try {
+                          await onLoadInitiativeTrace(linkedInitId)
+                        } finally {
+                          setLoadingInitTrace(false)
+                        }
+                      }}
+                      data-testid="trace-load-init-audit-btn"
+                    >
+                      {loadingInitTrace ? '拉取中…' : '拉取主题审计'}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {telemetryOpen && (
+                <>
+                  <div className="trace-role-chips">
+                    {ALL_ROLES.map((role) => (
+                      <span
+                        key={role}
+                        className="count-pill mono"
+                        data-testid={`trace-role-chip-${role}`}
+                        title={`${role}: model=${workbench?.models?.[role] ?? 'default'}`}
+                      >
+                        {role}: {formatTokens(roleUsageMerged[role], true)}
+                        {workbench?.models?.[role] ? ` (${workbench.models[role]})` : ''}
+                      </span>
+                    ))}
+                  </div>
+
+                  {(linkedEvals.length > 0 || linkedWaivers.length > 0) && (
+                    <div className="trace-audit-strip" data-testid="trace-eval-waiver-section">
+                      {linkedEvals.slice(0, 3).map((ev) => (
+                        <div key={ev.id} className="trace-audit-item mono">
+                          <span
+                            className={`count-pill ${
+                              ev.verdict === 'READY'
+                                ? 'green'
+                                : ev.verdict === 'infra_error'
+                                  ? 'red'
+                                  : 'amber'
+                            }`}
+                          >
+                            eval {ev.verdict}
+                          </span>
+                          <span>
+                            {ev.docPath} · R{ev.round}
+                            {ev.score !== null ? ` · ${ev.score}/100` : ''}
+                          </span>
+                          {ev.model && <span className="dim-meta">{ev.model}</span>}
+                        </div>
+                      ))}
+                      {linkedWaivers.slice(0, 3).map((w) => (
+                        <div key={w.id} className="trace-audit-item mono">
+                          <span className="count-pill amber">waiver:{w.kind}</span>
+                          <span>
+                            {w.target} · {w.id} ({w.waivedBy})
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
 
           <div className="trace-panel-scroll" data-testid="trace-panel-list">
             {error && (
@@ -379,6 +537,17 @@ export const TracePanel: React.FC<TracePanelProps> = React.memo(function TracePa
                     {summaryBreakdown && (
                       <div className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>
                         {summaryBreakdown}
+                      </div>
+                    )}
+                    {Object.keys(roleLatencyByTrace).length > 0 && (
+                      <div className="trace-pill-row mono" style={{ fontSize: 11 }}>
+                        {(Object.entries(roleLatencyByTrace) as Array<[Role, number]>).map(
+                          ([r, ms]) => (
+                            <span key={r} className="count-pill mono">
+                              {r}: {formatMs(ms, true)}
+                            </span>
+                          ),
+                        )}
                       </div>
                     )}
                     {(detail.summary.initiative || detail.summary.ticketIds.length > 0) && (
