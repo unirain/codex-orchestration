@@ -314,6 +314,27 @@ const ALLOWED_TRANSITIONS: Record<InitiativeStage, ReadonlySet<InitiativeStage>>
   archived: new Set([]),
 }
 
+/**
+ * Single source of truth for Initiative stage transitions (backed by ALLOWED_TRANSITIONS).
+ * Returns true when `from -> to` is a legal transition (self-transitions are legal except from archived).
+ */
+export function canTransitionInitiativeStage(from: InitiativeStage, to: InitiativeStage): boolean {
+  if (!isValidStage(from) || !isValidStage(to)) return false
+  return ALLOWED_TRANSITIONS[from].has(to)
+}
+
+/**
+ * Throws the canonical `Illegal initiative stage transition` error when `from -> to` is not allowed.
+ * Used by InitiativeStore.updateStage and by callers that must validate before side effects
+ * (e.g. initiative_write_doc validates before touching the disk).
+ */
+export function assertInitiativeStageTransition(from: InitiativeStage, to: InitiativeStage): void {
+  if (!isValidStage(to)) throw new Error('Unknown initiative stage: ' + String(to))
+  if (!canTransitionInitiativeStage(from, to)) {
+    throw new Error(`Illegal initiative stage transition: ${from} -> ${to}`)
+  }
+}
+
 export function validateSlug(slug: string): string {
   if (typeof slug !== 'string' || !SLUG_RE.test(slug)) {
     throw new Error(
@@ -506,10 +527,7 @@ export class InitiativeStore {
   updateStage(id: string, nextStage: InitiativeStage): InitiativeRecord {
     const current = this.get(id)
     if (!current) throw new Error('Unknown initiative: ' + id)
-    if (!isValidStage(nextStage)) throw new Error('Unknown initiative stage: ' + String(nextStage))
-    if (!ALLOWED_TRANSITIONS[current.stage].has(nextStage)) {
-      throw new Error(`Illegal initiative stage transition: ${current.stage} -> ${nextStage}`)
-    }
+    assertInitiativeStageTransition(current.stage, nextStage)
     const ts = this.now()
     const archivedAt = nextStage === 'archived' ? (current.archivedAt ?? ts) : current.archivedAt
     this.db

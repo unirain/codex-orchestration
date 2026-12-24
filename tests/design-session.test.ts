@@ -119,7 +119,7 @@ async function waitUntil(fn: () => boolean | Promise<boolean>, timeoutMs = 8000)
   throw new Error('Timed out waiting for condition')
 }
 
-test('CodexSession enforces 0.171.0, read-only, zero built-in tools, 5 design dynamicTools, and onActivity for design role', async (t) => {
+test('CodexSession enforces 0.171.0, read-only, zero built-in tools, 6 design dynamicTools, and onActivity for design role', async (t) => {
   const fixture = `
     const rl=require('node:readline').createInterface({input:process.stdin})
     const out=m=>process.stdout.write(JSON.stringify(m)+'\\n')
@@ -191,6 +191,7 @@ test('CodexSession enforces 0.171.0, read-only, zero built-in tools, 5 design dy
       'initiative_list_files',
       'initiative_read_file',
       'initiative_search',
+      'initiative_git_info',
       'initiative_write_doc',
       'initiative_reply',
     ],

@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import {
+  chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -13,12 +17,20 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import {
   computeDocSha256,
+  computePlanBundle,
+  computePlanBundleSha256,
   InitiativeSecurityError,
   listFiles,
   listInitiativeDocs,
   MAX_INITIATIVE_DOC_BYTES,
+  MAX_INITIATIVE_TOTAL_BYTES,
+  MAX_READ_FILE_BYTES,
+  MAX_SEARCH_CANDIDATE_FILES,
+  planBundleDigest,
   readFile,
+  readFileLines,
   readInitiativeDoc,
+  scanInitiativeDocs,
   search,
   writeDoc,
   type InitiativeFsViolation,
@@ -270,11 +282,15 @@ test('6. blocks cross-initiative writes when expectedSlug is enforced or filenam
       () => writeDoc(repoDir, 'alpha', '../beta/spec.md', '# cross', { expectedSlug: 'alpha', onViolation }),
       (err: unknown) => err instanceof InitiativeSecurityError && err.code === 'PATH_TRAVERSAL',
     )
-    // Attempt via beta/spec.md
+    // Attempt via an absolute path into beta
     assert.throws(
-      () => writeDoc(repoDir, 'alpha', 'beta/spec.md', '# cross', { expectedSlug: 'alpha', onViolation }),
-      (err: unknown) => err instanceof InitiativeSecurityError && err.code === 'CROSS_INITIATIVE_WRITE',
+      () => writeDoc(repoDir, 'alpha', '/docs/initiatives/beta/spec.md', '# cross', { expectedSlug: 'alpha', onViolation }),
+      (err: unknown) => err instanceof InitiativeSecurityError && err.code === 'PATH_TRAVERSAL',
     )
+    // FR-005: a relative sub-path such as beta/spec.md is a safe sub-directory of alpha and can
+    // never reach the beta initiative.
+    const nested = writeDoc(repoDir, 'alpha', 'beta/spec.md', '# nested', { expectedSlug: 'alpha', onViolation })
+    assert.equal(nested.path, 'docs/initiatives/alpha/beta/spec.md')
 
     assert.equal(listInitiativeDocs(repoDir, 'beta').length, 0)
     assert.equal(violations.length, 3)
@@ -380,6 +396,397 @@ test('8. redacts embedded credentials in readFile/search and performs atomic wri
     assert.equal(truncRes.truncated, true)
     assert.ok(!truncRes.content.includes('\uFFFD'))
     assert.equal(truncRes.content, '你好')
+  } finally {
+    cleanup()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// TASK-001 (FR-001 / FR-002 / FR-005 / DR-004 / SEC-002 / NFR-002)
+// ---------------------------------------------------------------------------
+
+function git(cwd: string, ...args: string[]) {
+  const res = spawnSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.com', '-c', 'commit.gpgsign=false', ...args], {
+    cwd,
+    encoding: 'utf8',
+    env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: cwd, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
+  })
+  if (res.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${res.stderr}`)
+  return res.stdout
+}
+
+function setupGitRepo() {
+  const sb = setupSandbox()
+  const { repoDir } = sb
+  git(repoDir, 'init', '-q', '-b', 'main')
+  writeFileSync(join(repoDir, '.gitignore'), 'dist/\n*.log\n!keep.log\n', 'utf8')
+  writeFileSync(join(repoDir, 'src', 'service.ts'), 'export function computeGraphEdges() {\n  return 1\n}\n', 'utf8')
+  writeFileSync(join(repoDir, 'src', 'util.ts'), 'export const helper = () => computeGraphEdges()\n', 'utf8')
+  mkdirSync(join(repoDir, 'node_modules', 'pkg'), { recursive: true })
+  writeFileSync(join(repoDir, 'node_modules', 'pkg', 'index.js'), 'function computeGraphEdges() {}\n', 'utf8')
+  mkdirSync(join(repoDir, 'dist'), { recursive: true })
+  writeFileSync(join(repoDir, 'dist', 'bundle.js'), 'computeGraphEdges()\n', 'utf8')
+  writeFileSync(join(repoDir, 'debug.log'), 'computeGraphEdges log\n', 'utf8')
+  writeFileSync(join(repoDir, 'keep.log'), 'kept computeGraphEdges\n', 'utf8')
+  git(repoDir, 'add', '.')
+  git(repoDir, 'commit', '-q', '-m', 'init')
+  // Sensitive files NOT covered by .gitignore and left untracked.
+  writeFileSync(join(repoDir, '.env'), 'computeGraphEdges=super-secret-env\n', 'utf8')
+  writeFileSync(join(repoDir, 'server.key'), 'computeGraphEdges PRIVATE\n', 'utf8')
+  writeFileSync(join(repoDir, 'aws-credentials.json'), '{"computeGraphEdges":"x"}\n', 'utf8')
+  // Untracked, non-ignored source file.
+  writeFileSync(join(repoDir, 'src', 'new-file.ts'), '// computeGraphEdges usage\n', 'utf8')
+  return sb
+}
+
+const MISSING_RG = '/nonexistent/bin/rg-missing'
+
+test('9. git-aware listFiles/search honour .gitignore, skip node_modules and the sensitive blacklist, and the walker/JS fallbacks are equivalent', () => {
+  const { repoDir, cleanup } = setupGitRepo()
+  try {
+    const expected = ['.gitignore', 'keep.log', 'src/index.ts', 'src/new-file.ts', 'src/service.ts', 'src/util.ts']
+    const viaGit = listFiles(repoDir)
+    assert.equal(viaGit.source, 'git')
+    assert.deepEqual(viaGit.files, expected)
+    assert.equal(viaGit.truncated, false)
+
+    const viaWalk = listFiles(repoDir, { engine: 'walk' })
+    assert.equal(viaWalk.source, 'walk')
+    assert.deepEqual(viaWalk.files, expected)
+
+    const limited = listFiles(repoDir, { limit: 2 })
+    assert.deepEqual(limited.files, expected.slice(0, 2))
+    assert.equal(limited.truncated, true)
+    assert.equal(listFiles(repoDir, { limit: 6 }).truncated, false)
+
+    assert.deepEqual(listFiles(repoDir, { glob: 'src/**/*.ts' }).files, expected.filter((f) => f.startsWith('src/')))
+    assert.deepEqual(listFiles(repoDir, { glob: '*.{log,ts}', engine: 'walk' }).files, expected.filter((f) => f !== '.gitignore'))
+
+    const rg = search(repoDir, 'computeGraphEdges')
+    assert.equal(rg.engine, 'rg')
+    assert.deepEqual(
+      rg.matches.map((m) => `${m.path}:${m.line}`),
+      ['keep.log:1', 'src/new-file.ts:1', 'src/service.ts:1', 'src/util.ts:1'],
+    )
+    assert.equal(rg.truncated, false)
+    for (const m of rg.matches) assert.ok(!m.text.includes('super-secret-env'))
+
+    const js = search(repoDir, 'computeGraphEdges', { rgPath: MISSING_RG })
+    assert.equal(js.engine, 'js')
+    assert.deepEqual(js.matches, rg.matches)
+    assert.equal(js.truncated, rg.truncated)
+
+    const walkJs = search(repoDir, 'computeGraphEdges', { engine: 'js', listEngine: 'walk' })
+    assert.deepEqual(walkJs.matches, rg.matches)
+
+    // Match-count truncation is reported (and is not reported when the cap is exactly met).
+    for (const opts of [{}, { rgPath: MISSING_RG }]) {
+      const cut = search(repoDir, 'computeGraphEdges', { ...opts, maxResults: 2 })
+      assert.equal(cut.matches.length, 2)
+      assert.equal(cut.truncated, true)
+      const exact = search(repoDir, 'computeGraphEdges', { ...opts, maxResults: 4 })
+      assert.equal(exact.matches.length, 4)
+      assert.equal(exact.truncated, false)
+      const bytesCut = search(repoDir, 'computeGraphEdges', { ...opts, maxTotalBytes: 40 })
+      assert.equal(bytesCut.matches.length, 1)
+      assert.equal(bytesCut.truncated, true)
+    }
+
+    // Explicit requests for ignored or sensitive locations never leak content.
+    assert.deepEqual(listFiles(repoDir, { subPath: 'node_modules' }).files, [])
+    assert.deepEqual(listFiles(repoDir, { subPath: 'node_modules', engine: 'walk' }).files, [])
+    assert.throws(() => search(repoDir, 'x', { subPath: '.env' }), (e: unknown) => e instanceof InitiativeSecurityError && e.code === 'SENSITIVE_PATH')
+
+    // Even a force-tracked node_modules file stays excluded.
+    git(repoDir, 'add', '-f', 'node_modules/pkg/index.js')
+    assert.deepEqual(listFiles(repoDir).files, expected)
+  } finally {
+    cleanup()
+  }
+})
+
+test('10. regex, glob and contextLines produce identical results with ripgrep and the JS fallback', () => {
+  const { repoDir, cleanup } = setupGitRepo()
+  try {
+    writeFileSync(
+      join(repoDir, 'src', 'multi.ts'),
+      ['// header', 'const alpha = 1', 'const beta = 2', 'function gammaHandler() {}', 'const delta = 4', '// footer'].join('\r\n') + '\r\n',
+      'utf8',
+    )
+    writeFileSync(join(repoDir, 'src', 'blob.bin'), Buffer.from([0x63, 0x6f, 0x6e, 0x73, 0x74, 0x00, 0x01, 0x02]))
+    const cases: Array<[string, Parameters<typeof search>[2]]> = [
+      ['^const (alpha|delta)', { regex: true, contextLines: 1 }],
+      ['GAMMA', { glob: '*.ts', contextLines: 2 }],
+      ['GAMMA', { caseSensitive: true }],
+      ['const', { glob: 'src/m*.ts' }],
+      ['Handler\\(\\)', { regex: true, subPath: 'src' }],
+      ['const', {}],
+    ]
+    for (const [query, opts] of cases) {
+      const viaRg = search(repoDir, query, opts)
+      const viaJs = search(repoDir, query, { ...opts, rgPath: MISSING_RG })
+      assert.equal(viaRg.engine, 'rg')
+      assert.equal(viaJs.engine, 'js')
+      assert.deepEqual(viaJs.matches, viaRg.matches, `engines diverge for ${query}`)
+      assert.equal(viaJs.truncated, viaRg.truncated)
+      assert.ok(viaRg.matches.every((m) => m.path !== 'src/blob.bin'))
+    }
+    const ctx = search(repoDir, '^const (alpha|delta)', { regex: true, contextLines: 1 })
+    assert.deepEqual(ctx.matches.map((m) => [m.line, m.before, m.after]), [
+      [2, ['// header'], ['const beta = 2']],
+      [5, ['function gammaHandler() {}'], ['// footer']],
+    ])
+    assert.throws(() => search(repoDir, '(unclosed', { regex: true }), /Invalid regex/)
+  } finally {
+    cleanup()
+  }
+})
+
+test('11. search reports truncated when candidate enumeration exceeds MAX_SEARCH_CANDIDATE_FILES', () => {
+  const { repoDir, cleanup } = setupSandbox()
+  try {
+    git(repoDir, 'init', '-q', '-b', 'main')
+    const bulk = join(repoDir, 'bulk')
+    mkdirSync(bulk)
+    for (let i = 0; i <= MAX_SEARCH_CANDIDATE_FILES; i++) {
+      writeFileSync(join(bulk, `f${String(i).padStart(5, '0')}.txt`), i === 7 ? 'needle\n' : 'hay\n')
+    }
+    mkdirSync(join(repoDir, 'node_modules', 'big'), { recursive: true })
+    for (let i = 0; i < 500; i++) writeFileSync(join(repoDir, 'node_modules', 'big', `m${i}.js`), 'needle\n')
+    const started = performance.now()
+    const res = search(repoDir, 'needle')
+    const elapsed = performance.now() - started
+    assert.equal(res.truncated, true)
+    assert.deepEqual(res.matches.map((m) => m.path), ['bulk/f00007.txt'])
+    console.log(`search over ${MAX_SEARCH_CANDIDATE_FILES + 1} files + node_modules: ${elapsed.toFixed(0)} ms (${res.engine})`)
+  } finally {
+    cleanup()
+  }
+})
+
+test('12. readFileLines pages true lines after seeking to offset (tail of a >3000-line, >100 KiB file) within budget', () => {
+  const { repoDir, cleanup } = setupSandbox()
+  try {
+    const lines = Array.from({ length: 3200 }, (_, i) => `line ${String(i + 1).padStart(5, '0')} ${'x'.repeat(30)}`)
+    writeFileSync(join(repoDir, 'src', 'big.ts'), lines.join('\n') + '\n', 'utf8')
+    assert.ok(Buffer.byteLength(lines.join('\n')) > 100 * 1024)
+
+    const page = readFileLines(repoDir, 'src/big.ts', { offset: 2600, limit: 10 })
+    assert.equal(page.startLine, 2600)
+    assert.equal(page.endLine, 2609)
+    assert.equal(page.totalLines, 3200)
+    assert.equal(page.content, lines.slice(2599, 2609).join('\n'))
+    assert.equal(page.truncated, false)
+    assert.equal(page.eof, false)
+
+    const tail = readFileLines(repoDir, 'src/big.ts', { offset: 3195 })
+    assert.deepEqual([tail.startLine, tail.endLine, tail.eof, tail.truncated], [3195, 3200, true, false])
+    assert.equal(tail.content, lines.slice(3194).join('\n'))
+
+    const head = readFileLines(repoDir, 'src/big.ts')
+    assert.equal(head.truncated, true)
+    assert.equal(head.eof, false)
+    assert.ok(head.bytes <= MAX_READ_FILE_BYTES)
+    assert.equal(head.content, lines.slice(0, head.endLine).join('\n'))
+
+    const beyond = readFileLines(repoDir, 'src/big.ts', { offset: 5000, limit: 5 })
+    assert.deepEqual([beyond.content, beyond.endLine, beyond.eof], ['', 4999, true])
+
+    // 10,000-line file tail read latency (NFR-001 target < 200 ms).
+    const many = Array.from({ length: 10_000 }, (_, i) => `row ${i + 1}`)
+    writeFileSync(join(repoDir, 'src', 'many.txt'), many.join('\n'), 'utf8')
+    const started = performance.now()
+    const last = readFileLines(repoDir, 'src/many.txt', { offset: 9_998, limit: 50 })
+    const elapsed = performance.now() - started
+    assert.equal(last.content, 'row 9998\nrow 9999\nrow 10000')
+    assert.equal(last.totalLines, 10_000)
+    assert.equal(last.eof, true)
+    assert.ok(elapsed < 200, `tail read took ${elapsed} ms`)
+
+    // CRLF, no trailing newline, redaction and UTF-8.
+    writeFileSync(join(repoDir, 'src', 'crlf.txt'), 'a\r\ntoken=abc123\r\n你好', 'utf8')
+    const crlf = readFileLines(repoDir, 'src/crlf.txt', { offset: 2 })
+    assert.equal(crlf.content, 'token=[REDACTED]\n你好')
+    assert.equal(crlf.totalLines, 3)
+    assert.equal(crlf.eof, true)
+
+    // A single line larger than the cap is cut UTF-8 safely and reported.
+    writeFileSync(join(repoDir, 'src', 'wide.txt'), '界'.repeat(30_000) + '\nnext\n', 'utf8')
+    const wide = readFileLines(repoDir, 'src/wide.txt')
+    assert.deepEqual([wide.endLine, wide.truncated, wide.eof], [1, true, false])
+    assert.ok(wide.bytes <= MAX_READ_FILE_BYTES)
+    assert.ok(!wide.content.includes('\uFFFD'))
+
+    writeFileSync(join(repoDir, 'src', 'bin.dat'), Buffer.from([1, 2, 0, 3]))
+    assert.throws(() => readFileLines(repoDir, 'src/bin.dat'), (e: unknown) => e instanceof InitiativeSecurityError && e.code === 'INVALID_PATH')
+    assert.throws(() => readFileLines(repoDir, '.env'), (e: unknown) => e instanceof InitiativeSecurityError && e.code === 'SENSITIVE_PATH')
+  } finally {
+    cleanup()
+  }
+})
+
+test('13. safe relative sub-directory docs: nested writes/listing/reads succeed; traversal, hidden, symlink and non-.md paths are blocked', () => {
+  const { repoDir, outsideDir, cleanup } = setupSandbox()
+  try {
+    const violations: InitiativeFsViolation[] = []
+    const onViolation = (v: InitiativeFsViolation) => violations.push(v)
+    const opts = { expectedSlug: 'alpha', onViolation }
+
+    writeDoc(repoDir, 'alpha', 'plan.md', '# Plan\n', opts)
+    const task = writeDoc(repoDir, 'alpha', 'plans/tasks/TASK-001.md', '# TASK-001\n', opts)
+    assert.equal(task.path, 'docs/initiatives/alpha/plans/tasks/TASK-001.md')
+    const read = readInitiativeDoc(repoDir, 'alpha', 'plans/tasks/TASK-001.md', opts)
+    assert.equal(read.content, '# TASK-001\n')
+    assert.equal(read.filename, 'plans/tasks/TASK-001.md')
+
+    // Noise that must never be listed: hidden dirs/files, non-.md, symlinks.
+    const slugDir = join(repoDir, 'docs', 'initiatives', 'alpha')
+    mkdirSync(join(slugDir, '.drafts'), { recursive: true })
+    writeFileSync(join(slugDir, '.drafts', 'secret.md'), 'hidden')
+    writeFileSync(join(slugDir, 'plans', 'notes.txt'), 'txt')
+    writeFileSync(join(outsideDir, 'leak.md'), 'outside')
+    symlinkSync(join(outsideDir, 'leak.md'), join(slugDir, 'plans', 'link.md'))
+    symlinkSync(outsideDir, join(slugDir, 'plans', 'linkdir'))
+    assert.deepEqual(
+      listInitiativeDocs(repoDir, 'alpha', opts).map((d) => d.filename),
+      ['plan.md', 'plans/tasks/TASK-001.md'],
+    )
+
+    const blocked: Array<[string, string]> = [
+      ['plans/../../beta/plan.md', 'PATH_TRAVERSAL'],
+      ['/plans/x.md', 'PATH_TRAVERSAL'],
+      ['.hidden/x.md', 'INVALID_FILENAME'],
+      ['plans/.tasks/x.md', 'INVALID_FILENAME'],
+      ['plans/x.txt', 'INVALID_FILENAME'],
+      ['plans//x.md', 'INVALID_FILENAME'],
+      ['plans/./x.md', 'INVALID_FILENAME'],
+      ['plans\\x.md', 'INVALID_FILENAME'],
+      ['plans/.env/x.md', 'INVALID_FILENAME'],
+      ['plans/credentials/x.md', 'SENSITIVE_PATH'],
+      ['plans/linkdir/x.md', 'SYMLINK_ESCAPE'],
+      ['plans/link.md', 'SYMLINK_ESCAPE'],
+      ['a/b/c/d/e/f/g/h/i.md', 'INVALID_FILENAME'],
+    ]
+    for (const [name, code] of blocked) {
+      assert.throws(
+        () => writeDoc(repoDir, 'alpha', name, '# x', opts),
+        (e: unknown) => e instanceof InitiativeSecurityError && e.code === code,
+        `expected ${code} for ${name}`,
+      )
+    }
+    assert.throws(
+      () => readInitiativeDoc(repoDir, 'alpha', 'plans/link.md', opts),
+      (e: unknown) => e instanceof InitiativeSecurityError && e.code === 'SYMLINK_ESCAPE',
+    )
+    assert.equal(readFileSync(join(outsideDir, 'leak.md'), 'utf8'), 'outside')
+    assert.equal(readdirSync(outsideDir).sort().join(','), 'leak.md,secret.txt')
+
+    // Intermediate symlinked directory inside the repo is blocked as well.
+    mkdirSync(join(repoDir, 'elsewhere'))
+    symlinkSync(join(repoDir, 'elsewhere'), join(slugDir, 'specs'))
+    assert.throws(
+      () => writeDoc(repoDir, 'alpha', 'specs/x.md', '# x', opts),
+      (e: unknown) => e instanceof InitiativeSecurityError && e.code === 'SYMLINK_ESCAPE',
+    )
+    assert.deepEqual(readdirSync(join(repoDir, 'elsewhere')), [])
+    assert.equal(violations.length, blocked.length + 2)
+  } finally {
+    cleanup()
+  }
+})
+
+test('14. 2 MiB aggregate cap per initiative and same-directory atomic temp files', () => {
+  const { repoDir, cleanup } = setupSandbox()
+  try {
+    const chunk = 'a'.repeat(MAX_INITIATIVE_DOC_BYTES)
+    for (let i = 0; i < 8; i++) writeDoc(repoDir, 'big', `plans/p${i}.md`, chunk)
+    // 8 × 256 KiB = 2 MiB exactly; overwriting in place stays within the cap.
+    writeDoc(repoDir, 'big', 'plans/p0.md', chunk)
+    assert.throws(
+      () => writeDoc(repoDir, 'big', 'plans/p8.md', 'x'),
+      (e: unknown) => e instanceof InitiativeSecurityError && e.code === 'DOC_TOO_LARGE',
+    )
+    assert.equal(existsSync(join(repoDir, 'docs', 'initiatives', 'big', 'plans', 'p8.md')), false)
+    const scan = scanInitiativeDocs(repoDir, 'big')
+    assert.equal(scan.docs.length, 8)
+    assert.equal(scan.totalBytes, MAX_INITIATIVE_TOTAL_BYTES)
+    assert.equal(scan.truncated, false)
+
+    // An out-of-band file pushing the tree over 2 MiB is reported, not silently listed.
+    writeFileSync(join(repoDir, 'docs', 'initiatives', 'big', 'zz.md'), 'overflow')
+    const over = scanInitiativeDocs(repoDir, 'big')
+    assert.equal(over.truncated, true)
+    assert.equal(over.docs.length, 8)
+
+    // The temp file is created in dirname(target): writing into a writable sub-directory works
+    // even when the slug directory itself is read-only, and no temp files are left behind.
+    writeDoc(repoDir, 'atomic', 'plans/tasks/TASK-001.md', '# one\n')
+    const slugDir = join(repoDir, 'docs', 'initiatives', 'atomic')
+    chmodSync(slugDir, 0o555)
+    try {
+      const res = writeDoc(repoDir, 'atomic', 'plans/tasks/TASK-001.md', '# two\n')
+      assert.equal(res.sha256, computeDocSha256('# two\n'))
+    } finally {
+      chmodSync(slugDir, 0o755)
+    }
+    assert.deepEqual(readdirSync(join(slugDir, 'plans', 'tasks')), ['TASK-001.md'])
+    assert.deepEqual(readdirSync(slugDir), ['plans'])
+  } finally {
+    cleanup()
+  }
+})
+
+const EVALUATE_PLAN = join(import.meta.dirname, '..', '.agents', 'plugins', 'sdlc-tickets', 'skills', 'plan-readiness', 'scripts', 'evaluate_plan.py')
+
+function upstreamBundle(slugDir: string): string {
+  const res = spawnSync('python3', [EVALUATE_PLAN, '.', '--type', 'feature'], { cwd: slugDir, encoding: 'utf8' })
+  const parsed = JSON.parse(res.stdout)
+  assert.match(parsed.bundle_sha256, /^[a-f0-9]{64}$/)
+  return parsed.bundle_sha256
+}
+
+const hasPython = spawnSync('python3', ['--version']).status === 0
+
+test('15. computePlanBundleSha256 is byte-identical to evaluate_plan.py bundle_sha256', { skip: !hasPython && 'python3 unavailable' }, () => {
+  const { repoDir, cleanup } = setupSandbox()
+  try {
+    const slugDir = join(repoDir, 'docs', 'initiatives', 'bundle')
+    writeDoc(repoDir, 'bundle', 'plan.md', '# Plan\n\n中文内容\n')
+    // plans/ absent ⇒ single entry plan.md:{sha}
+    const single = computePlanBundleSha256(repoDir, 'bundle')
+    assert.equal(single, upstreamBundle(slugDir))
+    assert.equal(single, createHash('sha256').update(`plan.md:${computeDocSha256('# Plan\n\n中文内容\n')}`).digest('hex'))
+
+    writeDoc(repoDir, 'bundle', 'plans/tasks/TASK-001.md', '# TASK-001\n')
+    writeDoc(repoDir, 'bundle', 'plans/tasks/TASK-010.md', '# TASK-010\n')
+    writeDoc(repoDir, 'bundle', 'plans/a-b.md', 'dash')
+    writeDoc(repoDir, 'bundle', 'plans/a/b.md', 'slash')
+    writeDoc(repoDir, 'bundle', 'plans/任务.md', 'unicode')
+    writeDoc(repoDir, 'bundle', 'plans/Z.md', 'upper')
+    writeDoc(repoDir, 'bundle', 'intent.md', 'not part of the bundle')
+    writeFileSync(join(slugDir, 'plans', 'notes.txt'), 'ignored by both')
+    const bundle = computePlanBundle(repoDir, 'bundle')
+    assert.equal(bundle.bundleSha256, upstreamBundle(slugDir))
+    assert.deepEqual(bundle.entries.map((e) => e.path), [
+      'plan.md',
+      'plans/Z.md',
+      'plans/a-b.md',
+      'plans/a/b.md',
+      'plans/tasks/TASK-001.md',
+      'plans/tasks/TASK-010.md',
+      'plans/任务.md',
+    ])
+    assert.equal(planBundleDigest([...bundle.entries].reverse()), bundle.bundleSha256)
+
+    // Fail closed when upstream hashing would diverge or be unsafe.
+    symlinkSync(join(slugDir, 'plan.md'), join(slugDir, 'plans', 'alias.md'))
+    assert.throws(() => computePlanBundleSha256(repoDir, 'bundle'), (e: unknown) => e instanceof InitiativeSecurityError && e.code === 'SYMLINK_ESCAPE')
+    rmSync(join(slugDir, 'plans', 'alias.md'))
+    writeFileSync(join(slugDir, 'plans', '.hidden.md'), 'x')
+    assert.throws(() => computePlanBundleSha256(repoDir, 'bundle'), (e: unknown) => e instanceof InitiativeSecurityError && e.code === 'INVALID_FILENAME')
+    rmSync(join(slugDir, 'plans', '.hidden.md'))
+    assert.equal(computePlanBundleSha256(repoDir, 'bundle'), bundle.bundleSha256)
+    assert.throws(() => computePlanBundleSha256(repoDir, 'missing'), (e: unknown) => (e as { code?: string }).code === 'ENOENT')
   } finally {
     cleanup()
   }

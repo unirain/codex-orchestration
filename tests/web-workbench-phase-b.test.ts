@@ -454,7 +454,7 @@ test('AC-005, AC-006, AC-007 & AC-008: E2E Gateway + built SPA + Main reply/init
   assert.equal(dAudit.sandbox, 'read-only')
   assert.equal(dAudit.webSearch, 'disabled')
   assert.deepEqual(dAudit.environments, [])
-  assert.equal(dAudit.tools.length, 5)
+  assert.equal(dAudit.tools.length, 6)
   assert.equal(dAudit.cwd, join(hostState, 'design-cwd'))
   assert.equal(dAudit.env.HOME, join(hostState, 'design-service'))
   assert.equal(dAudit.env.CODEX_HOME, join(hostState, 'design-service'))

@@ -1,6 +1,13 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { RoleHandlers } from '../src/host/tools.ts'
+import { roleTools } from '../src/codex/tools.ts'
+import { assertInitiativeStageTransition, type InitiativeStage } from '../src/host/initiatives.ts'
 import { domainFixture } from './support/domain.ts'
 import { key } from '../src/core/ids.ts'
 import type { ToolContext } from '../src/codex/session.ts'
@@ -156,4 +163,135 @@ test('Main can resolve a handed-back authorization from prior user text and repl
   assert.equal(conversation[1].userText,'follow up 要区分理由，比如 3 天没回')
   assert.equal(conversation[1].replies[0].text,'使用已有字段，还是新增时间戳？')
   assert.equal(store.tickets.list().length,1)
+})
+
+// ---------------------------------------------------------------------------
+// TASK-001: Design tools (FR-002 / FR-003 / FR-004 / FR-005, IR-001)
+// ---------------------------------------------------------------------------
+
+function designRepo() {
+  const root = mkdtempSync(join(tmpdir(), 'orch-design-tools-'))
+  const repoDir = join(root, 'repo')
+  mkdirSync(join(repoDir, 'src'), { recursive: true })
+  mkdirSync(join(repoDir, 'docs', 'initiatives', 'alpha'), { recursive: true })
+  const run = (...args: string[]) => {
+    const r = spawnSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...args], {
+      cwd: repoDir, encoding: 'utf8', env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: root, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
+    })
+    if (r.status !== 0) throw new Error(r.stderr)
+    return r.stdout.trim()
+  }
+  const big = Array.from({ length: 3109 }, (_, i) => `// runtime line ${i + 1} ${'-'.repeat(30)}`)
+  writeFileSync(join(repoDir, 'src', 'runtime.ts'), big.join('\n') + '\n')
+  writeFileSync(join(repoDir, 'docs', 'initiatives', 'alpha', 'spec.md'), '# Approved Spec\n')
+  run('init', '-q', '-b', 'main')
+  run('add', '.')
+  run('commit', '-q', '-m', 'baseline')
+  return { root, repoDir, big, head: run('rev-parse', 'HEAD'), cleanup: () => rmSync(root, { recursive: true, force: true }) }
+}
+
+function designHarness(stage: InitiativeStage) {
+  const f = domainFixture()
+  const repo = designRepo()
+  const state = { stage }
+  const stageUpdates: InitiativeStage[] = []
+  const h = new RoleHandlers(f.d, {
+    ...hooks,
+    designContext: (initiativeId: string) =>
+      initiativeId === 'init-1'
+        ? { initiativeId, slug: 'alpha', stage: state.stage, repoDir: repo.repoDir, secrets: [] }
+        : undefined,
+    updateDesignStage: (_id: string, next: InitiativeStage) => {
+      assertInitiativeStageTransition(state.stage, next)
+      stageUpdates.push(next)
+      state.stage = next
+      return next
+    },
+  })
+  let seq = 0
+  const call = (tool: string, args: Record<string, unknown>) => {
+    const ctx: ToolContext = { role: 'design', initiativeId: 'init-1', threadId: 'd-thread', turnId: 'd-turn', assignmentId: 'turn-1', tool, callId: `call-${++seq}` }
+    return { ctx, result: h.call(ctx, args) }
+  }
+  const receipts = () => Number(f.d.db.prepare('SELECT count(*) AS n FROM tool_receipts').get()!.n)
+  return { f, repo, state, stageUpdates, h, call, receipts, close: () => { f.close(); repo.cleanup() } }
+}
+
+test('design role exposes 6 tools including the read-only initiative_git_info', () => {
+  assert.deepEqual(roleTools.design.map((t) => t.name), [
+    'initiative_list_files', 'initiative_read_file', 'initiative_search', 'initiative_git_info', 'initiative_write_doc', 'initiative_reply',
+  ])
+  const gitTool = roleTools.design.find((t) => t.name === 'initiative_git_info')!
+  assert.deepEqual((gitTool.inputSchema.properties as Record<string, { enum?: string[] }>).op.enum, ['head', 'status', 'log', 'show'])
+  assert.equal('slug' in (roleTools.design.find((t) => t.name === 'initiative_write_doc')!.inputSchema.properties as object), false)
+})
+
+test('initiative_write_doc rejects executing -> spec before any disk write and records no receipt', async t => {
+  const x = designHarness('executing'); t.after(x.close)
+  const specPath = join(x.repo.repoDir, 'docs', 'initiatives', 'alpha', 'spec.md')
+  const before = createHash('sha256').update(readFileSync(specPath)).digest('hex')
+  const dirBefore = readdirSync(join(x.repo.repoDir, 'docs', 'initiatives', 'alpha'))
+
+  const { result } = x.call('initiative_write_doc', { filename: 'spec.md', content: '# Rewritten\n', stage: 'spec' })
+  await assert.rejects(result, /Illegal initiative stage transition: executing -> spec/)
+  // Stage-less write-back is also refused while executing (no draft revision in MVP-0).
+  await assert.rejects(x.call('initiative_write_doc', { filename: 'spec.md', content: '# Rewritten\n' }).result, /frozen while stage is executing/)
+  await assert.rejects(x.call('initiative_write_doc', { filename: 'plans/tasks/TASK-009.md', content: '# new\n', stage: 'plan' }).result, /executing -> plan/)
+
+  assert.equal(createHash('sha256').update(readFileSync(specPath)).digest('hex'), before)
+  assert.deepEqual(readdirSync(join(x.repo.repoDir, 'docs', 'initiatives', 'alpha')), dirBefore)
+  assert.equal(x.receipts(), 0)
+  assert.deepEqual(x.stageUpdates, [])
+  assert.equal(x.state.stage, 'executing')
+})
+
+test('initiative_write_doc writes nested plan docs with a legal transition and replays from its receipt', async t => {
+  const x = designHarness('spec'); t.after(x.close)
+  const args = { filename: 'plans/tasks/TASK-001.md', content: '# TASK-001\n', stage: 'plan' }
+  const first = x.call('initiative_write_doc', args)
+  const res = await first.result as { ok: boolean; path: string; stage: string; sha256: string }
+  assert.equal(res.ok, true)
+  assert.equal(res.path, 'docs/initiatives/alpha/plans/tasks/TASK-001.md')
+  assert.equal(res.stage, 'plan')
+  assert.deepEqual(x.stageUpdates, ['plan'])
+  assert.equal(x.receipts(), 1)
+  assert.equal(readFileSync(join(x.repo.repoDir, res.path), 'utf8'), '# TASK-001\n')
+  assert.deepEqual(await x.h.call(first.ctx, args), res)
+  assert.deepEqual(x.stageUpdates, ['plan'])
+
+  const blocked = await x.call('initiative_write_doc', { filename: 'plans/../../beta/x.md', content: 'x' }).result as { ok: boolean; code: string }
+  assert.deepEqual([blocked.ok, blocked.code], [false, 'PATH_TRAVERSAL'])
+})
+
+test('initiative_read_file pages true lines; initiative_search/list honour new params; initiative_git_info is wired', async t => {
+  const x = designHarness('discovery'); t.after(x.close)
+  const page = await x.call('initiative_read_file', { path: 'src/runtime.ts', offset: 2600, limit: 3 }).result as Record<string, unknown>
+  assert.deepEqual(
+    [page.ok, page.startLine, page.endLine, page.totalLines, page.truncated, page.eof],
+    [true, 2600, 2602, 3109, false, false],
+  )
+  assert.equal(page.content, x.repo.big.slice(2599, 2602).join('\n'))
+
+  const listed = await x.call('initiative_list_files', { glob: '*.ts' }).result as { files: string[]; source: string }
+  assert.deepEqual(listed.files, ['src/runtime.ts'])
+  assert.equal(listed.source, 'git')
+
+  const found = await x.call('initiative_search', { query: 'runtime line 310[0-9] ', regex: true, glob: 'src/*.ts', contextLines: 1, limit: 2 }).result as { matches: Array<{ line: number; before: string[] }>; truncated: boolean }
+  assert.deepEqual(found.matches.map((m) => m.line), [3100, 3101])
+  assert.equal(found.truncated, true)
+  assert.equal(found.matches[0].before.length, 1)
+  await assert.rejects(x.call('initiative_search', { query: 'x', contextLines: 9 }).result, /Invalid contextLines/)
+
+  const head = await x.call('initiative_git_info', { op: 'head' }).result as { ok: boolean; head: string; branch: string }
+  assert.deepEqual([head.ok, head.head, head.branch], [true, x.repo.head, 'main'])
+  const log = await x.call('initiative_git_info', { op: 'log', maxCount: 5 }).result as { commits: unknown[] }
+  assert.equal(log.commits.length, 1)
+  const injected = await x.call('initiative_git_info', { op: 'show', ref: '--output=/tmp/pwned' }).result as { ok: boolean; code: string }
+  assert.deepEqual([injected.ok, injected.code], [false, 'INVALID_ARGUMENT'])
+  const tooMany = await x.call('initiative_git_info', { op: 'log', maxCount: 51 }).result as { ok: boolean; code: string }
+  assert.deepEqual([tooMany.ok, tooMany.code], [false, 'INVALID_ARGUMENT'])
+  const sensitive = await x.call('initiative_git_info', { op: 'show', path: '.env' }).result as { ok: boolean; code: string }
+  assert.deepEqual([sensitive.ok, sensitive.code], [false, 'SENSITIVE_PATH'])
+  await assert.rejects(x.call('initiative_git_info', { op: 'push' }).result, /Invalid git op/)
+  await assert.rejects(x.call('initiative_git_info', { op: 'head', extra: 1 }).result, /Unexpected tool arguments/)
 })
