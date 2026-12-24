@@ -5,6 +5,7 @@
 - **Human Checkpoint**: `GATE-001` (Integration target: `work/design-to-impl-mvp0` → `master`, Owner: 项目发起人)
 - **Branch / Worktree**: `work/design-to-impl-mvp0` / `.worktrees/d2i-mvp0`
 - **Base Revision**: `073a9af910d561b2c614202ba601a547983a9520` (approved Ticket docs commit: `096457a`)
+- **Audit Rework Commit**: `14064f0` (`fix(host): resolve MVP-0 audit findings in search, bundle, and git`)
 - **Acceptance Suite**: `tests/mvp0-acceptance.test.ts`
 - **Verification Environment**: macOS (Apple Silicon), Node `v26.13.0`, Python `3.9.6`, ripgrep `15.1.0`, Docker `28.5.1` (`build e180ab8ab8`), Worker image `orch-local/codex-node:0.171.0`
 
@@ -29,11 +30,18 @@ All commands were executed inside `.worktrees/d2i-mvp0` on `work/design-to-impl-
 | Command | Result | Counts | Exit Code |
 |---|---|---|---|
 | `node --test tests/mvp0-acceptance.test.ts` | PASS | 5 tests, **5 passed, 0 failed, 0 skipped** | `0` |
-| `npm test` (`node --test tests/*.test.ts`, 54 files) | PASS | 190 tests, **173 passed, 0 failed**, 17 skipped\* | `0` |
+| `npm test` (`node --test tests/*.test.ts`, 54 files) | PASS | 195 tests, **178 passed, 0 failed**, 17 skipped\* | `0` |
 | `npm --prefix web run test` (`vitest run`, 4 files) | PASS | 37 tests, **37 passed, 0 failed** | `0` |
-| `npm --prefix web run build` (`tsc --noEmit && vite build`) | PASS | `dist/index.html` + CSS/JS bundle built (`456 ms`) | `0` |
+| `npm --prefix web run build` (`tsc --noEmit && vite build`) | PASS | `dist/index.html` + CSS/JS bundle built (`428 ms`) | `0` |
 
-\* The 17 skipped tests in `npm test` are pre-existing opt-in live-API / external-service tests unchanged from the pre-feature baseline (`164` tests: `147` passed, `0` failed, `17` skipped). MVP-0 added `+26` passing backend tests (`TASK-001`: `+14`, `TASK-002`: `+7`, `TASK-003`: `+5`) and `+1` frontend test (`36 → 37` pass).
+\* The 17 skipped tests in `npm test` are pre-existing opt-in live-API / external-service tests unchanged from the pre-feature baseline (`164` tests: `147` passed, `0` failed, `17` skipped). MVP-0 added `+31` passing backend tests (`TASK-001`: `+14`, `TASK-002`: `+7`, `TASK-003`: `+5`, `GATE-001` audit rework `14064f0`: `+5`) and `+1` frontend test (`36 → 37` pass).
+
+### Audit Rework Summary (`14064f0`)
+Resolved all findings from the `GATE-001` read-only audit (`.codex/tickets/reviews/design-to-impl-pipeline-mvp0-check-6b7d206.md`):
+- `src/host/initiative-fs.ts`: replaced `sanitizeSummary()` in `search()` with `sanitizeLine()` preserving `""` for blank context lines / empty matches while stripping ANSI/control chars, redacting secrets, and capping at 280 chars (`tests/initiative-fs.test.ts` #16, both `rg` and JS fallback).
+- `src/host/initiative-fs.ts` & `src/host/handoff.ts`: enforced fail-closed sensitive segment checks (`isSensitiveSegment` / `hasSensitiveSegment`) across all directories and relative paths under `plans/` in `computePlanBundle()` (`SENSITIVE_PATH`) and `freezeHandoffSnapshot()` (`HANDOFF_UNSAFE_PATH`) (`tests/initiative-fs.test.ts` #17, `tests/handoff-mount.test.ts`).
+- `src/host/initiative-fs.ts`: tightened `isSensitiveSegment()` `.env` matching to `lower.startsWith('.env')` covering `.envrc`, `.env_local`, and `.env-prod` (`tests/initiative-fs.test.ts` #18).
+- `src/host/initiative-git.ts`: switched `single()` to `sanitizeLine()` so empty commit subjects (`--allow-empty-message`) preserve `""` instead of `"Activity"` (`tests/initiative-git.test.ts`).
 
 ---
 
