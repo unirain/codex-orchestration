@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { chmodSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { openDomain, terminalTrigger } from '../domain.ts'
 import type { Domain, Effect } from '../domain.ts'
@@ -8,16 +8,27 @@ import { waitsForPerson, type Ticket } from '../core/model.ts'
 import { resolveVerifierTestPaths, type Config } from './config.ts'
 import { CodexSession, ConnectionLost, RpcError, errorCode } from '../codex/session.ts'
 import type { ToolContext, SessionEvent } from '../codex/session.ts'
-import { isRole, ROLES, type Role } from '../codex/tools.ts'
+import { isRole, ROLES, roleTools, type Role } from '../codex/tools.ts'
 import { intervals, retryable } from '../codex/retry.ts'
 import { openMainTransport, type MainTransport } from '../codex/main-transport.ts'
 import { deepseekArgs } from '../codex/deepseek.ts'
-import { prepareTicket, openTicketRuntime, reapTicketRuntime } from '../executor/index.ts'
+import {
+  prepareTicket,
+  openTicketRuntime,
+  reapTicketRuntime,
+  openResearchContainer,
+  reapResearchContainers,
+  openVerificationRuntime,
+  reapVerificationRuntimes,
+  ResearchContainerError,
+  VerificationRuntimeError,
+  ticketKey,
+} from '../executor/index.ts'
 import type { Workspace } from '../executor/workspace.ts'
 import { observeDispatch } from './reattach.ts'
 import { parseHistory } from './recovery.ts'
 import { canRetry, ticketStage } from '../core/stage.ts'
-import { ChatHost, type WorkbenchInitiativeSummary } from './chat.ts'
+import { ChatHost, type TicketVerificationSummary, type WorkbenchInitiativeSummary } from './chat.ts'
 import { prepareStore, formatVersion } from './storage.ts'
 import {
   RoleHandlers,
@@ -27,6 +38,8 @@ import {
   WORKER_INSTRUCTIONS,
   type ExecutionReportSubmission,
   type RouteInitiativeArgs,
+  type VerifierCheckContext,
+  type VerifierTestSubmission,
 } from './tools.ts'
 import { Supervision, redact } from './supervision.ts'
 import { PROCESS_CODE_STAMP } from './version.ts'
@@ -54,9 +67,15 @@ import {
 import {
   buildDocTree,
   chainFromDocMetas,
+  discardUnreferencedHandoff,
+  freezeHandoffSnapshot,
+  plannedBaseCommit,
   readApprovalChain,
+  readHandoffManifest,
   resolveHandoffDir,
   ticketHandoffRef,
+  toHandoffEvalReceipt,
+  toHandoffWaiverReceipt,
   workerHandoffBrief,
 } from './handoff.ts'
 import { validatePlanGraphFromDir } from './plan-graph.ts'
@@ -72,6 +91,7 @@ import {
   DeliverableOrchestrator,
   DESIGN_ADAPTER_MAPPING,
   EVALUATOR_INSTRUCTIONS,
+  extractPlanBaseRevision,
   formatEvalReportMarkdown,
   getSdlcSourceSummary,
   MAX_EVAL_ROUNDS,
@@ -82,13 +102,40 @@ import {
   writeLocalReviewReport,
   type ColdEvalSubmission,
 } from './deliverable-orchestrator.ts'
+import {
+  RevisionManager,
+  type IntegrationBranchMode,
+  type PriorAttemptWorkspace,
+  type RevisionDraftStage,
+} from './revisions.ts'
+import {
+  inspectCleanWorktree,
+  MAX_VERIFIER_REWORK_ROUNDS,
+  VERIFIER_CHECK_INSTRUCTIONS,
+  VerifierError,
+  VerifierOrchestrator,
+  type EscalationCallbackPayload,
+  type ReworkCallbackPayload,
+  type Stage1RunOutput,
+  type Stage1RunRequest,
+  type Stage1VerificationRunner,
+  type Stage2CheckRunner,
+  type Stage2CheckSubmission,
+  type TicketVerificationRecord,
+} from './verifier.ts'
+import {
+  RESEARCHER_INSTRUCTIONS,
+  ResearcherScheduler,
+  type ResearchContainerProvider,
+  type ResearcherLlmProvider,
+} from './researcher.ts'
 import { ActivityFeed, sanitizeSummary } from './activity.ts'
 import type { ActivityInput, ReadOnlyActivityFeed } from './activity.ts'
 import { TraceRecorder } from './trace.ts'
 import { ChangesInspector } from './changes.ts'
 import { ReviewHost } from './review.ts'
-import { GitHub } from './github.ts'
-import type { Ref } from './github.ts'
+import { assertValidBranchName, assertValidCommitSha, GitHub } from './github.ts'
+import type { Ref, Remote } from './github.ts'
 import { Delivery, localGit } from './delivery.ts'
 import type { DeliveryRequest } from './delivery.ts'
 
@@ -160,6 +207,15 @@ export interface HostRuntimeOptions {
   pythonPath?: string
   vendorRoot?: string
   gitPath?: string
+  docker?: string
+  verifierStage1Runner?: Stage1VerificationRunner
+  verifierStage2Runner?: Stage2CheckRunner
+  verifierStage1TimeoutMs?: number
+  verifierStage2TimeoutMs?: number
+  researcherContainerProvider?: ResearchContainerProvider
+  researcherLlmProvider?: ResearcherLlmProvider
+  researcherTimeoutMs?: number
+  remote?: Remote
 }
 
 interface ActiveEvaluatorRun {
@@ -169,15 +225,37 @@ interface ActiveEvaluatorRun {
   submitted?: ColdEvalSubmission
 }
 
+interface ActiveResearcherRun {
+  runId: string
+  initiativeId: string
+  threadId: string
+  execReadonly?: (command: string, timeoutMs?: number) => Promise<unknown>
+}
+
+interface ActiveVerifierTestRun {
+  runId: string
+  ticketId: string
+  threadId: string
+  submitted?: VerifierTestSubmission
+}
+
+interface ActiveVerifierCheckRun extends VerifierCheckContext {
+  threadId: string
+  submitted?: Stage2CheckSubmission
+}
+
 export class Host {
   config: Config
   dir: string
   domain: Domain
   supervision: Supervision
   tools: RoleHandlers
+  revisions: RevisionManager
+  verifier: VerifierOrchestrator
+  researcher: ResearcherScheduler
   private live = new Map<string, Live>()
   private delivery?: Delivery
-  private remote?: GitHub
+  private remote?: Remote
   private chat: ChatHost
   private stop = false
   private working?: Promise<void>
@@ -190,11 +268,17 @@ export class Host {
   private preparing = new Map<string, Promise<Live>>()
   private designLaunching = new Set<string>()
   private activeEvaluators = new Map<string, ActiveEvaluatorRun>()
+  private activeResearchers = new Map<string, ActiveResearcherRun>()
+  private activeVerifierTests = new Map<string, ActiveVerifierTestRun>()
+  private activeVerifierChecks = new Map<string, ActiveVerifierCheckRun>()
+  private verifierJobsInFlight = new Map<string, Promise<void>>()
   private evaluatorInFlight = 0
   private evaluatorQueue: Array<() => void> = []
   private readonly evaluatorTimeoutMs: number
   private readonly pythonPath?: string
   private readonly vendorRoot?: string
+  private readonly gitPath?: string
+  private readonly dockerBin?: string
   private reconciling = new Set<string>()
   private disconnected = new Map<string, Live>()
   private observing = new Map<string, number>()
@@ -215,6 +299,8 @@ export class Host {
         : DEFAULT_EVALUATOR_TIMEOUT_MS
     this.pythonPath = options.pythonPath
     this.vendorRoot = options.vendorRoot
+    this.gitPath = options.gitPath
+    this.dockerBin = options.docker
     const storePath = join(dir, 'store.sqlite')
     prepareStore(storePath)
     this.domain = openDomain(storePath, { actorId: config.actor, repository: config.repository })
@@ -230,7 +316,20 @@ export class Host {
       CREATE TABLE IF NOT EXISTS host_messages(id TEXT PRIMARY KEY,text TEXT NOT NULL,ticket TEXT,kind TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS host_faults(owner TEXT PRIMARY KEY,message TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS host_test_tree(id TEXT PRIMARY KEY,ticket TEXT NOT NULL,tree TEXT);
-      CREATE TABLE IF NOT EXISTS host_recovery(owner TEXT PRIMARY KEY);`)
+      CREATE TABLE IF NOT EXISTS host_recovery(owner TEXT PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS host_verifier_jobs(
+        runId TEXT PRIMARY KEY,
+        ticketId TEXT NOT NULL,
+        commit_sha TEXT NOT NULL,
+        tree_sha TEXT NOT NULL,
+        bundleSha256 TEXT NOT NULL,
+        targetBaseRef TEXT NOT NULL,
+        state TEXT NOT NULL,
+        idempotencyKey TEXT,
+        createdAt INTEGER NOT NULL,
+        updatedAt INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS host_verifier_jobs_ticket_idx ON host_verifier_jobs(ticketId, state, createdAt DESC);`)
     if (!db.prepare('PRAGMA table_info(host_turns)').all().some((row) => row.name === 'thread')) {
       db.exec('ALTER TABLE host_turns ADD COLUMN thread TEXT')
     }
@@ -241,6 +340,15 @@ export class Host {
     })
     this.activityFeed = new ActivityFeed({ secrets })
     this.initiatives = new InitiativeStore(db)
+    this.revisions = new RevisionManager({
+      db,
+      initiatives: this.initiatives,
+      repoDir: config.repoDir,
+      stateDir: this.dir,
+      domain: this.domain,
+      secrets,
+      gitPath: options.gitPath,
+    })
     this.deliverables = new DeliverableOrchestrator({
       domain: this.domain,
       initiatives: this.initiatives,
@@ -253,9 +361,32 @@ export class Host {
         this.db.prepare("INSERT OR IGNORE INTO host_messages VALUES(?,?,NULL,'notice')").run(messageId, clean)
         this.db.prepare('INSERT OR IGNORE INTO host_message_initiatives VALUES(?,?)').run(messageId, initiativeId)
       },
+      revisions: this.revisions,
+      getIntegrationBranch: (initiativeId) => this.resolveIntegrationBranch(initiativeId),
       pythonPath: options.pythonPath,
       vendorRoot: options.vendorRoot,
       gitPath: options.gitPath,
+    })
+    this.verifier = new VerifierOrchestrator({
+      db,
+      stateDir: this.dir,
+      stage1Runner: options.verifierStage1Runner ?? ((req) => this.runVerifierStage1(req)),
+      stage2Runner: options.verifierStage2Runner ?? this.createVerifierStage2Runner(),
+      isTicketPaused: (ticketId) => this.supervision.isPaused(ticketId),
+      onPauseAndBlock: (payload) => this.handleVerifierEscalation(payload),
+      onTriggerRework: (payload) => this.handleVerifierRework(payload),
+      onVerificationPassed: (record) => this.handleVerifierPassed(record),
+      stage1TimeoutMs: options.verifierStage1TimeoutMs,
+      stage2TimeoutMs: options.verifierStage2TimeoutMs,
+      secrets,
+      gitPath: options.gitPath,
+    })
+    this.researcher = new ResearcherScheduler({
+      repoDir: config.repoDir,
+      llmProvider: options.researcherLlmProvider ?? this.createResearcherLlmProvider(),
+      containerProvider: options.researcherContainerProvider ?? this.createResearcherContainerProvider(),
+      timeoutMs: options.researcherTimeoutMs,
+      secrets,
     })
     this.traces = new TraceRecorder({
       domain: this.domain,
@@ -271,39 +402,43 @@ export class Host {
     this.review = new ReviewHost(this.domain, this.supervision, config, this.changes, (input) =>
       this.recordActivity(input),
     )
-    if (config.github) {
-      this.remote = new GitHub(config.github)
-      this.delivery = new Delivery(db, this.remote, config.repository, config.github.account, {
-        authorize: (r) => this.authorize(r.ticket),
-        open: (id) => Boolean(this.domain.store.tickets.get(id) && !this.domain.store.tickets.get(id)!.ended),
-        bind: (r, p) => {
-          const thread = pullRef(config.repository, p.number)
-          if (
-            !this.domain.store.tickets
-              .get(r.ticket)
-              ?.follows?.some((f) => f.thread === 'github:' + thread.id && f.own)
-          )
-            this.domain.engine.bindThread(r.ticket, thread, true)
-        },
-        closed: (p) => {
-          this.domain.engine.threadClosed(
-            pullRef(config.repository, p.number),
-            p.merged ? 'merged' : 'closed',
-            p.closedAt!,
-          )
-          try {
-            this.deliverables.reconcileAll()
-          } catch (e) {
-            this.fault('deliverables', e)
-          }
-        },
-      })
+    if (options.remote || config.github) {
+      this.remote = options.remote ?? new GitHub(config.github!)
+      if (config.github) {
+        this.delivery = new Delivery(db, this.remote, config.repository, config.github.account, {
+          authorize: (r) => this.authorize(r.ticket),
+          open: (id) => Boolean(this.domain.store.tickets.get(id) && !this.domain.store.tickets.get(id)!.ended),
+          bind: (r, p) => {
+            const thread = pullRef(config.repository, p.number)
+            if (
+              !this.domain.store.tickets
+                .get(r.ticket)
+                ?.follows?.some((f) => f.thread === 'github:' + thread.id && f.own)
+            )
+              this.domain.engine.bindThread(r.ticket, thread, true)
+          },
+          closed: (p) => {
+            this.domain.engine.threadClosed(
+              pullRef(config.repository, p.number),
+              p.merged ? 'merged' : 'closed',
+              p.closedAt!,
+            )
+            try {
+              this.deliverables.reconcileAll()
+            } catch (e) {
+              this.fault('deliverables', e)
+            }
+          },
+        })
+      }
     }
     this.tools = new RoleHandlers(this.domain, {
       valid: (c) => this.valid(c),
       runTest: (id, c, command) => this.launchTest(id, c, command),
       deliver: (id, c, args) => this.deliver(id, c, args as DeliveryRequest),
       mayReportReady: (c, p) => this.ready(c, p),
+      assertVerificationForReady: (c) => this.assertDerivedTicketVerified(c.ticketId!),
+      requestVerify: (id, c, args) => this.handleRequestVerify(id, c, args),
       pause: (ticket) => {
         const question = this.domain.store.tickets.get(ticket)?.attention
         this.supervision.pause(ticket, question ? 'question:' + question.id : 'system')
@@ -316,6 +451,15 @@ export class Host {
       routeInitiative: (triggerId, evalId, args) => this.routeInitiative(triggerId, evalId, args),
       designContext: (initiativeId) => this.designContext(initiativeId),
       evaluatorContext: (initiativeId) => this.designContext(initiativeId),
+      researcherContext: (ctx) => this.designContext(ctx.initiativeId!),
+      verifierCheckContext: (ctx) => this.activeVerifierChecks.get(ctx.assignmentId),
+      validateDraftWrite: (initiativeId, requestedStage) => {
+        const check = this.revisions.validateDraftWriteStage(initiativeId, requestedStage)
+        return check.allowed
+          ? { allowed: true, draftRevisionId: check.draftRevision.revisionId, nextDraftStage: check.nextDraftStage }
+          : check
+      },
+      updateDraftStage: (initiativeId, stage) => this.revisions.updateDraftStage(initiativeId, stage).draftStage!,
       updateDesignStage: (initiativeId, stage) => this.initiatives.updateStage(initiativeId, stage).stage,
       recordDesignReply: (ctx, initiativeId, text, stage) =>
         this.recordDesignReply(ctx, initiativeId, text, stage),
@@ -345,6 +489,10 @@ export class Host {
       },
       afterDocWrite: (initiativeId, filename) => this.checkStructureAfterWrite(initiativeId, filename),
       submitEval: (ctx, submission) => this.handleEvalSubmission(ctx, submission),
+      research: (ctx, args) => this.handleDesignResearch(ctx, args),
+      execResearchReadonly: (ctx, args) => this.handleResearchExecReadonly(ctx, args),
+      submitVerifierTest: (ctx, submission) => this.handleVerifierTestSubmission(ctx, submission),
+      submitVerifierCheck: (ctx, submission) => this.handleVerifierCheckSubmission(ctx, submission),
       recordExecutionReport: (ctx, report) => this.handleExecutionReport(ctx, report),
     })
     db.exec('PRAGMA user_version=' + formatVersion)
@@ -563,6 +711,1109 @@ export class Host {
       deliverableId: deliverable.deliverableId,
       ticketId,
     }
+  }
+  private integrationBranchSettingKey(initiativeId: string): string {
+    return `integration-branch:${initiativeId}`
+  }
+  private resolveIntegrationBranch(initiativeId: string): {
+    revisionId: string | null
+    branch: string | null
+    mode: IntegrationBranchMode
+    createdByHost: boolean
+  } {
+    const fromRev = this.revisions.getIntegrationBranch(initiativeId)
+    if (fromRev.revisionId !== null) return fromRev
+    const raw = this.setting(this.integrationBranchSettingKey(initiativeId))
+    if (typeof raw === 'string' && raw.trim()) {
+      try {
+        const parsed = JSON.parse(raw) as {
+          branch?: string | null
+          mode?: IntegrationBranchMode
+          createdByHost?: boolean
+        }
+        return {
+          revisionId: null,
+          branch: typeof parsed.branch === 'string' && parsed.branch.trim() ? parsed.branch.trim() : null,
+          mode: parsed.mode === 'created' || parsed.mode === 'attached' ? parsed.mode : 'none',
+          createdByHost: parsed.createdByHost === true,
+        }
+      } catch {
+        /* fall through */
+      }
+    }
+    return { revisionId: null, branch: null, mode: 'none', createdByHost: false }
+  }
+  private persistIntegrationBranchSetting(
+    initiativeId: string,
+    info: { branch: string | null; mode: IntegrationBranchMode; createdByHost: boolean },
+  ) {
+    this.db
+      .prepare('INSERT OR REPLACE INTO host_settings VALUES(?,?)')
+      .run(this.integrationBranchSettingKey(initiativeId), JSON.stringify(info))
+  }
+  private resolveTicketWorkspace(ticketId: string): PriorAttemptWorkspace | undefined {
+    const liveWs = this.live.get(ticketId)?.workspace ?? this.disconnected.get(ticketId)?.workspace
+    if (liveWs) {
+      return {
+        directory: liveWs.directory,
+        gitDir: liveWs.gitDir,
+        baseCommit: liveWs.baseCommit ?? null,
+        baseBranch: liveWs.baseBranch ?? null,
+        branch: liveWs.branch ?? null,
+      }
+    }
+    try {
+      const wsMetaPath = join(this.dir, 'tickets', ticketKey(ticketId), 'workspace.json')
+      if (existsSync(wsMetaPath)) {
+        const saved = JSON.parse(readFileSync(wsMetaPath, 'utf8')) as { workspace?: Workspace }
+        if (saved.workspace?.directory) {
+          return {
+            directory: saved.workspace.directory,
+            gitDir: saved.workspace.gitDir,
+            baseCommit: saved.workspace.baseCommit ?? null,
+            baseBranch: saved.workspace.baseBranch ?? null,
+            branch: saved.workspace.branch ?? null,
+          }
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+    const envRow = this.db
+      .prepare('SELECT directory, branch, baseBranch, baseCommit FROM host_environment WHERE ticket=? ORDER BY seq DESC LIMIT 1')
+      .get(ticketId) as
+      | { directory?: string | null; branch?: string | null; baseBranch?: string | null; baseCommit?: string | null }
+      | undefined
+    if (envRow?.directory) {
+      return {
+        directory: String(envRow.directory),
+        baseCommit: envRow.baseCommit ? String(envRow.baseCommit) : null,
+        baseBranch: envRow.baseBranch ? String(envRow.baseBranch) : null,
+        branch: envRow.branch ? String(envRow.branch) : null,
+      }
+    }
+    return undefined
+  }
+  private resolveDerivedTicketVerificationContext(ticketId: string): {
+    ticketId: string
+    initiativeId: string | null
+    deliverableId: string | null
+    revisionId: string | null
+    bundleSha256: string | null
+    handoffDir: string | null
+    expectedWriteSet: string[]
+    protectedFiles: string[]
+    allowedTestPaths: string[]
+    verifyCommands: string[]
+    targetBaseRef: string
+    workspace: PriorAttemptWorkspace | undefined
+  } | null {
+    const ticket = this.domain.store.tickets.get(ticketId)
+    if (!ticket) return null
+    const deliverable = this.initiatives.getDeliverableByAnyTicket(ticketId)
+    const links = this.initiatives.findByTicket(ticketId)
+    const link = links[0]
+    const originTrigger = this.domain.store.triggers.get(ticket.origin.triggerId)
+    const handoffRef = ticketHandoffRef(originTrigger?.meta)
+    if (!deliverable && !link && !handoffRef) return null
+
+    let handoffDir: string | null = null
+    let manifestBundleSha: string | null = null
+    let manifestWriteSet: string[] = []
+    let manifestProtected: string[] = []
+    let manifestAllowedTests: string[] = []
+    let manifestCommands: string[] = []
+    if (handoffRef) {
+      try {
+        handoffDir = resolveHandoffDir(this.dir, handoffRef)
+        const m = readHandoffManifest(handoffDir)
+        manifestBundleSha = m.planBundleSha256
+        manifestWriteSet = m.expectedWriteSet
+        manifestProtected = m.protectedFiles
+        manifestAllowedTests = m.allowedTestPaths
+        manifestCommands = m.verifyCommands
+      } catch {
+        handoffDir = null
+      }
+    }
+    const workspace = this.resolveTicketWorkspace(ticketId)
+    const metaBase = typeof originTrigger?.meta?.baseBranch === 'string' ? originTrigger.meta.baseBranch : null
+    const cfgBase = this.config.prepare?.kind === 'git' ? this.config.prepare.baseBranch : undefined
+    const targetBaseRef = workspace?.baseCommit || workspace?.baseBranch || metaBase || cfgBase || 'HEAD~1'
+    const bundleSha256 =
+      deliverable?.planBundleSha256 ??
+      manifestBundleSha ??
+      (typeof originTrigger?.meta?.docSha256 === 'string' ? originTrigger.meta.docSha256 : null)
+    return {
+      ticketId,
+      initiativeId: deliverable?.initiativeId ?? link?.initiativeId ?? handoffRef?.initiativeId ?? null,
+      deliverableId: deliverable?.deliverableId ?? (typeof originTrigger?.meta?.deliverableId === 'string' ? originTrigger.meta.deliverableId : null),
+      revisionId: deliverable?.revisionId ?? handoffRef?.revisionId ?? null,
+      bundleSha256,
+      handoffDir,
+      expectedWriteSet: deliverable ? deliverable.expectedWriteSet : manifestWriteSet,
+      protectedFiles: deliverable ? deliverable.protectedFiles : manifestProtected,
+      allowedTestPaths: deliverable ? deliverable.allowedTestPaths : manifestAllowedTests,
+      verifyCommands: deliverable ? deliverable.verifyCommands : manifestCommands,
+      targetBaseRef,
+      workspace,
+    }
+  }
+  private async assertDerivedTicketVerified(ticketId: string): Promise<void> {
+    const vctx = this.resolveDerivedTicketVerificationContext(ticketId)
+    // Standalone / Main-created tickets remain 100% unaffected by the MVP-2 Verifier gate.
+    if (!vctx) return
+    if (!vctx.workspace || !vctx.bundleSha256) {
+      throw new VerifierError(
+        'VERIFICATION_REQUIRED',
+        `Ticket ${ticketId} requires a passing two-stage verification or explicit human waiver before non-draft delivery or ready()`,
+      )
+    }
+    let snap: { commit: string; tree: string }
+    try {
+      snap = await inspectCleanWorktree(vctx.workspace.directory, {
+        ticketId,
+        gitDir: vctx.workspace.gitDir,
+        gitPath: this.gitPath,
+        secrets: this.secretsList(),
+      })
+    } catch {
+      throw new VerifierError(
+        'VERIFICATION_REQUIRED',
+        `Ticket ${ticketId} worktree must be clean and verified (or explicitly waived) before non-draft delivery or ready()`,
+      )
+    }
+    this.verifier.assertVerificationGate(ticketId, snap.commit, snap.tree, vctx.bundleSha256)
+  }
+  private buildTicketVerificationSummary(ticketId: string): TicketVerificationSummary | null {
+    const latest = this.verifier.latestVerification(ticketId)
+    const activeJob = this.db
+      .prepare(
+        "SELECT runId, state, commit_sha, tree_sha, bundleSha256, updatedAt FROM host_verifier_jobs WHERE ticketId=? AND state IN ('queued','running') ORDER BY createdAt DESC LIMIT 1",
+      )
+      .get(ticketId) as
+      | { runId: string; state: string; commit_sha: string; tree_sha: string; bundleSha256: string; updatedAt: number }
+      | undefined
+    if (!latest && !activeJob) return null
+    if (!latest && activeJob) {
+      return {
+        id: activeJob.runId,
+        stage: 'queued',
+        verdict: 'pending',
+        round: this.verifier.countReworkRounds(ticketId),
+        maxRounds: MAX_VERIFIER_REWORK_ROUNDS,
+        commit: activeJob.commit_sha,
+        tree: activeJob.tree_sha,
+        bundleSha256: activeJob.bundleSha256,
+        blockersCount: 0,
+        driftItemsCount: 0,
+        blockers: [],
+        driftItems: [],
+        reportPath: null,
+        patchPath: null,
+        waiverId: null,
+        securityViolation: false,
+        activeJobStatus: activeJob.state,
+        updatedAt: Number(activeJob.updatedAt),
+      }
+    }
+    return {
+      id: latest!.id,
+      stage: latest!.stage,
+      verdict: latest!.verdict,
+      round: this.verifier.countReworkRounds(ticketId),
+      maxRounds: MAX_VERIFIER_REWORK_ROUNDS,
+      commit: latest!.commit,
+      tree: latest!.tree,
+      bundleSha256: latest!.bundleSha256,
+      blockersCount: latest!.blockers.length,
+      driftItemsCount: latest!.driftItems.length,
+      blockers: latest!.blockers.map((b) => ({
+        severity: b.severity,
+        summary: b.summary,
+        ...(b.file ? { file: b.file } : {}),
+      })),
+      driftItems: latest!.driftItems.map((d) => ({
+        kind: d.kind,
+        summary: d.summary,
+        ...(d.file ? { file: d.file } : {}),
+        ...(d.pattern ? { pattern: d.pattern } : {}),
+      })),
+      reportPath: latest!.reportPath,
+      patchPath: latest!.patchPath,
+      waiverId: latest!.waiverId,
+      securityViolation: latest!.securityViolation,
+      activeJobStatus: activeJob?.state ?? null,
+      updatedAt: latest!.completedAt ?? latest!.createdAt,
+    }
+  }
+  private async enqueueTicketVerification(
+    ticketId: string,
+    options: { idempotencyKey?: string | null; wait?: boolean; summary?: string } = {},
+  ) {
+    const ticket = this.domain.store.tickets.get(ticketId)
+    if (!ticket) throw Error('TICKET_NOT_FOUND: Unknown Ticket')
+    if (ticket.ended) throw Error('Ticket ended')
+    const vctx = this.resolveDerivedTicketVerificationContext(ticketId)
+    const workspace = vctx?.workspace ?? this.resolveTicketWorkspace(ticketId)
+    if (!workspace) {
+      throw new VerifierError('DIRTY_WORKTREE', `Ticket ${ticketId} has no prepared workspace to verify`)
+    }
+    const secrets = this.secretsList()
+    // Fail-closed DIRTY_WORKTREE check synchronously BEFORE enqueuing!
+    const snap = await inspectCleanWorktree(workspace.directory, {
+      ticketId,
+      gitDir: workspace.gitDir,
+      gitPath: this.gitPath,
+      secrets,
+    })
+    const bundleSha256 =
+      vctx?.bundleSha256 ?? createHash('sha256').update(`standalone:${ticketId}`).digest('hex')
+    const targetBaseRef = vctx?.targetBaseRef ?? workspace.baseCommit ?? workspace.baseBranch ?? 'HEAD~1'
+    const idempotencyKey = options.idempotencyKey?.trim() || null
+
+    if (idempotencyKey) {
+      const existingByKey = this.db
+        .prepare(
+          'SELECT runId, ticketId, commit_sha AS commitSha, tree_sha AS treeSha, bundleSha256, state FROM host_verifier_jobs WHERE idempotencyKey=? ORDER BY createdAt DESC LIMIT 1',
+        )
+        .get(idempotencyKey) as
+        | { runId: string; ticketId: string; commitSha: string; treeSha: string; bundleSha256: string; state: string }
+        | undefined
+      if (existingByKey) {
+        if (
+          existingByKey.ticketId !== ticketId ||
+          existingByKey.commitSha !== snap.commit ||
+          existingByKey.treeSha !== snap.tree ||
+          existingByKey.bundleSha256 !== bundleSha256
+        ) {
+          throw new VerifierError(
+            'IDEMPOTENCY_CONFLICT',
+            `Verification idempotencyKey ${idempotencyKey} already bound to a different ticket/commit/bundle`,
+          )
+        }
+        if (options.wait && (existingByKey.state === 'queued' || existingByKey.state === 'running')) {
+          await this.verifierJobsInFlight.get(existingByKey.runId)
+        }
+        const refreshed = this.db
+          .prepare('SELECT state FROM host_verifier_jobs WHERE runId=?')
+          .get(existingByKey.runId) as { state: string } | undefined
+        return {
+          ok: true,
+          runId: existingByKey.runId,
+          ticketId,
+          status: (refreshed?.state ?? existingByKey.state) as 'queued' | 'running' | 'completed' | 'failed',
+          commit: snap.commit,
+          tree: snap.tree,
+          bundleSha256,
+          latest: this.verifier.latestVerification(ticketId) ?? null,
+        }
+      }
+    }
+
+    // If an identical verification job is already queued/running for this exact commit+tree+bundle, return it (no duplicate run!).
+    const existingActive = this.db
+      .prepare(
+        "SELECT runId, state FROM host_verifier_jobs WHERE ticketId=? AND commit_sha=? AND tree_sha=? AND bundleSha256=? AND state IN ('queued','running') ORDER BY createdAt DESC LIMIT 1",
+      )
+      .get(ticketId, snap.commit, snap.tree, bundleSha256) as { runId: string; state: string } | undefined
+    if (existingActive) {
+      if (options.wait) {
+        await this.verifierJobsInFlight.get(existingActive.runId)
+        return {
+          ok: true,
+          runId: existingActive.runId,
+          ticketId,
+          status: 'completed' as const,
+          commit: snap.commit,
+          tree: snap.tree,
+          bundleSha256,
+          latest: this.verifier.latestVerification(ticketId) ?? null,
+        }
+      }
+      return {
+        ok: true,
+        runId: existingActive.runId,
+        ticketId,
+        status: existingActive.state as 'queued' | 'running',
+        commit: snap.commit,
+        tree: snap.tree,
+        bundleSha256,
+      }
+    }
+
+    const runId = `vrun-${randomUUID().slice(0, 12)}`
+    const now = Date.now()
+    this.db
+      .prepare(
+        `INSERT INTO host_verifier_jobs(runId, ticketId, commit_sha, tree_sha, bundleSha256, targetBaseRef, state, idempotencyKey, createdAt, updatedAt)
+         VALUES(?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`,
+      )
+      .run(runId, ticketId, snap.commit, snap.tree, bundleSha256, targetBaseRef, idempotencyKey, now, now)
+
+    this.recordActivity({
+      owner: ticketId,
+      kind: 'lifecycle',
+      status: 'started',
+      summary: `Queued two-stage verification ${runId} for commit ${snap.commit.slice(0, 12)}`,
+      ...(options.summary ? { detail: options.summary } : {}),
+    })
+
+    const runPromise = (async () => {
+      this.db
+        .prepare("UPDATE host_verifier_jobs SET state='running', updatedAt=? WHERE runId=?")
+        .run(Date.now(), runId)
+      try {
+        const result = await this.verifier.runVerification({
+          runId,
+          ticketId,
+          initiativeId: vctx?.initiativeId ?? null,
+          deliverableId: vctx?.deliverableId ?? null,
+          revisionId: vctx?.revisionId ?? null,
+          worktreeDir: workspace.directory,
+          gitDir: workspace.gitDir,
+          targetBaseRef,
+          bundleSha256,
+          expectedCommit: snap.commit,
+          expectedTree: snap.tree,
+          expectedWriteSet: vctx?.expectedWriteSet ?? [],
+          protectedFiles: vctx?.protectedFiles ?? [],
+          allowedTestPaths: vctx?.allowedTestPaths ?? [],
+          verifyCommands: vctx?.verifyCommands ?? [],
+          handoffDir: vctx?.handoffDir ?? null,
+          idempotencyKey,
+        })
+        this.db
+          .prepare("UPDATE host_verifier_jobs SET state='completed', updatedAt=? WHERE runId=?")
+          .run(Date.now(), runId)
+        return result
+      } catch (err) {
+        this.db
+          .prepare("UPDATE host_verifier_jobs SET state='failed', updatedAt=? WHERE runId=?")
+          .run(Date.now(), runId)
+        this.fault(ticketId, err)
+        throw err
+      }
+    })()
+
+    const tracked = runPromise.then(
+      () => {},
+      () => {},
+    )
+    this.verifierJobsInFlight.set(runId, tracked)
+    void tracked.finally(() => this.verifierJobsInFlight.delete(runId))
+
+    if (options.wait) {
+      const result = await runPromise
+      return {
+        ok: result.ok,
+        runId,
+        ticketId,
+        status: 'completed' as const,
+        commit: snap.commit,
+        tree: snap.tree,
+        bundleSha256,
+        result,
+      }
+    }
+
+    return {
+      ok: true,
+      runId,
+      ticketId,
+      status: 'queued' as const,
+      commit: snap.commit,
+      tree: snap.tree,
+      bundleSha256,
+      next: 'End this turn; the host runs two-stage independent verification asynchronously and wakes you with the verdict.',
+    }
+  }
+  private async handleRequestVerify(id: string, ctx: ToolContext, args: { summary?: string }) {
+    return this.enqueueTicketVerification(ctx.ticketId!, {
+      idempotencyKey: `tool:${id}`,
+      wait: false,
+      summary: args.summary,
+    })
+  }
+  private handleVerifierPassed(record: TicketVerificationRecord) {
+    this.domain.store.atomic(() => {
+      const ticket = this.domain.store.tickets.get(record.ticketId)
+      if (!ticket || ticket.ended) return
+      // Never resume a human-paused ticket; the persisted passing verification remains valid once human resumes.
+      if (this.supervision.isPaused(record.ticketId)) {
+        this.recordActivity({
+          owner: record.ticketId,
+          kind: 'lifecycle',
+          status: 'completed',
+          summary: `Verification passed (${record.verdict}) while ticket is paused; awaiting manual resume`,
+        })
+        return
+      }
+      this.domain.engine.note(
+        record.ticketId,
+        JSON.stringify({
+          kind: 'verifier-result',
+          verificationId: record.id,
+          stage: record.stage,
+          verdict: record.verdict,
+          commit: record.commit,
+          tree: record.tree,
+          reportPath: record.reportPath,
+          next: 'Two-stage independent verification passed. You may now promote the PR via orchestrator_deliver(draft: false) and call orchestrator_report(state: "ready", pr: N).',
+        }),
+      )
+      this.recordActivity({
+        owner: record.ticketId,
+        kind: 'lifecycle',
+        status: 'completed',
+        summary: `Two-stage verification passed (${record.verdict}); woke Builder ticket`,
+      })
+    })
+  }
+  private handleVerifierRework(payload: ReworkCallbackPayload) {
+    this.domain.store.atomic(() => {
+      const ticket = this.domain.store.tickets.get(payload.ticketId)
+      if (!ticket || ticket.ended) return
+      // Atomic third-line defense: manual pause ALWAYS preempts automatic rework!
+      if (this.supervision.isPaused(payload.ticketId)) return
+      this.domain.engine.note(
+        payload.ticketId,
+        JSON.stringify({
+          kind: 'verifier-rework',
+          round: payload.round,
+          maxRounds: payload.maxRounds,
+          stage: payload.stage,
+          verdict: payload.verdict,
+          commit: payload.commit,
+          tree: payload.tree,
+          blockers: payload.blockers,
+          reportPath: payload.reportPath,
+          patchPath: payload.patchPath,
+          instructions:
+            'Fix the verified blockers without weakening test assertions or touching protectedFiles, commit cleanly, and call orchestrator_request_verify() again.',
+        }),
+      )
+      this.recordActivity({
+        owner: payload.ticketId,
+        kind: 'lifecycle',
+        status: 'info',
+        summary: `Verification ${payload.stage} returned fail-rework (round ${payload.round}/${payload.maxRounds}); dispatched rework to Builder`,
+      })
+    })
+  }
+  private handleVerifierEscalation(payload: EscalationCallbackPayload) {
+    const question =
+      payload.reason === 'protected_files_hit'
+        ? `Protected file(s) modified (${payload.driftItems.map((d) => d.file).filter(Boolean).join(', ') || 'see report'}). Zero auto-rework permitted; choose whether to rework or revise spec/plan.`
+        : payload.reason === 'fail_drift'
+          ? `Implementation drift detected (${payload.summary}). Zero auto-rework permitted; choose whether to rework code or revise spec/plan.`
+          : payload.reason === 'security_violation'
+            ? `Stage 1 verification security boundary violation (${payload.summary}). Inspect verification audit report before resuming.`
+            : `Verifier rework fuse tripped (${payload.summary}). Inspect blockers and decide how to proceed.`
+    this.domain.store.atomic(() => {
+      const ticket = this.domain.store.tickets.get(payload.ticketId)
+      if (!ticket || ticket.ended) return
+      this.domain.engine.report(payload.ticketId, {
+        state: 'blocked',
+        summary: payload.summary,
+        question,
+      })
+      // Note: Supervision.pause never overwrites an existing 'manual' pause cause.
+      this.supervision.pause(payload.ticketId, 'system')
+    })
+    this.recordActivity({
+      owner: payload.ticketId,
+      kind: 'error',
+      status: 'failed',
+      summary: `Verification escalated to human (${payload.reason}): ${payload.summary}`,
+      detail: question,
+    })
+    queueMicrotask(() => void this.interrupt(payload.ticketId).catch((e) => this.fault(payload.ticketId, e)))
+  }
+  private handleVerifierTestSubmission(ctx: ToolContext, submission: VerifierTestSubmission) {
+    const run = this.activeVerifierTests.get(ctx.assignmentId)
+    if (!run || run.ticketId !== ctx.ticketId || run.threadId !== ctx.threadId) {
+      throw Error('Stale or unknown verifier-test run')
+    }
+    run.submitted = submission
+    return { ok: true, testSubmitted: true, status: submission.status }
+  }
+  private handleVerifierCheckSubmission(ctx: ToolContext, submission: Stage2CheckSubmission) {
+    const run = this.activeVerifierChecks.get(ctx.assignmentId)
+    if (!run || run.threadId !== ctx.threadId) {
+      throw Error('Stale or unknown verifier-check run')
+    }
+    run.submitted = submission
+    return { ok: true, checkSubmitted: true, verdict: submission.verdict }
+  }
+  private async runVerifierStage1(req: Stage1RunRequest): Promise<Stage1RunOutput> {
+    const cfg = this.config
+    const secrets = this.secretsList()
+    const apiKey = process.env[cfg.modelKeyEnv]
+    if (!apiKey) {
+      return {
+        status: 'infra_error',
+        commandsRun: [],
+        summary: `Model service credential unavailable: ${cfg.modelKeyEnv}`,
+        errorMessage: `Model service credential unavailable: ${cfg.modelKeyEnv}`,
+      }
+    }
+    const reviewsDir = join(this.dir, 'reviews')
+    let runtime: Awaited<ReturnType<typeof openVerificationRuntime>> | undefined
+    try {
+      runtime = await openVerificationRuntime({
+        ticketId: req.ticketId,
+        runId: req.runId,
+        stateDir: this.dir,
+        sourceGitDir: req.gitDir ?? req.worktreeDir,
+        verifiedCommit: req.verifiedCommit,
+        image: cfg.image,
+        apiKey,
+        allow: cfg.allow,
+        providerBaseUrl: cfg.provider === 'deepseek' ? 'https://api.deepseek.com/' : 'https://api.openai.com/v1',
+        ...(req.handoffDir ? { handoffDir: req.handoffDir } : {}),
+        allowedTestPaths: req.allowedTestPaths,
+        protectedFiles: req.protectedFiles,
+        roundTimeoutMs: req.timeoutMs,
+        artifactDir: reviewsDir,
+        docker: this.dockerBin,
+        secrets,
+      })
+    } catch (err) {
+      if (err instanceof VerificationRuntimeError && err.code === 'DOCKER_UNAVAILABLE') {
+        return {
+          status: 'docker_unavailable',
+          commandsRun: [],
+          summary: err.message,
+          errorMessage: err.message,
+        }
+      }
+      return {
+        status: 'infra_error',
+        commandsRun: [],
+        summary: sanitizeSummary(asError(err), secrets),
+        errorMessage: sanitizeSummary(asError(err), secrets),
+      }
+    }
+
+    const assignmentId = `vtest:${req.runId}`
+    const modelChoice = this.resolveRoleModel('verifier-test', true)
+    let session: CodexSession | undefined
+    let runState: ActiveVerifierTestRun | undefined
+    let actualModel: string | null = null
+    const spanId = `verifier-test:${req.runId}`
+    const startedAt = Date.now()
+
+    try {
+      session = await CodexSession.connect({
+        ...runtime.appServer(),
+        role: 'verifier-test',
+        ticketId: req.ticketId,
+        onReplay: (c, a) => this.tools.replay(c, a),
+        onTool: async (c, a) => {
+          const toolStart = Date.now()
+          try {
+            const res = await this.tools.call(c, a)
+            this.traces.recordCompletedSpan({
+              owner: req.ticketId,
+              role: 'verifier-test',
+              component: 'Verifier-Test',
+              kind: 'tool',
+              name: c.tool,
+              ticketId: req.ticketId,
+              assignmentId: c.assignmentId,
+              sessionRef: c.threadId,
+              runRef: c.turnId,
+              provider: cfg.provider,
+              model: actualModel ?? modelChoice ?? null,
+              status: 'completed',
+              startedAt: toolStart,
+              endedAt: Date.now(),
+              request: a,
+              response: res,
+            })
+            return res
+          } catch (e) {
+            const reason = sanitizeSummary(asError(e), secrets)
+            return { accepted: false, reason }
+          }
+        },
+        onEvent: (e) => {
+          if (e.type === 'usage') {
+            this.supervision.recordUsage({
+              role: 'verifier-test',
+              ticketId: req.ticketId,
+              threadId: e.threadId,
+              turnId: e.turnId,
+              total: e.totalTokens,
+            })
+          }
+        },
+      })
+      const opened = await session.startThread({
+        cwd: '/workspace',
+        model: modelChoice,
+        instructions:
+          'You are an independent outer-loop verifier (verifier-test). Run tests and add outer-loop tests strictly within allowedTestPaths; NEVER touch production code, protectedFiles, or commit to git. Call verifier_submit_test once when complete.',
+      })
+      actualModel = opened.model ?? modelChoice ?? null
+      runState = { runId: req.runId, ticketId: req.ticketId, threadId: opened.threadId }
+      this.activeVerifierTests.set(assignmentId, runState)
+      this.traces.startSpan({
+        id: spanId,
+        owner: req.ticketId,
+        role: 'verifier-test',
+        component: 'Verifier-Test',
+        kind: 'turn',
+        name: 'verifier.test',
+        ticketId: req.ticketId,
+        assignmentId,
+        sessionRef: opened.threadId,
+        provider: cfg.provider,
+        model: actualModel,
+        requestedModel: modelChoice ?? null,
+        status: 'running',
+        startedAt,
+        request: { runId: req.runId, verifiedCommit: req.verifiedCommit },
+      })
+      const onAbort = () => {
+        void session?.interrupt().catch(() => {})
+      }
+      req.signal.addEventListener('abort', onAbort, { once: true })
+      try {
+        const started = await session.startTurn({
+          assignmentId,
+          text: JSON.stringify({
+            protocol: 'verifier-test/packet@1',
+            ticketId: req.ticketId,
+            verifiedCommit: req.verifiedCommit,
+            allowedTestPaths: req.allowedTestPaths,
+            protectedFiles: req.protectedFiles,
+            verifyCommands: req.verifyCommands,
+            handoffMount: req.handoffDir ? '/handoff' : null,
+          }),
+          inputId: key('vtest-input', req.runId),
+        })
+        await session.waitForCompletion(started.turnId)
+      } finally {
+        req.signal.removeEventListener('abort', onAbort)
+      }
+    } catch (err) {
+      this.traces.finishSpan(spanId, { status: 'failed', model: actualModel, error: asError(err) })
+      await session?.close().catch(() => {})
+      await runtime.finalize({ artifactDir: reviewsDir }).catch(() => runtime!.close().catch(() => {}))
+      return {
+        status: req.signal.aborted ? 'timeout' : 'infra_error',
+        commandsRun: [],
+        summary: sanitizeSummary(asError(err), secrets),
+        errorMessage: sanitizeSummary(asError(err), secrets),
+        model: actualModel,
+      }
+    } finally {
+      this.activeVerifierTests.delete(assignmentId)
+      await session?.close().catch(() => {})
+    }
+
+    const audit = await runtime.finalize({
+      artifactDir: reviewsDir,
+      reportJson: runState?.submitted ?? null,
+    })
+    if (!audit.valid) {
+      const reason = audit.anomalies.map((a) => `${a.code}: ${a.message}`).join('; ')
+      this.traces.finishSpan(spanId, { status: 'failed', model: actualModel, error: reason })
+      return {
+        status: 'security_violation',
+        observedHead: audit.actualHead,
+        changedFiles: audit.changedPaths,
+        commandsRun: runState?.submitted?.commandsRun ?? [],
+        summary: 'Stage 1 verification workspace security boundary violation',
+        securityReason: reason,
+        patchPath: audit.artifacts.patchPath,
+        model: actualModel,
+      }
+    }
+    if (audit.timedOut || req.signal.aborted) {
+      this.traces.finishSpan(spanId, { status: 'failed', model: actualModel, error: 'Stage 1 timed out' })
+      return {
+        status: 'timeout',
+        observedHead: audit.actualHead,
+        changedFiles: audit.changedPaths,
+        commandsRun: runState?.submitted?.commandsRun ?? [],
+        summary: 'Stage 1 verification timed out',
+        errorMessage: 'Stage 1 verification timed out',
+        model: actualModel,
+      }
+    }
+    const sub = runState?.submitted
+    if (!sub) {
+      this.traces.finishSpan(spanId, {
+        status: 'failed',
+        model: actualModel,
+        error: 'verifier-test did not call verifier_submit_test',
+      })
+      return {
+        status: 'infra_error',
+        observedHead: audit.actualHead,
+        changedFiles: audit.changedPaths,
+        commandsRun: [],
+        summary: 'verifier-test exited without calling verifier_submit_test',
+        errorMessage: 'verifier-test exited without calling verifier_submit_test',
+        model: actualModel,
+      }
+    }
+    this.traces.finishSpan(spanId, {
+      status: 'completed',
+      model: actualModel,
+      response: { status: sub.status, commandsRun: sub.commandsRun.length },
+    })
+    return {
+      status: sub.status,
+      observedHead: audit.actualHead,
+      changedFiles: audit.changedPaths,
+      commandsRun: sub.commandsRun,
+      summary: sub.summary,
+      blockers: sub.blockers,
+      missingTestGaps: sub.missingTestGaps,
+      addedTestFiles: sub.addedTestFiles,
+      patchDiff: audit.patch || null,
+      patchPath: audit.artifacts.patchPath,
+      model: actualModel,
+    }
+  }
+  private createVerifierStage2Runner(): Stage2CheckRunner {
+    return {
+      openColdSession: async ({ runId, ticketId, packet }) => {
+        const cfg = this.config
+        const secrets = this.secretsList()
+        const modelChoice = this.resolveRoleModel('verifier-check', true)
+        const checkCwd = join(this.dir, 'design-cwd')
+        mkdirSync(checkCwd, { recursive: true, mode: 0o700 })
+        chmodSync(checkCwd, 0o700)
+        const assignmentId = `vcheck:${runId}`
+        const vctx = this.resolveDerivedTicketVerificationContext(ticketId)
+        const workspace = vctx?.workspace ?? this.resolveTicketWorkspace(ticketId)
+        if (!workspace) {
+          throw new Error(`No workspace found for Stage 2 verifier-check on ${ticketId}`)
+        }
+        const transport = await this.ensureMainTransport('design', modelChoice)
+        let actualModel: string | null = null
+        const session = await CodexSession.connect({
+          ...transport.descriptor,
+          role: 'verifier-check',
+          ...(packet.initiativeId ? { initiativeId: packet.initiativeId } : {}),
+          onReplay: (c, a) => this.tools.replay(c, a),
+          onTool: async (c, a) => {
+            const toolStart = Date.now()
+            try {
+              const res = await this.tools.call(c, a)
+              this.traces.recordCompletedSpan({
+                owner: ticketId,
+                role: 'verifier-check',
+                component: 'Verifier-Check',
+                kind: 'tool',
+                name: c.tool,
+                initiativeId: packet.initiativeId,
+                ticketId,
+                assignmentId: c.assignmentId,
+                sessionRef: c.threadId,
+                runRef: c.turnId,
+                provider: cfg.provider,
+                model: actualModel ?? modelChoice ?? null,
+                status: 'completed',
+                startedAt: toolStart,
+                endedAt: Date.now(),
+                request: a,
+                response: res,
+              })
+              return res
+            } catch (e) {
+              return { accepted: false, reason: sanitizeSummary(asError(e), secrets) }
+            }
+          },
+          onEvent: (e) => {
+            if (e.type === 'usage') {
+              this.supervision.recordUsage({
+                role: 'verifier-check',
+                threadId: e.threadId,
+                turnId: e.turnId,
+                total: e.totalTokens,
+              })
+            }
+          },
+        })
+        const opened = await session.startThread({
+          cwd: checkCwd,
+          model: modelChoice,
+          instructions: VERIFIER_CHECK_INSTRUCTIONS,
+        })
+        actualModel = opened.model ?? modelChoice ?? null
+        const runState: ActiveVerifierCheckRun = {
+          runId,
+          ticketId,
+          initiativeId: packet.initiativeId,
+          worktreeDir: workspace.directory,
+          gitDir: workspace.gitDir,
+          handoffDir: packet.handoffDir,
+          targetBaseRef: packet.targetBaseRef,
+          secrets,
+          threadId: opened.threadId,
+        }
+        this.activeVerifierChecks.set(assignmentId, runState)
+        const spanId = `verifier-check:${runId}`
+        this.traces.startSpan({
+          id: spanId,
+          owner: ticketId,
+          role: 'verifier-check',
+          component: 'Verifier-Check',
+          kind: 'turn',
+          name: 'verifier.check',
+          initiativeId: packet.initiativeId,
+          ticketId,
+          assignmentId,
+          sessionRef: opened.threadId,
+          provider: cfg.provider,
+          model: actualModel,
+          requestedModel: modelChoice ?? null,
+          status: 'running',
+          request: { runId, ticketId, verifiedCommit: packet.verifiedCommit },
+        })
+        return {
+          threadId: opened.threadId,
+          model: actualModel,
+          runTurn: async (prompt, attempt, signal) => {
+            runState.submitted = undefined
+            const onAbort = () => {
+              void session.interrupt().catch(() => {})
+            }
+            signal.addEventListener('abort', onAbort, { once: true })
+            try {
+              const started = await session.startTurn({
+                assignmentId,
+                text: prompt,
+                inputId: key('vcheck-input', runId, attempt),
+              })
+              const completion = await session.waitForCompletion(started.turnId)
+              return { status: completion.status, submission: runState.submitted }
+            } finally {
+              signal.removeEventListener('abort', onAbort)
+            }
+          },
+          close: async () => {
+            this.traces.finishSpan(spanId, {
+              status: runState.submitted ? 'completed' : 'failed',
+              model: actualModel,
+              ...(runState.submitted ? { response: { verdict: runState.submitted.verdict } } : {}),
+            })
+            this.activeVerifierChecks.delete(assignmentId)
+            await session.close().catch(() => {})
+          },
+        }
+      },
+    }
+  }
+  private createResearcherContainerProvider(): ResearchContainerProvider {
+    return {
+      open: async ({ runId, repoDir, maxCopyBytes, maxCopyFiles, timeoutMs }) => {
+        try {
+          const container = await openResearchContainer({
+            repoDir,
+            stateDir: this.dir,
+            image: this.config.image,
+            runId,
+            maxCopyBytes,
+            maxCopyFiles,
+            lifetimeMs: timeoutMs,
+            docker: this.dockerBin,
+            gitPath: this.gitPath,
+            secrets: this.secretsList(),
+          })
+          return {
+            available: true,
+            container: {
+              execReadonly: async (command, opts) => {
+                const res = await container.exec(command, opts)
+                return {
+                  exitCode: res.code ?? (res.timedOut ? 124 : 1),
+                  stdout: res.output,
+                  stderr: res.timedOut ? 'Command timed out' : '',
+                  truncated: res.truncated,
+                }
+              },
+              close: () => container.close(),
+            },
+          }
+        } catch (err) {
+          if (err instanceof ResearchContainerError) {
+            if (err.code === 'DOCKER_UNAVAILABLE') {
+              return { available: false, reason: 'DOCKER_UNAVAILABLE', detail: err.message }
+            }
+            if (err.code === 'COPY_SIZE_LIMIT_EXCEEDED' || err.code === 'COPY_FILE_LIMIT_EXCEEDED') {
+              return { available: false, reason: 'REPO_COPY_LIMIT_EXCEEDED', detail: err.message }
+            }
+            return { available: false, reason: 'CONTAINER_OPEN_FAILED', detail: err.message }
+          }
+          return { available: false, reason: 'CONTAINER_OPEN_FAILED', detail: asError(err) }
+        }
+      },
+    }
+  }
+  private createResearcherLlmProvider(): ResearcherLlmProvider {
+    return {
+      openSession: async ({ runId, initiativeId, mode, execReadonly }) => {
+        const cfg = this.config
+        const secrets = this.secretsList()
+        const owner = initiativeOwner(initiativeId)
+        const modelChoice = this.resolveRoleModel('researcher', true)
+        const resCwd = join(this.dir, 'design-cwd')
+        mkdirSync(resCwd, { recursive: true, mode: 0o700 })
+        chmodSync(resCwd, 0o700)
+        const assignmentId = `res:${runId}`
+        const transport = await this.ensureMainTransport('design', modelChoice)
+        const allowedTools =
+          mode === 'container' && execReadonly
+            ? roleTools.researcher
+            : roleTools.researcher.filter((t) => t.name !== 'researcher_exec_readonly')
+        let actualModel: string | null = null
+        let lastMessageText = ''
+        const session = await CodexSession.connect({
+          ...transport.descriptor,
+          role: 'researcher',
+          initiativeId,
+          tools: allowedTools,
+          onReplay: (c, a) => this.tools.replay(c, a),
+          onTool: async (c, a) => {
+            const toolStart = Date.now()
+            try {
+              const res = await this.tools.call(c, a)
+              this.traces.recordCompletedSpan({
+                owner,
+                role: 'researcher',
+                component: 'Researcher',
+                kind: 'tool',
+                name: c.tool,
+                initiativeId,
+                assignmentId: c.assignmentId,
+                sessionRef: c.threadId,
+                runRef: c.turnId,
+                provider: cfg.provider,
+                model: actualModel ?? modelChoice ?? null,
+                status: 'completed',
+                startedAt: toolStart,
+                endedAt: Date.now(),
+                request: a,
+                response: res,
+              })
+              return res
+            } catch (e) {
+              return { accepted: false, reason: sanitizeSummary(asError(e), secrets) }
+            }
+          },
+          onEvent: (e) => {
+            if (e.type === 'usage') {
+              this.supervision.recordUsage({
+                role: 'researcher',
+                threadId: e.threadId,
+                turnId: e.turnId,
+                total: e.totalTokens,
+              })
+            }
+          },
+          onActivity: (a) => {
+            if (a.kind === 'message' && a.status === 'completed' && a.detail) {
+              lastMessageText = a.detail
+            }
+          },
+        })
+        const opened = await session.startThread({
+          cwd: resCwd,
+          model: modelChoice,
+          instructions: RESEARCHER_INSTRUCTIONS,
+        })
+        actualModel = opened.model ?? modelChoice ?? null
+        this.activeResearchers.set(assignmentId, {
+          runId,
+          initiativeId,
+          threadId: opened.threadId,
+          execReadonly,
+        })
+        const spanId = `researcher:${runId}`
+        this.traces.startSpan({
+          id: spanId,
+          owner,
+          role: 'researcher',
+          component: 'Researcher',
+          kind: 'turn',
+          name: 'researcher.inspect',
+          initiativeId,
+          assignmentId,
+          sessionRef: opened.threadId,
+          provider: cfg.provider,
+          model: actualModel,
+          requestedModel: modelChoice ?? null,
+          status: 'running',
+          request: { runId, mode },
+        })
+        return {
+          threadId: opened.threadId,
+          model: actualModel,
+          runTurn: async (prompt, attempt, signal) => {
+            lastMessageText = ''
+            const onAbort = () => {
+              void session.interrupt().catch(() => {})
+            }
+            signal.addEventListener('abort', onAbort, { once: true })
+            try {
+              const started = await session.startTurn({
+                assignmentId,
+                text: prompt,
+                inputId: key('research-input', runId, attempt),
+              })
+              const completion = await session.waitForCompletion(started.turnId)
+              return { status: completion.status, rawText: lastMessageText }
+            } finally {
+              signal.removeEventListener('abort', onAbort)
+            }
+          },
+          close: async () => {
+            this.traces.finishSpan(spanId, { status: 'completed', model: actualModel })
+            this.activeResearchers.delete(assignmentId)
+            await session.close().catch(() => {})
+          },
+        }
+      },
+    }
+  }
+  private async handleDesignResearch(
+    ctx: ToolContext,
+    args: { question: string; paths?: string[]; forceHostReadonly?: boolean },
+  ) {
+    const res = await this.researcher.runResearch({
+      initiativeId: ctx.initiativeId!,
+      question: args.question,
+      paths: args.paths,
+      forceHostReadonly: args.forceHostReadonly,
+    })
+    this.recordActivity({
+      owner: initiativeOwner(ctx.initiativeId!),
+      kind: 'tool',
+      status: res.ok ? 'completed' : 'failed',
+      summary: `Repo Researcher (${res.mode}${res.degraded ? ` / degraded: ${res.degradeReason}` : ''}): ${res.status}`,
+      ...(res.error ? { detail: res.error } : {}),
+    })
+    return res
+  }
+  private async handleResearchExecReadonly(
+    ctx: ToolContext,
+    args: { command: string; timeoutMs?: number },
+  ) {
+    const run = this.activeResearchers.get(ctx.assignmentId)
+    if (!run || run.initiativeId !== ctx.initiativeId || run.threadId !== ctx.threadId) {
+      throw Error('Stale or unknown researcher run')
+    }
+    if (!run.execReadonly) {
+      throw Error('researcher_exec_readonly is unavailable in host read-only mode')
+    }
+    return run.execReadonly(args.command, args.timeoutMs)
   }
   private async acquireEvaluatorSlot(): Promise<void> {
     if (this.evaluatorInFlight < MAX_EVALUATOR_CONCURRENCY) {
@@ -1325,6 +2576,21 @@ export class Host {
       const run = this.activeEvaluators.get(c.assignmentId)
       return Boolean(run && run.initiativeId === c.initiativeId && run.threadId === c.threadId)
     }
+    if (c.role === 'researcher') {
+      if (!c.initiativeId || c.ticketId) return false
+      const run = this.activeResearchers.get(c.assignmentId)
+      return Boolean(run && run.initiativeId === c.initiativeId && run.threadId === c.threadId)
+    }
+    if (c.role === 'verifier-test') {
+      if (!c.ticketId || c.initiativeId) return false
+      const run = this.activeVerifierTests.get(c.assignmentId)
+      return Boolean(run && run.ticketId === c.ticketId && run.threadId === c.threadId)
+    }
+    if (c.role === 'verifier-check') {
+      if (c.ticketId) return false
+      const run = this.activeVerifierChecks.get(c.assignmentId)
+      return Boolean(run && run.threadId === c.threadId)
+    }
     if (c.role === 'design') {
       if (!c.initiativeId || c.ticketId) return false
       const owner = initiativeOwner(c.initiativeId)
@@ -1368,6 +2634,56 @@ export class Host {
         status: 'info',
         summary: 'Reaped interrupted background tests from previous host',
       })
+    }
+    // Reap orphan MVP-2 Researcher and Verifier containers & temporary directories on startup.
+    // Run in parallel with a bounded wait so a sluggish Docker daemon never stalls Host IPC startup past launch timeouts.
+    const reapPromise = Promise.allSettled([
+      reapResearchContainers({ stateDir: this.dir, docker: this.dockerBin }),
+      reapVerificationRuntimes({ stateDir: this.dir, docker: this.dockerBin }),
+    ])
+    let reapTimer: NodeJS.Timeout | undefined
+    await Promise.race([
+      reapPromise,
+      new Promise<void>((resolve) => {
+        reapTimer = setTimeout(resolve, 2_500)
+        reapTimer.unref()
+      }),
+    ])
+    if (reapTimer) clearTimeout(reapTimer)
+    // Reconcile any interrupted verification jobs left over from a prior crash (never duplicate runs).
+    const openJobs = this.db
+      .prepare("SELECT runId, ticketId, commit_sha, tree_sha, bundleSha256 FROM host_verifier_jobs WHERE state IN ('queued','running')")
+      .all() as Array<{
+      runId: string
+      ticketId: string
+      commit_sha: string
+      tree_sha: string
+      bundleSha256: string
+    }>
+    for (const job of openJobs) {
+      const existing = this.verifier
+        .listVerifications(job.ticketId)
+        .find(
+          (v) =>
+            v.commit === job.commit_sha.toLowerCase() &&
+            v.tree === job.tree_sha.toLowerCase() &&
+            v.bundleSha256 === job.bundleSha256.toLowerCase() &&
+            (v.stage === 'check' || v.stage === 'protected_diff' || v.stage === 'waived' || v.verdict !== 'pass'),
+        )
+      const nextState = existing ? 'completed' : 'interrupted'
+      this.db
+        .prepare('UPDATE host_verifier_jobs SET state=?, updatedAt=? WHERE runId=?')
+        .run(nextState, Date.now(), job.runId)
+    }
+    // Backfill baseline approved revisions for upgraded v5 executing initiatives.
+    for (const init of this.initiatives.list({ includeArchived: false })) {
+      if (init.stage === 'executing') {
+        try {
+          this.revisions.ensureBaselineRevision(init.id)
+        } catch {
+          /* ignore if no frozen rev-1 snapshot exists */
+        }
+      }
     }
     if (this.remote) {
       try {
@@ -1420,27 +2736,70 @@ export class Host {
       const initById = new Map(allInitiatives.map((i) => [i.id, i]))
       const allLinks = this.initiatives.listAllTicketLinks()
       const allDeliverables = this.initiatives.listAllDeliverables()
-      const deliverableByTicket = new Map<string, { deliverableId: string; behindBase: boolean }>()
+      const deliverableByTicket = new Map<
+        string,
+        {
+          deliverableId: string
+          behindBase: boolean
+          revisionId: string
+          supersededByTicketId: string | null
+        }
+      >()
       for (const d of allDeliverables) {
-        const info = { deliverableId: d.deliverableId, behindBase: d.behindBase }
-        if (d.ticketId) deliverableByTicket.set(d.ticketId, info)
-        if (d.supersededByTicketId) deliverableByTicket.set(d.supersededByTicketId, info)
+        if (d.ticketId) {
+          deliverableByTicket.set(d.ticketId, {
+            deliverableId: d.deliverableId,
+            behindBase: d.behindBase,
+            revisionId: d.revisionId,
+            supersededByTicketId: d.supersededByTicketId,
+          })
+        }
+        if (d.supersededByTicketId && !deliverableByTicket.has(d.supersededByTicketId)) {
+          deliverableByTicket.set(d.supersededByTicketId, {
+            deliverableId: d.deliverableId,
+            behindBase: d.behindBase,
+            revisionId: d.revisionId,
+            supersededByTicketId: null,
+          })
+        }
       }
       const ticketInitiatives = new Map<
         string,
-        { initiativeId: string; slug: string; approvalId: string; deliverableId?: string | null; behindBase?: boolean }
+        {
+          initiativeId: string
+          slug: string
+          approvalId: string
+          deliverableId?: string | null
+          behindBase?: boolean
+          revisionId?: string | null
+          supersededByTicketId?: string | null
+          supersedesTicketId?: string | null
+        }
       >()
+      const ticketVerifications = new Map<string, TicketVerificationSummary | null>()
+      for (const ticket of this.domain.store.tickets.list()) {
+        ticketVerifications.set(ticket.id, this.buildTicketVerificationSummary(ticket.id))
+      }
       const ticketIdsByInit = new Map<string, string[]>()
       for (const link of allLinks) {
         const init = initById.get(link.initiativeId)
         if (init && !ticketInitiatives.has(link.ticketId)) {
           const delInfo = deliverableByTicket.get(link.ticketId)
+          const tk = this.domain.store.tickets.get(link.ticketId)
+          const meta = tk ? this.domain.store.triggers.get(tk.origin.triggerId)?.meta : undefined
+          const supersedesTicketId =
+            typeof meta?.supersededTicketId === 'string' && meta.supersededTicketId
+              ? meta.supersededTicketId
+              : null
           ticketInitiatives.set(link.ticketId, {
             initiativeId: init.id,
             slug: init.slug,
             approvalId: link.approvalId,
             deliverableId: delInfo?.deliverableId ?? null,
             behindBase: delInfo?.behindBase ?? false,
+            revisionId: delInfo?.revisionId ?? (typeof meta?.handoffRevision === 'string' ? meta.handoffRevision : null),
+            supersededByTicketId: delInfo?.supersededByTicketId ?? null,
+            supersedesTicketId,
           })
         }
         const arr = ticketIdsByInit.get(link.initiativeId) ?? []
@@ -1452,7 +2811,10 @@ export class Host {
         .filter((i) => i.stage !== 'archived')
         .map((i) => {
           const docs = this.safeListInitiativeDocs(i.slug, secrets)
-          const rev = this.initiatives.latestDeliverableRevision(i.id)
+          const activeRev = this.revisions.getActiveApprovedRevision(i.id)
+          const draftRev = this.revisions.getActiveDraftRevision(i.id)
+          const integration = this.resolveIntegrationBranch(i.id)
+          const rev = activeRev?.revisionId ?? this.initiatives.latestDeliverableRevision(i.id)
           const dels = this.initiatives.listDeliverables(i.id, { revisionId: rev })
           const pendingGateCount = this.initiatives.countPendingGates(i.id, rev)
           const behindBaseCount = this.initiatives.countBehindBaseDeliverables(i.id, rev)
@@ -1481,6 +2843,12 @@ export class Host {
             blockedDeliverableCount,
             deliverableCounts,
             waiverCount,
+            activeRevisionId: activeRev?.revisionId ?? null,
+            draftRevisionId: draftRev?.revisionId ?? null,
+            draftStage: draftRev?.draftStage ?? null,
+            downstreamFrozen: Boolean(draftRev),
+            integrationBranch: integration.branch,
+            integrationBranchMode: integration.mode,
             ticketIds: ticketIdsByInit.get(i.id) ?? [],
             updatedAt: i.updatedAt,
           }
@@ -1492,14 +2860,16 @@ export class Host {
         deniedTargetsByTicket,
         secrets,
         ticketInitiatives,
+        ticketVerifications,
         activeInitiatives,
         designActive: this.activeDesignCount(),
         evaluatorActive: this.evaluatorInFlight,
-        researcherActive: 0,
-        verifierActive: 0,
+        researcherActive: this.researcher.activeCount(),
+        verifierActive: this.verifier.activeCount(),
         designTokens: this.supervision.usageByRole('design'),
         designModelFallback: this.resolveDesignModel(false) ?? null,
         roleModels: this.allRoleModels(),
+        latencyByRole: this.traces.latencyByRole(),
         sdlcSource: getSdlcSourceSummary(this.config, { vendorRoot: this.vendorRoot, secrets }),
       })
     }
@@ -1591,8 +2961,14 @@ export class Host {
             selected: true,
           }))
         : []
-      const rev = this.initiatives.latestDeliverableRevision(init.id)
-      const deliverables = this.initiatives.listDeliverables(init.id, { revisionId: rev })
+      const revisions = this.revisions.listRevisions(init.id)
+      const activeRevision = this.revisions.getActiveApprovedRevision(init.id) ?? null
+      const draftRevision = this.revisions.getActiveDraftRevision(init.id) ?? null
+      const downstreamFrozen = this.revisions.isDownstreamUnlockFrozen(init.id)
+      const integrationBranch = this.resolveIntegrationBranch(init.id)
+      const rev = activeRevision?.revisionId ?? this.initiatives.latestDeliverableRevision(init.id)
+      const allDeliverables = this.initiatives.listDeliverables(init.id)
+      const deliverables = allDeliverables.filter((d) => d.revisionId === rev)
       const gates = this.initiatives.listGates(init.id, { revisionId: rev })
       const waivers = this.initiatives.listWaivers(init.id)
       const evals = this.initiatives.listEvals(init.id)
@@ -1609,11 +2985,35 @@ export class Host {
           : (this.initiatives.latestEval(init.id, PLAN_BUNDLE_DOC_PATH) ?? null),
       }
       const links = this.initiatives.listTickets(init.id)
-      const delByTicket = new Map<string, { deliverableId: string; behindBase: boolean; status: string }>()
-      for (const d of deliverables) {
-        const info = { deliverableId: d.deliverableId, behindBase: d.behindBase, status: d.status }
-        if (d.ticketId) delByTicket.set(d.ticketId, info)
-        if (d.supersededByTicketId) delByTicket.set(d.supersededByTicketId, info)
+      const delByTicket = new Map<
+        string,
+        {
+          deliverableId: string
+          behindBase: boolean
+          status: string
+          revisionId: string
+          supersededByTicketId: string | null
+        }
+      >()
+      for (const d of allDeliverables) {
+        if (d.ticketId) {
+          delByTicket.set(d.ticketId, {
+            deliverableId: d.deliverableId,
+            behindBase: d.behindBase,
+            status: d.status,
+            revisionId: d.revisionId,
+            supersededByTicketId: d.supersededByTicketId,
+          })
+        }
+        if (d.supersededByTicketId && !delByTicket.has(d.supersededByTicketId)) {
+          delByTicket.set(d.supersededByTicketId, {
+            deliverableId: d.deliverableId,
+            behindBase: d.behindBase,
+            status: d.status,
+            revisionId: d.revisionId,
+            supersededByTicketId: null,
+          })
+        }
       }
       const tickets = links.map((link) => {
         const t = this.domain.store.tickets.get(link.ticketId)
@@ -1627,6 +3027,11 @@ export class Host {
           : (t.ended?.outcome ??
             (pause ? 'paused' : activeTurn ? 'running' : t.undelivered.length ? 'queued' : (reportState ?? 'queued')))
         const delInfo = delByTicket.get(link.ticketId)
+        const meta = t ? this.domain.store.triggers.get(t.origin.triggerId)?.meta : undefined
+        const supersedesTicketId =
+          typeof meta?.supersededTicketId === 'string' && meta.supersededTicketId
+            ? meta.supersededTicketId
+            : null
         return {
           ticketId: link.ticketId,
           taskTitle: link.taskTitle,
@@ -1638,6 +3043,10 @@ export class Host {
           mandate: t?.mandate ?? null,
           deliverableId: delInfo?.deliverableId ?? null,
           behindBase: delInfo?.behindBase ?? false,
+          revisionId: delInfo?.revisionId ?? (typeof meta?.handoffRevision === 'string' ? meta.handoffRevision : null),
+          supersededByTicketId: delInfo?.supersededByTicketId ?? null,
+          supersedesTicketId,
+          verification: this.buildTicketVerificationSummary(link.ticketId),
         }
       })
       const turns = this.initiatives.listTurns(init.id).map((turn) => ({
@@ -1664,6 +3073,11 @@ export class Host {
           updatedAt: init.updatedAt,
           archivedAt: init.archivedAt,
         },
+        revisions,
+        activeRevision,
+        draftRevision,
+        downstreamFrozen,
+        integrationBranch,
         docs,
         docTree: buildDocTree(docs),
         approvals: this.initiatives.listApprovals(init.id),
@@ -1671,6 +3085,7 @@ export class Host {
         evals,
         latestEvals,
         deliverables,
+        allDeliverables,
         gates,
         reports,
         pendingGateCount: gates.filter((g) => g.status === 'pending').length,
@@ -1973,6 +3388,531 @@ export class Host {
         revisionId: typeof b.revisionId === 'string' ? b.revisionId : undefined,
       })
     }
+    if (action === 'initiative-revision-create') {
+      if (b.repo !== undefined && b.repo !== this.config.repository) throw Error('Repository mismatch')
+      const id = typeof b.id === 'string' ? b.id.trim() : ''
+      const ref = typeof b.initiative === 'string' ? b.initiative.trim() : ''
+      if (!id || !ref) throw Error('Expected id and initiative')
+      const init = this.initiatives.getByIdOrSlug(ref)
+      if (!init) throw Error('INITIATIVE_NOT_FOUND: Unknown initiative')
+      this.revisions.ensureBaselineRevision(init.id)
+      const draftStage =
+        typeof b.draftStage === 'string' && b.draftStage.trim()
+          ? (b.draftStage.trim() as RevisionDraftStage)
+          : undefined
+      const actor = typeof b.actor === 'string' && b.actor.trim() ? b.actor.trim() : this.config.actor
+      const reason = typeof b.reason === 'string' ? b.reason : null
+      const baseCommit = typeof b.baseCommit === 'string' ? b.baseCommit : null
+      const res = this.revisions.createRevision({
+        initiativeId: init.id,
+        draftStage,
+        reason,
+        actor,
+        baseCommit,
+        idempotencyKey: id,
+      })
+      this.recordActivity({
+        owner: initiativeOwner(init.id),
+        kind: 'lifecycle',
+        status: 'info',
+        summary: `Opened draft revision ${res.revision.revisionId} (froze ${res.frozenRevision.revisionId} pending downstream unlocks)`,
+      })
+      return {
+        ok: true,
+        id,
+        initiativeId: init.id,
+        slug: init.slug,
+        stage: init.stage,
+        revision: res.revision,
+        frozenRevision: res.frozenRevision,
+        downstreamFrozen: true,
+      }
+    }
+    if (action === 'initiative-revision-cancel') {
+      if (b.repo !== undefined && b.repo !== this.config.repository) throw Error('Repository mismatch')
+      const id = typeof b.id === 'string' ? b.id.trim() : ''
+      const ref = typeof b.initiative === 'string' ? b.initiative.trim() : ''
+      if (!id || !ref) throw Error('Expected id and initiative')
+      const init = this.initiatives.getByIdOrSlug(ref)
+      if (!init) throw Error('INITIATIVE_NOT_FOUND: Unknown initiative')
+      const actor = typeof b.actor === 'string' && b.actor.trim() ? b.actor.trim() : this.config.actor
+      const res = this.revisions.cancelRevision({
+        id,
+        initiativeId: init.id,
+        revisionId: typeof b.revisionId === 'string' ? b.revisionId : undefined,
+        reason: typeof b.reason === 'string' ? b.reason : null,
+        actor,
+        idempotencyKey: id,
+      })
+      const prog = this.deliverables.reconcileInitiative(init.id)
+      this.recordActivity({
+        owner: initiativeOwner(init.id),
+        kind: 'lifecycle',
+        status: 'completed',
+        summary: `Cancelled draft revision ${res.cancelledRevision.revisionId}; atomically restored ${res.restoredFiles.length} doc(s) from ${res.restoredRevision.revisionId} and unfroze downstream unlocks`,
+      })
+      return {
+        ok: true,
+        id,
+        initiativeId: init.id,
+        slug: init.slug,
+        cancelledRevision: res.cancelledRevision,
+        restoredRevision: res.restoredRevision,
+        restoredFiles: res.restoredFiles,
+        removedFiles: res.removedFiles,
+        downstreamFrozen: false,
+        unlockedDeliverables: prog.unlockedDeliverables,
+        blockedDeliverables: prog.blockedDeliverables,
+      }
+    }
+    if (action === 'initiative-ticket-supersede') {
+      if (b.repo !== undefined && b.repo !== this.config.repository) throw Error('Repository mismatch')
+      const id = typeof b.id === 'string' ? b.id.trim() : ''
+      const ref = typeof b.initiative === 'string' ? b.initiative.trim() : ''
+      const oldTicketId = typeof b.ticketId === 'string' ? b.ticketId.trim() : ''
+      const reason = typeof b.reason === 'string' ? b.reason.trim() : ''
+      if (!id || !ref || !oldTicketId || !reason) {
+        throw Error('INVALID_ARGUMENT: Expected id, initiative, ticketId, and non-empty reason')
+      }
+      const init = this.initiatives.getByIdOrSlug(ref)
+      if (!init) throw Error('INITIATIVE_NOT_FOUND: Unknown initiative')
+      this.revisions.ensureBaselineRevision(init.id)
+      const actor = typeof b.actor === 'string' && b.actor.trim() ? b.actor.trim() : this.config.actor
+      const includePriorPatch = b.includePriorPatch !== false
+      const priorWorkspace = this.resolveTicketWorkspace(oldTicketId) ?? null
+      const targetRevisionId =
+        typeof b.targetRevisionId === 'string' && b.targetRevisionId.trim()
+          ? b.targetRevisionId.trim()
+          : undefined
+      let replacementPriorPatchRel: string | null = null
+      const result = await this.revisions.supersedeTicket({
+        id,
+        initiativeId: init.id,
+        oldTicketId,
+        reason,
+        actor,
+        targetRevisionId,
+        includePriorPatch,
+        priorWorkspace,
+        stopTicket: async (tid, stopReason) => {
+          const tk = this.domain.store.tickets.get(tid)
+          if (tk && !tk.ended) {
+            this.domain.engine.stopTicket(tid, stopReason)
+          }
+          await this.interrupt(tid).catch(() => {})
+          await this.drop(tid).catch(() => {})
+        },
+        spawnReplacement: async ({ oldDeliverable, targetRevision, priorPatchDiff }) => {
+          let replacementNode = null
+          if (targetRevision.snapshotDir && oldDeliverable) {
+            const parsed = validatePlanGraphFromDir(targetRevision.snapshotDir, {
+              verifierTestPaths: resolveVerifierTestPaths(this.config),
+            })
+            if (parsed.ok) {
+              replacementNode = parsed.graph.deliverablesById[oldDeliverable.deliverableId] ?? null
+            }
+          }
+          const spawned = this.deliverables.spawnReplacementTicket({
+            init,
+            supersedeId: id,
+            oldTicketId,
+            oldDeliverable,
+            targetRevisionId: targetRevision.revisionId,
+            targetPlanBundleSha256:
+              targetRevision.planBundleSha256 ??
+              oldDeliverable?.planBundleSha256 ??
+              '',
+            replacementNode,
+            priorPatchDiff,
+            reason,
+          })
+          replacementPriorPatchRel = spawned.priorAttemptPatch
+          return { ticketId: spawned.ticketId, deliverableId: spawned.deliverableId }
+        },
+      })
+      this.recordActivity({
+        owner: initiativeOwner(init.id),
+        kind: 'lifecycle',
+        status: 'completed',
+        summary: `Explicitly superseded ticket ${result.oldTicketId} with ${result.newTicketId} under ${result.targetRevisionId} (remote PR untouched)`,
+        detail: reason,
+      })
+      return {
+        ...result,
+        handoffPriorPatch: replacementPriorPatchRel ?? (result.priorPatchPath ? 'prior-attempt/patch.diff' : null),
+      }
+    }
+    if (action === 'initiative-integration-branch') {
+      if (b.repo !== undefined && b.repo !== this.config.repository) throw Error('Repository mismatch')
+      const id = typeof b.id === 'string' ? b.id.trim() : ''
+      const ref = typeof b.initiative === 'string' ? b.initiative.trim() : ''
+      const modeAction = typeof b.action === 'string' ? b.action.trim() : ''
+      if (!id || !ref || !['create', 'attach', 'disable'].includes(modeAction)) {
+        throw Error('INVALID_ARGUMENT: Expected id, initiative, and action (create | attach | disable)')
+      }
+      const init = this.initiatives.getByIdOrSlug(ref)
+      if (!init) throw Error('INITIATIVE_NOT_FOUND: Unknown initiative')
+      if (init.stage === 'archived') {
+        throw Error('INITIATIVE_ARCHIVED: Cannot configure integration branch on an archived initiative')
+      }
+      const branch =
+        modeAction === 'disable'
+          ? null
+          : typeof b.branch === 'string' && b.branch.trim()
+            ? b.branch.trim()
+            : modeAction === 'create'
+              ? `initiative/${init.slug}`
+              : ''
+      const confirmRaw =
+        b.confirm && typeof b.confirm === 'object' && !Array.isArray(b.confirm)
+          ? (b.confirm as Record<string, unknown>)
+          : null
+      const baseCommitArg =
+        typeof b.baseCommit === 'string' && b.baseCommit.trim() ? b.baseCommit.trim().toLowerCase() : null
+      const payloadHash = createHash('sha256')
+        .update(
+          JSON.stringify({
+            initiativeId: init.id,
+            action: modeAction,
+            branch,
+            baseCommit: baseCommitArg,
+            confirm: confirmRaw
+              ? {
+                  repository: confirmRaw.repository ?? null,
+                  account: confirmRaw.account ?? null,
+                  branch: confirmRaw.branch ?? null,
+                }
+              : null,
+          }),
+        )
+        .digest('hex')
+      const existingReceipt = this.initiatives.getActionReceipt('integration-branch', init.id, id)
+      if (existingReceipt) {
+        if (existingReceipt.initiativeId !== init.id || existingReceipt.payloadHash !== payloadHash) {
+          throw Error(`${IDEMPOTENCY_CONFLICT}: initiative-integration-branch id reused with different payload`)
+        }
+        return existingReceipt.receipt
+      }
+
+      if (modeAction === 'disable') {
+        const hasSpawned = this.initiatives.listDeliverables(init.id, { status: 'spawned' }).length > 0
+        if (hasSpawned) {
+          throw Error('REVISION_PRECONDITION_FAILED: Cannot disable integration branch while child deliverables are spawned')
+        }
+        this.persistIntegrationBranchSetting(init.id, { branch: null, mode: 'none', createdByHost: false })
+        try {
+          if (
+            this.revisions.getActiveApprovedRevision(init.id) ||
+            this.revisions.getActiveDraftRevision(init.id)
+          ) {
+            this.revisions.setIntegrationBranch({
+              initiativeId: init.id,
+              branch: null,
+              mode: 'none',
+              createdByHost: false,
+            })
+          }
+        } catch {
+          /* no revision row yet */
+        }
+        const receipt = {
+          ok: true,
+          id,
+          initiativeId: init.id,
+          slug: init.slug,
+          action: 'disable' as const,
+          integrationBranch: null,
+          mode: 'none' as IntegrationBranchMode,
+          createdByHost: false,
+          baseCommit: null,
+          ref: null,
+          repository: this.config.repository,
+          account: this.config.github?.account ?? null,
+        }
+        this.initiatives.saveActionReceipt('integration-branch', init.id, id, payloadHash, receipt)
+        return receipt
+      }
+
+      // Validate branch name BEFORE any remote or confirmation logic.
+      const validBranch = assertValidBranchName(branch ?? '')
+
+      if (modeAction === 'create') {
+        // BR-008 / SEC-005 / AC-011: ZERO remote writes without active grant + dedicated account + exact confirmation!
+        if (this.setting('allow-write') !== 'yes') {
+          throw Error('GRANT_REQUIRED: Remote write grant is required before creating an integration branch')
+        }
+        if (!this.remote || !this.config.github || typeof this.remote.createBranch !== 'function') {
+          throw Error('GITHUB_NOT_CONFIGURED: Configure a dedicated GitHub repository binding before creating an integration branch')
+        }
+        if (
+          !confirmRaw ||
+          confirmRaw.repository !== this.config.repository ||
+          confirmRaw.account !== this.config.github.account ||
+          confirmRaw.branch !== validBranch
+        ) {
+          throw Error(
+            'CONFIRMATION_REQUIRED: Explicit human confirmation matching { repository, account, branch } is required before creating a remote integration branch',
+          )
+        }
+        await this.remote.verify()
+        const defaultBranch =
+          this.config.prepare?.kind === 'git' && this.config.prepare.baseBranch
+            ? this.config.prepare.baseBranch
+            : 'main'
+        let resolvedCommit = baseCommitArg
+          ? assertValidCommitSha(baseCommitArg)
+          : (await this.remote.head(defaultBranch)) ?? plannedBaseCommit(this.config.repoDir, this.secretsList())
+        if (!resolvedCommit) {
+          throw Error('INVALID_BASE_COMMIT: Could not resolve a 40-character base commit SHA for integration branch creation')
+        }
+        resolvedCommit = assertValidCommitSha(resolvedCommit)
+        const created = await this.remote.createBranch(validBranch, resolvedCommit)
+        this.persistIntegrationBranchSetting(init.id, {
+          branch: created.branch,
+          mode: 'created',
+          createdByHost: true,
+        })
+        const activeRevForBranch = this.revisions.getActiveApprovedRevision(init.id)
+        const draftRevForBranch = this.revisions.getActiveDraftRevision(init.id)
+        if (activeRevForBranch) {
+          this.revisions.setIntegrationBranch({
+            initiativeId: init.id,
+            revisionId: activeRevForBranch.revisionId,
+            branch: created.branch,
+            mode: 'created',
+            createdByHost: true,
+          })
+        }
+        if (draftRevForBranch) {
+          this.revisions.setIntegrationBranch({
+            initiativeId: init.id,
+            revisionId: draftRevForBranch.revisionId,
+            branch: created.branch,
+            mode: 'created',
+            createdByHost: true,
+          })
+        }
+        const receipt = {
+          ok: true,
+          id,
+          initiativeId: init.id,
+          slug: init.slug,
+          action: 'create' as const,
+          integrationBranch: created.branch,
+          mode: 'created' as IntegrationBranchMode,
+          createdByHost: true,
+          baseCommit: created.commit,
+          ref: created.ref,
+          repository: this.config.repository,
+          account: this.config.github.account,
+        }
+        this.initiatives.saveActionReceipt('integration-branch', init.id, id, payloadHash, receipt)
+        this.recordActivity({
+          owner: initiativeOwner(init.id),
+          kind: 'lifecycle',
+          status: 'completed',
+          summary: `Created remote integration branch ${created.branch} at ${created.commit.slice(0, 12)} via ${this.config.github.account}`,
+        })
+        return receipt
+      }
+
+      // action === 'attach' (bind pre-existing remote branch; ZERO remote writes!)
+      if (
+        !confirmRaw ||
+        confirmRaw.repository !== this.config.repository ||
+        confirmRaw.branch !== validBranch ||
+        (this.config.github && confirmRaw.account !== this.config.github.account)
+      ) {
+        throw Error(
+          'CONFIRMATION_REQUIRED: Explicit human confirmation matching { repository, account, branch } is required to bind an integration branch',
+        )
+      }
+      let headCommit: string | null = null
+      if (this.remote) {
+        headCommit = await this.remote.head(validBranch)
+        if (!headCommit) {
+          throw Error(`BRANCH_NOT_FOUND: Remote branch ${validBranch} does not exist`)
+        }
+      }
+      this.persistIntegrationBranchSetting(init.id, {
+        branch: validBranch,
+        mode: 'attached',
+        createdByHost: false,
+      })
+      const activeRevForAttach = this.revisions.getActiveApprovedRevision(init.id)
+      const draftRevForAttach = this.revisions.getActiveDraftRevision(init.id)
+      if (activeRevForAttach) {
+        this.revisions.setIntegrationBranch({
+          initiativeId: init.id,
+          revisionId: activeRevForAttach.revisionId,
+          branch: validBranch,
+          mode: 'attached',
+          createdByHost: false,
+        })
+      }
+      if (draftRevForAttach) {
+        this.revisions.setIntegrationBranch({
+          initiativeId: init.id,
+          revisionId: draftRevForAttach.revisionId,
+          branch: validBranch,
+          mode: 'attached',
+          createdByHost: false,
+        })
+      }
+      const receipt = {
+        ok: true,
+        id,
+        initiativeId: init.id,
+        slug: init.slug,
+        action: 'attach' as const,
+        integrationBranch: validBranch,
+        mode: 'attached' as IntegrationBranchMode,
+        createdByHost: false,
+        baseCommit: headCommit,
+        ref: `refs/heads/${validBranch}`,
+        repository: this.config.repository,
+        account: this.config.github?.account ?? null,
+      }
+      this.initiatives.saveActionReceipt('integration-branch', init.id, id, payloadHash, receipt)
+      this.recordActivity({
+        owner: initiativeOwner(init.id),
+        kind: 'lifecycle',
+        status: 'completed',
+        summary: `Bound pre-existing remote integration branch ${validBranch}`,
+      })
+      return receipt
+    }
+    if (action === 'ticket-verify') {
+      if (b.repo !== undefined && b.repo !== this.config.repository) throw Error('Repository mismatch')
+      const ticketId = typeof b.ticket === 'string' ? b.ticket.trim() : ''
+      if (!ticketId) throw Error('TICKET_NOT_FOUND: Ticket identifier is required')
+      const ticket = this.domain.store.tickets.get(ticketId)
+      if (!ticket) throw Error('TICKET_NOT_FOUND: Unknown Ticket')
+      const verifyAction = typeof b.action === 'string' && b.action.trim() ? b.action.trim() : 'status'
+      if (!['status', 'run', 'waive'].includes(verifyAction)) {
+        throw Error('INVALID_ARGUMENT: ticket-verify action must be status, run, or waive')
+      }
+      const vctx = this.resolveDerivedTicketVerificationContext(ticketId)
+      if (verifyAction === 'status') {
+        const records = this.verifier.listVerifications(ticketId)
+        const latest = records[0] ?? null
+        const activeJob =
+          (this.db
+            .prepare(
+              "SELECT runId, commit_sha AS commitSha, tree_sha AS treeSha, bundleSha256, state, createdAt, updatedAt FROM host_verifier_jobs WHERE ticketId=? AND state IN ('queued','running') ORDER BY createdAt DESC LIMIT 1",
+            )
+            .get(ticketId) as Record<string, unknown> | undefined) ?? null
+        let gate: ReturnType<VerifierOrchestrator['hasValidVerificationOrWaiver']> | null = null
+        if (vctx?.workspace && vctx.bundleSha256) {
+          try {
+            const snap = await inspectCleanWorktree(vctx.workspace.directory, {
+              ticketId,
+              gitDir: vctx.workspace.gitDir,
+              gitPath: this.gitPath,
+              secrets: this.secretsList(),
+            })
+            gate = this.verifier.hasValidVerificationOrWaiver(ticketId, snap.commit, snap.tree, vctx.bundleSha256)
+          } catch {
+            gate = { allowed: false, reason: 'VERIFICATION_REQUIRED', verification: null, waiverId: null }
+          }
+        }
+        return {
+          ok: true,
+          ticketId,
+          initiativeId: vctx?.initiativeId ?? null,
+          deliverableId: vctx?.deliverableId ?? null,
+          revisionId: vctx?.revisionId ?? null,
+          reworkRounds: this.verifier.countReworkRounds(ticketId),
+          maxReworkRounds: MAX_VERIFIER_REWORK_ROUNDS,
+          activeJob,
+          latest,
+          records,
+          gate,
+          verifierActive: this.verifier.activeCount(),
+          verifierQueued: this.verifier.queuedCount(),
+        }
+      }
+      const id = typeof b.id === 'string' ? b.id.trim() : ''
+      if (!id) throw Error('INVALID_ARGUMENT: ticket-verify run/waive requires a stable idempotency key id')
+      if (verifyAction === 'run') {
+        const queued = await this.enqueueTicketVerification(ticketId, {
+          idempotencyKey: id,
+          wait: b.wait === true,
+          summary: typeof b.summary === 'string' ? b.summary : undefined,
+        })
+        return { ...queued, id }
+      }
+      // action === 'waive'
+      const reason = typeof b.reason === 'string' ? b.reason.trim() : ''
+      if (!reason) throw Error('INVALID_ARGUMENT: ticket-verify waive requires a non-empty human reason')
+      const actor = typeof b.actor === 'string' && b.actor.trim() ? b.actor.trim() : this.config.actor
+      let commit = typeof b.commit === 'string' && b.commit.trim() ? b.commit.trim().toLowerCase() : ''
+      let tree = typeof b.tree === 'string' && b.tree.trim() ? b.tree.trim().toLowerCase() : ''
+      if ((!commit || !tree) && vctx?.workspace) {
+        const snap = await inspectCleanWorktree(vctx.workspace.directory, {
+          ticketId,
+          gitDir: vctx.workspace.gitDir,
+          gitPath: this.gitPath,
+          secrets: this.secretsList(),
+        })
+        if (!commit) commit = snap.commit
+        if (!tree) tree = snap.tree
+      }
+      const bundleSha256 =
+        typeof b.bundleSha256 === 'string' && b.bundleSha256.trim()
+          ? b.bundleSha256.trim().toLowerCase()
+          : (vctx?.bundleSha256 ?? '')
+      if (!commit || !tree || !bundleSha256) {
+        throw Error('INVALID_ARGUMENT: Cannot waive verification without resolved commit, tree, and bundleSha256')
+      }
+      const waiverId =
+        typeof b.waiverId === 'string' && b.waiverId.trim()
+          ? b.waiverId.trim()
+          : `W-VER-${createHash('sha256').update(`${ticketId}:${id}`).digest('hex').slice(0, 10)}`
+      const record = this.verifier.recordWaiver({
+        ticketId,
+        initiativeId: vctx?.initiativeId ?? null,
+        deliverableId: vctx?.deliverableId ?? null,
+        revisionId: vctx?.revisionId ?? null,
+        commit,
+        tree,
+        bundleSha256,
+        waiverId,
+        reason,
+        waivedBy: actor,
+        idempotencyKey: id,
+      })
+      if (vctx?.initiativeId) {
+        try {
+          this.initiatives.recordWaiver({
+            id: record.waiverId!,
+            initiativeId: vctx.initiativeId,
+            kind: 'verifier',
+            target: `${ticketId}:${commit.slice(0, 12)}`,
+            targetSha256: bundleSha256,
+            reason: redact(reason, this.secretsList()),
+            waivedBy: actor,
+            idempotencyKey: `ticket-verify-waive:${id}`,
+          })
+        } catch {
+          /* idempotent replay if already recorded */
+        }
+      }
+      this.recordActivity({
+        owner: ticketId,
+        kind: 'lifecycle',
+        status: 'info',
+        summary: `Recorded human verification waiver (${record.waiverId}) by ${actor} for commit ${commit.slice(0, 12)}`,
+        detail: reason,
+      })
+      return {
+        ok: true,
+        id,
+        ticketId,
+        waiverId: record.waiverId,
+        verification: record,
+      }
+    }
     if (action === 'initiative-approve') {
       if (b.repo !== undefined && b.repo !== this.config.repository) throw Error('Repository mismatch')
       const ref = typeof b.initiative === 'string' ? b.initiative.trim() : ''
@@ -2025,55 +3965,139 @@ export class Host {
           planDoc.content,
         )
         const graph = redactPlanGraph(gateCheck.planGraph!, secrets)
-        return this.domain.store.atomic(() => {
-          const freshInit = this.initiatives.get(init.id)!
-          if (freshInit.stage === 'archived') {
-            throw Error('INITIATIVE_ARCHIVED: Cannot approve documents of an archived initiative')
+        const activeDraft = this.revisions.getActiveDraftRevision(init.id)
+
+        // When an active draft revision (rev-2+) exists during execution, approving `__plan_bundle__`
+        // freezes the new immutable revision snapshot, supersedes the previous revision, rearranges
+        // ONLY unspawned deliverables, and keeps all running/paused tickets 100% immutable (FR-012, BR-005).
+        let frozenDraft: ReturnType<typeof freezeHandoffSnapshot> | null = null
+        if (activeDraft) {
+          const chain = readApprovalChain(this.config.repoDir, this.initiatives, init, secrets)
+          const { waivedDocs } = this.deliverables.verifySpawnChain(init, chain)
+          const headCommit = plannedBaseCommit(this.config.repoDir, secrets)
+          const plannedCommit = extractPlanBaseRevision(planDoc.content) ?? headCommit
+          const approvalPlaceholderId = randomUUID()
+          const syntheticChain = {
+            ...chain,
+            plan: {
+              ...chain.plan,
+              status: 'valid' as const,
+              sha256: bundle.bundleSha256,
+            },
+            chainValid:
+              chain.intent.status !== 'stale' &&
+              chain.spec.status !== 'stale' &&
+              (!chain.intent.present || chain.intent.status === 'valid' || waivedDocs.includes('intent.md')) &&
+              (!chain.spec.present || chain.spec.status === 'valid' || waivedDocs.includes('spec.md')),
+            staleDocs: chain.staleDocs.filter((d) => d !== PLAN_BUNDLE_DOC_PATH),
+            unapprovedDocs: chain.unapprovedDocs.filter((d) => d !== PLAN_BUNDLE_DOC_PATH),
           }
-          const approval = this.initiatives.recordApproval({
-            initiativeId: freshInit.id,
-            docPath: PLAN_BUNDLE_DOC_PATH,
-            sha256: bundle.bundleSha256,
-            approver,
+          frozenDraft = freezeHandoffSnapshot({
+            stateDir: this.dir,
+            repoDir: this.config.repoDir,
+            initiativeId: init.id,
+            slug: init.slug,
+            revisionId: activeDraft.revisionId,
+            chain: syntheticChain,
+            waivedDocs,
+            planApprovalId: approvalPlaceholderId,
+            spawnId: `revision-approve:${activeDraft.revisionId}:${bundle.bundleSha256.slice(0, 12)}`,
+            confirmedTasks: gateCheck.planGraph!.deliverables.map((d) => ({
+              title: `${d.id}: ${d.summary}`,
+              scope: d.summary,
+              deliverableId: d.id,
+              taskIds: d.taskIds,
+            })),
+            plannedBaseCommit: plannedCommit,
+            actualBaseCommit: headCommit,
+            expectedWriteSet: Array.from(new Set(gateCheck.planGraph!.deliverables.flatMap((d) => d.expectedWriteSet))),
+            protectedFiles: Array.from(new Set(gateCheck.planGraph!.deliverables.flatMap((d) => d.protectedFiles))),
+            allowedTestPaths: Array.from(new Set(gateCheck.planGraph!.deliverables.flatMap((d) => d.allowedTestPaths))),
+            verifyCommands: Array.from(new Set(gateCheck.planGraph!.deliverables.flatMap((d) => d.verifyCommands))),
+            waivers: this.initiatives.listWaivers(init.id).map(toHandoffWaiverReceipt),
+            evalReceipts: this.initiatives.listEvals(init.id).map(toHandoffEvalReceipt),
+            secrets,
           })
-          let stage = freshInit.stage
-          if (['discovery', 'intent', 'spec', 'plan'].includes(freshInit.stage)) {
-            stage = this.initiatives.updateStage(freshInit.id, 'awaiting_approval').stage
-          }
-          const proposedTickets = graph.deliverables.map((d) => ({
-            tempId: d.id,
-            deliverableId: d.id,
-            title: `${d.id}: ${d.summary}`,
-            scope: d.summary,
-            tasks: d.taskIds,
-            dependsOn: d.dependsOn,
-            gateAfter: d.gateAfter,
-            expectedWriteSet: d.expectedWriteSet,
-            protectedFiles: d.protectedFiles,
-            allowedTestPaths: d.allowedTestPaths,
-            verifyCommands: d.verifyCommands,
-            selected: true,
-          }))
-          this.recordActivity({
-            owner: initiativeOwner(freshInit.id),
-            kind: 'lifecycle',
-            status: 'completed',
-            summary: `Approved ${PLAN_BUNDLE_DOC_PATH} (${bundle.bundleSha256.slice(0, 12)}, ${bundle.entries.length} doc(s), ${graph.deliverables.length} deliverable(s))`,
+        }
+
+        try {
+          const response = this.domain.store.atomic(() => {
+            const freshInit = this.initiatives.get(init.id)!
+            if (freshInit.stage === 'archived') {
+              throw Error('INITIATIVE_ARCHIVED: Cannot approve documents of an archived initiative')
+            }
+            const approval = this.initiatives.recordApproval({
+              ...(frozenDraft ? { id: frozenDraft.manifest.approvalId } : {}),
+              initiativeId: freshInit.id,
+              docPath: PLAN_BUNDLE_DOC_PATH,
+              sha256: bundle.bundleSha256,
+              approver,
+            })
+            let stage = freshInit.stage
+            let revisionApproval: ReturnType<RevisionManager['approveRevision']> | null = null
+            if (activeDraft && frozenDraft) {
+              revisionApproval = this.revisions.approveRevision({
+                initiativeId: freshInit.id,
+                revisionId: activeDraft.revisionId,
+                snapshotDir: frozenDraft.dir,
+                planBundleSha256: bundle.bundleSha256,
+                baseCommit: frozenDraft.manifest.actualBaseCommit,
+                actor: approver,
+                planGraph: gateCheck.planGraph!,
+              })
+            } else if (['discovery', 'intent', 'spec', 'plan'].includes(freshInit.stage)) {
+              stage = this.initiatives.updateStage(freshInit.id, 'awaiting_approval').stage
+            }
+            const proposedTickets = graph.deliverables.map((d) => ({
+              tempId: d.id,
+              deliverableId: d.id,
+              title: `${d.id}: ${d.summary}`,
+              scope: d.summary,
+              tasks: d.taskIds,
+              dependsOn: d.dependsOn,
+              gateAfter: d.gateAfter,
+              expectedWriteSet: d.expectedWriteSet,
+              protectedFiles: d.protectedFiles,
+              allowedTestPaths: d.allowedTestPaths,
+              verifyCommands: d.verifyCommands,
+              selected: true,
+            }))
+            this.recordActivity({
+              owner: initiativeOwner(freshInit.id),
+              kind: 'lifecycle',
+              status: 'completed',
+              summary: revisionApproval
+                ? `Approved revision ${revisionApproval.approvedRevision.revisionId} (${bundle.bundleSha256.slice(0, 12)}, rearranged ${revisionApproval.rearrangedDeliverables.length} unspawned deliverable(s), kept ${revisionApproval.immutableRunningDeliverables.length} running ticket(s) immutable)`
+                : `Approved ${PLAN_BUNDLE_DOC_PATH} (${bundle.bundleSha256.slice(0, 12)}, ${bundle.entries.length} doc(s), ${graph.deliverables.length} deliverable(s))`,
+            })
+            return {
+              ok: true,
+              initiativeId: freshInit.id,
+              slug: freshInit.slug,
+              stage,
+              approval,
+              planBundleSha256: bundle.bundleSha256,
+              proposedDeliverables: graph.deliverables,
+              proposedGates: graph.gates,
+              proposedTickets,
+              evalId: gateCheck.evalRecord?.id ?? null,
+              evalWaiverId: gateCheck.evalWaiver?.id ?? null,
+              ...(revisionApproval ? { revisionApproval } : {}),
+            }
           })
-          return {
-            ok: true,
-            initiativeId: freshInit.id,
-            slug: freshInit.slug,
-            stage,
-            approval,
-            planBundleSha256: bundle.bundleSha256,
-            proposedDeliverables: graph.deliverables,
-            proposedGates: graph.gates,
-            proposedTickets,
-            evalId: gateCheck.evalRecord?.id ?? null,
-            evalWaiverId: gateCheck.evalWaiver?.id ?? null,
+          if (activeDraft && response.revisionApproval) {
+            const prog = this.deliverables.reconcileInitiative(init.id)
+            return {
+              ...response,
+              unlockedDeliverables: prog.unlockedDeliverables,
+              blockedDeliverables: prog.blockedDeliverables,
+            }
           }
-        })
+          return response
+        } catch (err) {
+          if (frozenDraft) discardUnreferencedHandoff(frozenDraft)
+          throw err
+        }
       }
 
       const doc = readInitiativeDoc(this.config.repoDir, init.slug, docPath, {
@@ -2358,6 +4382,20 @@ export class Host {
             : null
         const deliverable = this.initiatives.getDeliverableByAnyTicket(t.id)
         const executionReport = this.initiatives.latestReportByTicket(t.id) ?? null
+        const verifications = this.verifier.listVerifications(t.id)
+        const verification = this.buildTicketVerificationSummary(t.id)
+        const supersedesTicketId =
+          typeof triggerMeta?.supersededTicketId === 'string' && triggerMeta.supersededTicketId
+            ? triggerMeta.supersededTicketId
+            : null
+        const integration =
+          typeof triggerMeta?.sourceBranch === 'string' || typeof triggerMeta?.baseBranch === 'string'
+            ? {
+                sourceBranch: typeof triggerMeta?.sourceBranch === 'string' ? triggerMeta.sourceBranch : null,
+                baseBranch: typeof triggerMeta?.baseBranch === 'string' ? triggerMeta.baseBranch : null,
+                role: typeof triggerMeta?.integrationRole === 'string' ? triggerMeta.integrationRole : null,
+              }
+            : null
         return {
           id: t.id,
           mandate: t.mandate,
@@ -2371,9 +4409,15 @@ export class Host {
                 status: deliverable.status,
                 behindBase: deliverable.behindBase,
                 blockedReason: deliverable.blockedReason,
+                supersededByTicketId: deliverable.supersededByTicketId,
                 executionReport,
               }
             : null,
+          supersedesTicketId,
+          integration,
+          verification,
+          verifications,
+          reworkRounds: this.verifier.countReworkRounds(t.id),
           history: this.db
             .prepare(
               "SELECT entity,value FROM domain_history WHERE entity_id=? AND entity IN ('report','attention') ORDER BY seq",
@@ -2396,7 +4440,12 @@ export class Host {
         const approvals = this.initiatives.listApprovals(init.id)
         const waivers = this.initiatives.listWaivers(init.id)
         const evals = this.initiatives.listEvals(init.id)
-        const rev = this.initiatives.latestDeliverableRevision(init.id)
+        const revisions = this.revisions.listRevisions(init.id)
+        const activeRevision = this.revisions.getActiveApprovedRevision(init.id) ?? null
+        const draftRevision = this.revisions.getActiveDraftRevision(init.id) ?? null
+        const downstreamFrozen = this.revisions.isDownstreamUnlockFrozen(init.id)
+        const integrationBranch = this.resolveIntegrationBranch(init.id)
+        const rev = activeRevision?.revisionId ?? this.initiatives.latestDeliverableRevision(init.id)
         const deliverables = this.initiatives.listDeliverables(init.id, { revisionId: rev })
         const gates = this.initiatives.listGates(init.id, { revisionId: rev })
         const reports = this.initiatives.listReports(init.id)
@@ -2422,6 +4471,19 @@ export class Host {
           }),
           models: this.allRoleModels(),
           usageByRole: this.supervision.usageByRoles(),
+          latencyByRole: this.traces.latencyByRole(),
+          slots: {
+            worker: { occupied: this.supervision.occupied(), limit: 4, standardLimit: 3 },
+            design: { active: this.activeDesignCount(), limit: 2 },
+            evaluator: { active: this.evaluatorInFlight, limit: MAX_EVALUATOR_CONCURRENCY },
+            researcher: { active: this.researcher.activeCount(), limit: 2 },
+            verifier: { active: this.verifier.activeCount(), limit: 1 },
+          },
+          revisions,
+          activeRevision,
+          draftRevision,
+          downstreamFrozen,
+          integrationBranch,
           approvals,
           waivers,
           evals,
@@ -2877,11 +4939,30 @@ export class Host {
             }
           : {}
         const handoff = this.ticketHandoff(owner)
+        const originTrigger = this.domain.store.tickets.get(owner)
+          ? this.domain.store.triggers.get(this.domain.store.tickets.get(owner)!.origin.triggerId)
+          : undefined
+        const metaSourceBranch =
+          typeof originTrigger?.meta?.sourceBranch === 'string' && originTrigger.meta.sourceBranch.trim()
+            ? originTrigger.meta.sourceBranch.trim()
+            : undefined
+        const metaBaseBranch =
+          typeof originTrigger?.meta?.baseBranch === 'string' && originTrigger.meta.baseBranch.trim()
+            ? originTrigger.meta.baseBranch.trim()
+            : undefined
+        const effectivePrepare =
+          cfg.prepare?.kind === 'git' && (metaSourceBranch || metaBaseBranch)
+            ? {
+                kind: 'git' as const,
+                baseBranch: metaBaseBranch ?? cfg.prepare.baseBranch,
+                ...(metaSourceBranch ? { sourceBranch: metaSourceBranch } : {}),
+              }
+            : cfg.prepare
         workspace = await prepareTicket({
           ticketId: owner,
           repoDir: cfg.repoDir,
           stateDir: this.dir,
-          prepare: cfg.prepare,
+          prepare: effectivePrepare,
           gitEnv,
         })
         environment = await openTicketRuntime({
@@ -3218,13 +5299,17 @@ export class Host {
   private async deliver(id: string, c: ToolContext, args: DeliveryRequest) {
     const t = this.domain.store.tickets.get(c.ticketId!)!,
       w = this.live.get(t.id)?.workspace
-    if (!this.delivery || !w) throw Error('Remote delivery not configured')
     const request = {
       ...args,
       title: args.title || t.title,
       body: args.body ?? '',
       draft: args.draft ?? true,
     }
+    // FR-013 / AC-009: Non-draft PR promotion on derived initiative tickets requires valid two-stage verification or explicit human waiver.
+    if ((request.operation === 'create' || request.operation === 'update') && request.draft === false) {
+      await this.assertDerivedTicketVerified(t.id)
+    }
+    if (!this.delivery || !w) throw Error('Remote delivery not configured')
     try {
       return await this.delivery.deliver(id, refFor(w), request, () => {
         if (!this.valid(c)) throw Error('Stale remote request')
@@ -3674,6 +5759,10 @@ export class Host {
                 upstreamReports: Array.isArray(originTrigger?.meta?.upstreamReports)
                   ? (originTrigger.meta.upstreamReports as string[])
                   : undefined,
+                priorAttemptPatch:
+                  typeof originTrigger?.meta?.priorAttemptPatch === 'string'
+                    ? originTrigger.meta.priorAttemptPatch
+                    : undefined,
               }),
             }
           : {}),
@@ -4276,6 +6365,7 @@ export class Host {
     clearInterval(this.timer)
     for (const x of this.tests.values()) x.abort.abort('shutdown')
     await Promise.allSettled([...this.tests.values()].map((x) => x.done))
+    await Promise.allSettled([...this.verifierJobsInFlight.values()])
     await this.working
     await Promise.allSettled([...this.live.keys()].map((owner) => this.interrupt(owner)))
     await Promise.allSettled([...this.live.keys()].map((owner) => this.drop(owner)))

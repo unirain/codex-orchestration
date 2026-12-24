@@ -46,6 +46,31 @@ export interface ChatEvent {
 export type ChatEventTraceResolver = (
   events: readonly ChatEvent[],
 ) => Map<string, { traceId: string; metrics: ChatEventMetrics }>
+export interface RoleLatencyMetrics {
+  count: number
+  totalDurationMs: number
+  avgDurationMs: number | null
+}
+export interface TicketVerificationSummary {
+  id: string
+  stage: string
+  verdict: string
+  round: number
+  maxRounds: number
+  commit: string
+  tree: string
+  bundleSha256: string
+  blockersCount: number
+  driftItemsCount: number
+  blockers: Array<{ severity: string; summary: string; file?: string }>
+  driftItems: Array<{ kind: string; summary: string; file?: string; pattern?: string }>
+  reportPath: string | null
+  patchPath: string | null
+  waiverId: string | null
+  securityViolation: boolean
+  activeJobStatus: string | null
+  updatedAt: number
+}
 export interface WorkbenchInitiativeSummary {
   id: string
   title: string
@@ -66,6 +91,12 @@ export interface WorkbenchInitiativeSummary {
     merged: number
   }
   waiverCount?: number
+  activeRevisionId?: string | null
+  draftRevisionId?: string | null
+  draftStage?: string | null
+  downstreamFrozen?: boolean
+  integrationBranch?: string | null
+  integrationBranchMode?: 'none' | 'created' | 'attached'
   ticketIds: string[]
   updatedAt: number
 }
@@ -78,6 +109,10 @@ export interface WorkbenchTicket extends ChatTicket {
   approvalId: string | null
   deliverableId?: string | null
   behindBase?: boolean
+  revisionId?: string | null
+  supersededByTicketId?: string | null
+  supersedesTicketId?: string | null
+  verification?: TicketVerificationSummary | null
   deniedTargets: string[]
   tests: TestRun[]
   pulls: { number: number; settled: boolean }[]
@@ -106,6 +141,7 @@ export interface WorkbenchView {
   }
   tokens: Record<Role, number>
   usageByRole: Record<Role, number>
+  latencyByRole?: Record<Role, RoleLatencyMetrics>
   models: Record<Role, string | null>
   tickets: WorkbenchTicket[]
   activeInitiatives: WorkbenchInitiativeSummary[]
@@ -204,8 +240,18 @@ export class ChatHost {
     secrets: readonly string[]
     ticketInitiatives?: ReadonlyMap<
       string,
-      { initiativeId: string; slug: string; approvalId: string; deliverableId?: string | null; behindBase?: boolean }
+      {
+        initiativeId: string
+        slug: string
+        approvalId: string
+        deliverableId?: string | null
+        behindBase?: boolean
+        revisionId?: string | null
+        supersededByTicketId?: string | null
+        supersedesTicketId?: string | null
+      }
     >
+    ticketVerifications?: ReadonlyMap<string, TicketVerificationSummary | null>
     activeInitiatives?: WorkbenchInitiativeSummary[]
     designActive?: number
     evaluatorActive?: number
@@ -214,6 +260,7 @@ export class ChatHost {
     designTokens?: number
     designModelFallback?: string | null
     roleModels?: Partial<Record<Role, string | null>>
+    latencyByRole?: Record<Role, RoleLatencyMetrics>
     sdlcSource?: SdlcSourceSummary
   }): WorkbenchView {
     const { db, store } = this.domain
@@ -327,6 +374,16 @@ export class ChatHost {
         approvalId: ticketInit?.approvalId ?? null,
         ...(ticketInit?.deliverableId !== undefined ? { deliverableId: ticketInit.deliverableId } : {}),
         ...(ticketInit?.behindBase !== undefined ? { behindBase: ticketInit.behindBase } : {}),
+        ...(ticketInit?.revisionId !== undefined ? { revisionId: ticketInit.revisionId } : {}),
+        ...(ticketInit?.supersededByTicketId !== undefined
+          ? { supersededByTicketId: ticketInit.supersededByTicketId }
+          : {}),
+        ...(ticketInit?.supersedesTicketId !== undefined
+          ? { supersedesTicketId: ticketInit.supersedesTicketId }
+          : {}),
+        ...(extras.ticketVerifications
+          ? { verification: extras.ticketVerifications.get(t.id) ?? null }
+          : {}),
         deniedTargets: denied,
         tests,
         pulls,
@@ -373,6 +430,7 @@ export class ChatHost {
       },
       tokens,
       usageByRole,
+      ...(extras.latencyByRole ? { latencyByRole: extras.latencyByRole } : {}),
       models,
       tickets,
       activeInitiatives,

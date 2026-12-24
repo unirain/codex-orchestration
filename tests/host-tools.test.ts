@@ -217,7 +217,7 @@ function designHarness(stage: InitiativeStage) {
   return { f, repo, state, stageUpdates, h, call, receipts, close: () => { f.close(); repo.cleanup() } }
 }
 
-test('design role exposes 8 MVP-1 tools including read-only initiative_git_info and sdlc skill/structure tools', () => {
+test('design role exposes 9 MVP-2 tools including read-only initiative_git_info, sdlc skill/structure tools, and initiative_research', () => {
   assert.deepEqual(roleTools.design.map((t) => t.name), [
     'initiative_list_files',
     'initiative_read_file',
@@ -227,8 +227,9 @@ test('design role exposes 8 MVP-1 tools including read-only initiative_git_info 
     'initiative_reply',
     'initiative_read_skill',
     'initiative_eval_structure',
+    'initiative_research',
   ])
-  assert.equal(roleTools.design.some((t) => t.name === 'initiative_research'), false)
+  assert.equal(roleTools.design.some((t) => t.name === 'initiative_research'), true)
   const gitTool = roleTools.design.find((t) => t.name === 'initiative_git_info')!
   assert.deepEqual((gitTool.inputSchema.properties as Record<string, { enum?: string[] }>).op.enum, ['head', 'status', 'log', 'show'])
   assert.equal('slug' in (roleTools.design.find((t) => t.name === 'initiative_write_doc')!.inputSchema.properties as object), false)
