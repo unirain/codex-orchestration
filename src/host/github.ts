@@ -33,9 +33,75 @@ export interface Pull {
   closedAt: string | null
   merged: boolean
 }
+export interface CreatedBranch {
+  branch: string
+  ref: string
+  commit: string
+}
+export type GitHubBranchErrorCode =
+  | 'INVALID_BRANCH_NAME'
+  | 'INVALID_BASE_COMMIT'
+  | 'BRANCH_ALREADY_EXISTS'
+export class GitHubBranchError extends Error {
+  readonly code: GitHubBranchErrorCode
+  readonly branch?: string
+  readonly baseCommit?: string
+  readonly status?: string
+  constructor(
+    code: GitHubBranchErrorCode,
+    message: string,
+    details?: { branch?: string; baseCommit?: string; status?: string },
+  ) {
+    super(`${code}: ${message}`)
+    this.name = 'GitHubBranchError'
+    this.code = code
+    this.branch = details?.branch
+    this.baseCommit = details?.baseCommit
+    this.status = details?.status
+  }
+}
+export function assertValidBranchName(branch: string): string {
+  if (typeof branch !== 'string' || !branch || branch.length > 255 || branch.trim() !== branch) {
+    throw new GitHubBranchError('INVALID_BRANCH_NAME', 'Branch name must be a non-empty trimmed ref', {
+      branch: String(branch ?? ''),
+    })
+  }
+  if (
+    branch.startsWith('-') ||
+    branch.startsWith('refs/') ||
+    branch === '@' ||
+    branch === 'HEAD' ||
+    branch.startsWith('/') ||
+    branch.endsWith('/') ||
+    branch.endsWith('.') ||
+    branch.includes('//') ||
+    branch.includes('..') ||
+    branch.includes('@{') ||
+    /[\x00-\x20\x7f~^:?*[\\]/.test(branch)
+  ) {
+    throw new GitHubBranchError('INVALID_BRANCH_NAME', `Invalid Git branch name: ${branch}`, { branch })
+  }
+  for (const segment of branch.split('/')) {
+    if (!segment || segment.startsWith('.') || segment.endsWith('.lock')) {
+      throw new GitHubBranchError('INVALID_BRANCH_NAME', `Invalid Git branch segment: ${branch}`, { branch })
+    }
+  }
+  return branch
+}
+export function assertValidCommitSha(baseCommit: string): string {
+  if (typeof baseCommit !== 'string' || !/^[0-9a-f]{40}$/i.test(baseCommit)) {
+    throw new GitHubBranchError(
+      'INVALID_BASE_COMMIT',
+      'baseCommit must be a valid 40-character hexadecimal Git commit SHA',
+      { baseCommit: typeof baseCommit === 'string' ? baseCommit : String(baseCommit ?? '') },
+    )
+  }
+  return baseCommit.toLowerCase()
+}
 export interface Remote {
   verify(): Promise<void>
   head(branch: string): Promise<string | null>
+  createBranch?(branch: string, baseCommit: string): Promise<CreatedBranch>
   push(ref: Ref, commit: string): Promise<void>
   lookup(ref: Ref): Promise<Pull[]>
   read(number: number): Promise<Pull>
@@ -98,8 +164,11 @@ export class GitHub implements Remote {
         const resetMs = Number(header.match(/^x-ratelimit-reset:\s*(\d+)/im)?.[1]) * 1000 - Date.now()
         throw new RetryLater(Math.max(60000, retryMs || 0, resetMs || 0))
       }
+      const combined = `${failure.stderr ?? ''}\n${failure.stdout ?? ''}`
+      const alreadyExists = status === '422' && /reference already exists/i.test(combined)
       throw Object.assign(Error('GitHub API request failed' + (status ? ' (HTTP ' + status + ')' : '')), {
         status,
+        alreadyExists,
       })
     }
   }
@@ -128,6 +197,57 @@ export class GitHub implements Remote {
     } catch (e) {
       if ((e as { status?: string }).status === '404') return null
       throw e
+    }
+  }
+  async createBranch(branch: string, baseCommit: string): Promise<CreatedBranch> {
+    assertValidBranchName(branch)
+    const commit = assertValidCommitSha(baseCommit)
+    await this.verify()
+    const existing = await this.head(branch)
+    if (existing !== null) {
+      throw new GitHubBranchError(
+        'BRANCH_ALREADY_EXISTS',
+        `Remote branch ${branch} already exists`,
+        { branch, baseCommit: commit, status: '422' },
+      )
+    }
+    const expectedRef = 'refs/heads/' + branch
+    try {
+      const created = await this.api('repos/' + this.config.repo + '/git/refs', [
+        '--method',
+        'POST',
+        '-f',
+        'ref=' + expectedRef,
+        '-f',
+        'sha=' + commit,
+      ])
+      const ref = typeof created?.ref === 'string' ? created.ref : ''
+      const sha = typeof created?.object?.sha === 'string' ? created.object.sha : ''
+      if (ref !== expectedRef || sha.toLowerCase() !== commit) {
+        throw Error('GitHub branch creation response mismatch')
+      }
+      return { branch, ref, commit: sha.toLowerCase() }
+    } catch (err) {
+      if (err instanceof GitHubBranchError) throw err
+      const failure = err as { status?: string; alreadyExists?: boolean }
+      if (failure.alreadyExists) {
+        throw new GitHubBranchError(
+          'BRANCH_ALREADY_EXISTS',
+          `Remote branch ${branch} already exists`,
+          { branch, baseCommit: commit, status: '422' },
+        )
+      }
+      if (failure.status === '422') {
+        const raced = await this.head(branch).catch(() => null)
+        if (raced !== null) {
+          throw new GitHubBranchError(
+            'BRANCH_ALREADY_EXISTS',
+            `Remote branch ${branch} already exists`,
+            { branch, baseCommit: commit, status: '422' },
+          )
+        }
+      }
+      throw err
     }
   }
   async push(ref: Ref, commit: string) {
