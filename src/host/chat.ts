@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto'
+import { ROLES, type Role } from '../codex/tools.ts'
 import { key } from '../core/ids.ts'
 import type { Mandate } from '../core/model.ts'
 import { canRetry, ticketStage, type TicketStage } from '../core/stage.ts'
 import { terminalTrigger, type Domain } from '../domain.ts'
 import { sanitizeSummary } from './activity.ts'
 import type { Config } from './config.ts'
+import type { SdlcSourceSummary } from './deliverable-orchestrator.ts'
 import type { Supervision, TestRun } from './supervision.ts'
 import type { ChatEventMetrics } from './trace.ts'
 
@@ -52,6 +54,18 @@ export interface WorkbenchInitiativeSummary {
   docCount?: number
   running?: boolean
   pendingApproval: boolean
+  pendingGateCount?: number
+  behindBaseCount?: number
+  blockedDeliverableCount?: number
+  deliverableCounts?: {
+    total: number
+    pending: number
+    waiting: number
+    blocked: number
+    spawned: number
+    merged: number
+  }
+  waiverCount?: number
   ticketIds: string[]
   updatedAt: number
 }
@@ -62,6 +76,8 @@ export interface WorkbenchTicket extends ChatTicket {
   initiativeId: string | null
   initiativeSlug: string | null
   approvalId: string | null
+  deliverableId?: string | null
+  behindBase?: boolean
   deniedTargets: string[]
   tests: TestRun[]
   pulls: { number: number; settled: boolean }[]
@@ -78,12 +94,19 @@ export interface WorkbenchView {
   codeStamp?: string
   remoteWrites: boolean
   githubAccount: string | null
+  sdlcSource?: SdlcSourceSummary
+  pendingGateCount?: number
+  behindBaseCount?: number
   slots: {
     worker: { occupied: number; limit: number; standardLimit: number }
     design: { active: number; limit: number }
+    evaluator?: { active: number; limit: number }
+    researcher?: { active: number; limit: number }
+    verifier?: { active: number; limit: number }
   }
-  tokens: { main: number; worker: number; design: number }
-  models: { main: string | null; worker: string | null; design: string | null }
+  tokens: Record<Role, number>
+  usageByRole: Record<Role, number>
+  models: Record<Role, string | null>
   tickets: WorkbenchTicket[]
   activeInitiatives: WorkbenchInitiativeSummary[]
   latestActivitySeq: number
@@ -179,11 +202,19 @@ export class ChatHost {
     latestActivitySeq: number
     deniedTargetsByTicket: ReadonlyMap<string, readonly string[]>
     secrets: readonly string[]
-    ticketInitiatives?: ReadonlyMap<string, { initiativeId: string; slug: string; approvalId: string }>
+    ticketInitiatives?: ReadonlyMap<
+      string,
+      { initiativeId: string; slug: string; approvalId: string; deliverableId?: string | null; behindBase?: boolean }
+    >
     activeInitiatives?: WorkbenchInitiativeSummary[]
     designActive?: number
+    evaluatorActive?: number
+    researcherActive?: number
+    verifierActive?: number
     designTokens?: number
     designModelFallback?: string | null
+    roleModels?: Partial<Record<Role, string | null>>
+    sdlcSource?: SdlcSourceSummary
   }): WorkbenchView {
     const { db, store } = this.domain
     const active = new Set(
@@ -200,9 +231,26 @@ export class ChatHost {
     )
     const setting = (id: string) =>
       db.prepare('SELECT value FROM host_settings WHERE id=?').get(id)?.value
-    const resolveModel = (role: 'main' | 'worker' | 'design', fallback?: string) => {
+    const resolveModel = (role: Role, fallback?: string | null) => {
+      if (extras.roleModels && role in extras.roleModels) return extras.roleModels[role] ?? null
       const saved = setting('model:' + role)
       return saved === undefined ? (fallback ?? null) : (String(saved) || null)
+    }
+    const mainModel = resolveModel('main', this.config.mainModel ?? null)
+    const designModel = resolveModel('design', extras.designModelFallback ?? this.config.designModel ?? mainModel)
+    const workerModel = resolveModel('worker', this.config.workerModel ?? null)
+    const evaluatorModel = resolveModel('evaluator', this.config.evaluatorModel ?? designModel)
+    const researcherModel = resolveModel('researcher', this.config.researcherModel ?? designModel)
+    const verifierTestModel = resolveModel('verifier-test', this.config.verifierTestModel ?? workerModel)
+    const verifierCheckModel = resolveModel('verifier-check', this.config.verifierCheckModel ?? evaluatorModel)
+    const models: Record<Role, string | null> = {
+      main: mainModel,
+      worker: workerModel,
+      design: designModel,
+      evaluator: evaluatorModel,
+      researcher: researcherModel,
+      'verifier-test': verifierTestModel,
+      'verifier-check': verifierCheckModel,
     }
     const hasDelivery = Boolean(
       db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tracked_pr'").get(),
@@ -277,6 +325,8 @@ export class ChatHost {
         initiativeId: ticketInit?.initiativeId ?? null,
         initiativeSlug: ticketInit?.slug ?? null,
         approvalId: ticketInit?.approvalId ?? null,
+        ...(ticketInit?.deliverableId !== undefined ? { deliverableId: ticketInit.deliverableId } : {}),
+        ...(ticketInit?.behindBase !== undefined ? { behindBase: ticketInit.behindBase } : {}),
         deniedTargets: denied,
         tests,
         pulls,
@@ -287,9 +337,11 @@ export class ChatHost {
       }
     })
 
-    const workerTokens = Number(
-      db.prepare("SELECT COALESCE(SUM(total),0) AS total FROM worker_usage WHERE role='worker'").get()!.total,
-    )
+    const usageByRole = this.supervision.usageByRoles()
+    if (extras.designTokens !== undefined && usageByRole.design === 0) {
+      usageByRole.design = extras.designTokens
+    }
+    const tokens = Object.fromEntries(ROLES.map((r) => [r, usageByRole[r]])) as Record<Role, number>
     const faults = db
       .prepare('SELECT owner, message FROM host_faults')
       .all()
@@ -297,6 +349,9 @@ export class ChatHost {
         owner: String(r.owner),
         message: sanitizeSummary(String(r.message), extras.secrets),
       }))
+    const activeInitiatives = extras.activeInitiatives ?? []
+    const pendingGateCount = activeInitiatives.reduce((acc, i) => acc + (i.pendingGateCount ?? 0), 0)
+    const behindBaseCount = activeInitiatives.reduce((acc, i) => acc + (i.behindBaseCount ?? 0), 0)
 
     return {
       version: 1,
@@ -306,22 +361,21 @@ export class ChatHost {
       ...(extras.codeStamp ? { codeStamp: extras.codeStamp } : {}),
       remoteWrites: setting('allow-write') === 'yes',
       githubAccount: this.config.github?.account ?? null,
+      ...(extras.sdlcSource ? { sdlcSource: extras.sdlcSource } : {}),
+      pendingGateCount,
+      behindBaseCount,
       slots: {
         worker: { occupied: this.supervision.occupied(), limit: 4, standardLimit: 3 },
         design: { active: extras.designActive ?? 0, limit: 2 },
+        evaluator: { active: extras.evaluatorActive ?? 0, limit: 2 },
+        researcher: { active: extras.researcherActive ?? 0, limit: 2 },
+        verifier: { active: extras.verifierActive ?? 0, limit: 1 },
       },
-      tokens: {
-        main: this.supervision.usage(),
-        worker: workerTokens,
-        design: extras.designTokens ?? 0,
-      },
-      models: {
-        main: resolveModel('main', this.config.mainModel),
-        worker: resolveModel('worker', this.config.workerModel),
-        design: resolveModel('design', extras.designModelFallback ?? undefined),
-      },
+      tokens,
+      usageByRole,
+      models,
       tickets,
-      activeInitiatives: extras.activeInitiatives ?? [],
+      activeInitiatives,
       latestActivitySeq: extras.latestActivitySeq,
       latestChatSeq: Number(db.prepare('SELECT coalesce(max(seq),0) n FROM chat_feed').get()!.n),
       faults,
