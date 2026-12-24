@@ -228,7 +228,10 @@ test('Main reply route answers light Q&A directly with zero tickets, zero initia
   await waitUntil(async () => {
     await host.tick()
     const events = (await host.command('chat-events', { after: 0 })) as Array<{ kind: string; text: string }>
-    return events.some((e) => e.kind === 'reply' && e.text.includes('Neo4j'))
+    const active = host.domain.db
+      .prepare("SELECT COUNT(*) AS n FROM host_turns WHERE owner='main' AND state IN ('prepared', 'active')")
+      .get()!.n
+    return events.some((e) => e.kind === 'reply' && e.text.includes('Neo4j')) && Number(active) === 0
   })
 
   const view: any = await host.command('workbench-view', { repo: config.repository })

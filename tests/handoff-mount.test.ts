@@ -140,6 +140,120 @@ process.exit(0)
   return bin
 }
 
+function makeHandoffTaskCard(id: string, title: string, writeFile: string, testFile: string, extraBody = ''): string {
+  return `# Task Plan: ${title}
+
+ID: ${id}
+Status: READY FOR AGENT
+Parent: FEAT-001
+Requirements: FR-001
+Depends on: None
+Parallel group: wave-1
+Parallelization class: Parallel
+Primary engineer: Initiator
+Agent role/runtime: Builder
+Agent collaboration pattern: Independent builder
+Agent execution size: Small
+Expected agent cycles: 1
+Execution location: Local
+Repository: org/handoff-demo
+Base revision: 073a9af910d561b2c614202ba601a547983a9520
+Branch: work/${id.toLowerCase()}
+Worktree: wt-${id.toLowerCase()}
+Expected write set: \`${writeFile}\`, \`${testFile}\`
+Protected files/surfaces: \`src/core/*\`
+Shared contracts: None
+Delegation level: D2
+Monitoring level: M2
+Supervision units: 1
+Overnight-safe: No
+Integration target/owner: main / Initiator
+Human checkpoint: None
+
+## Objective
+${title}.
+${extraBody}
+
+## Execution Context
+Standard fixture.
+
+## Implementation Boundary
+Stay inside expected write set.
+
+## Planned Steps
+1. Implement ${title}.
+
+## Tests and Evals
+- Commands: \`node --test ${testFile}\`
+- Test files to add/update: \`${testFile}\`
+
+## Completion Evidence
+Test logs passing with 0 failures.
+
+## Stop Conditions
+Stop if blocked.
+
+## Risks and Escalation
+Escalate to Initiator.
+
+## Required Handoff
+Execution report.
+`
+}
+
+function makeHandoffPlanMd(
+  rows: string[],
+  specHeaders = 'Specification: [Spec](spec.md)\nSpecification version: 0.1',
+  baseRevision = '073a9af910d561b2c614202ba601a547983a9520',
+): string {
+  return `# Feature Execution Plan: Handoff Fixture
+
+ID: FEAT-001
+Type: Feature
+Status: Draft
+Version: 0.1
+Verification tier: standard
+Parent epic/enabler: None
+Requirements: FR-001
+Depends on: None
+Owner: Initiator
+Integration owner: Initiator
+${specHeaders}
+Repository: org/handoff-demo
+Base revision: ${baseRevision}
+
+## Task Map and Dependencies
+
+### Deliverable Map
+
+| Deliverable | Tasks | Depends on | Gate after | Summary |
+|---|---|---|---|---|
+${rows.join('\n')}
+
+## Human Checkpoints
+None.
+`
+}
+
+async function waiveHandoffDoc(host: Host, initId: string, docPath: string, sha256: string, tag: string) {
+  await host.command('initiative-waive', {
+    id: `hf-ws-${tag}`,
+    initiative: initId,
+    kind: 'structure',
+    target: docPath,
+    targetSha256: sha256,
+    reason: 'handoff fixture structure waiver',
+  })
+  await host.command('initiative-waive', {
+    id: `hf-we-${tag}`,
+    initiative: initId,
+    kind: 'eval',
+    target: docPath,
+    targetSha256: sha256,
+    reason: 'handoff fixture eval waiver',
+  })
+}
+
 test('freezeHandoffSnapshot creates immutable 0700/0600 rev-{n} snapshots with DR-001 manifest, allowedTestPaths=[], redaction, and symlink protection', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'orch-handoff-freeze-'))
   const stateDir = join(root, 'state')
@@ -177,16 +291,29 @@ test('freezeHandoffSnapshot creates immutable 0700/0600 rev-{n} snapshots with D
   const spec = writeDoc(repoDir, 'handoff-pipe', 'spec.md', '# Spec\nContract v1\n', {
     expectedSlug: 'handoff-pipe',
   })
-  writeDoc(repoDir, 'handoff-pipe', 'plan.md', '# Plan\n- [ ] Task 1: Implement handoff\n- [ ] Task 2: Extra\n', {
-    expectedSlug: 'handoff-pipe',
-  })
-  writeDoc(repoDir, 'handoff-pipe', 'plans/tasks/TASK-001.md', '# Task Plan: Task 1\nID: TASK-001\n', {
-    expectedSlug: 'handoff-pipe',
-  })
+  writeDoc(
+    repoDir,
+    'handoff-pipe',
+    'plan.md',
+    makeHandoffPlanMd([
+      '| `D-001` | `TASK-001` | None | None | Implement handoff |',
+    ]),
+    { expectedSlug: 'handoff-pipe' },
+  )
+  writeDoc(
+    repoDir,
+    'handoff-pipe',
+    'plans/tasks/TASK-001.md',
+    makeHandoffTaskCard('TASK-001', 'Task 1', 'src/handoff-impl.ts', 'tests/handoff-impl.test.ts'),
+    { expectedSlug: 'handoff-pipe' },
+  )
   const bundleSha = computePlanBundleSha256(repoDir, 'handoff-pipe', { expectedSlug: 'handoff-pipe' })
 
+  await waiveHandoffDoc(host, init.id, 'intent.md', intent.sha256, 'f-intent')
   await host.command('initiative-approve', { initiative: init.id, docPath: 'intent.md', sha256: intent.sha256 })
+  await waiveHandoffDoc(host, init.id, 'spec.md', spec.sha256, 'f-spec')
   await host.command('initiative-approve', { initiative: init.id, docPath: 'spec.md', sha256: spec.sha256 })
+  await waiveHandoffDoc(host, init.id, PLAN_BUNDLE_DOC_PATH, bundleSha, 'f-plan')
   const planAppr: any = await host.command('initiative-approve', {
     initiative: init.id,
     docPath: PLAN_BUNDLE_DOC_PATH,
@@ -393,13 +520,30 @@ test('Host initiative-spawn freezes snapshot, binds trigger metadata, injects /h
 
   const store = new InitiativeStore(host.domain.db)
   const init = store.create({ title: 'Prompt Handoff', slug: 'prompt-handoff', stage: 'plan' })
-  writeDoc(repoDir, 'prompt-handoff', 'plan.md', '# Plan\n- [ ] Build feature: Deliver feature safely\n', {
-    expectedSlug: 'prompt-handoff',
+  const specWaiver: any = await host.command('initiative-waive', {
+    id: 'hf-prompt-spec-stage',
+    initiative: init.id,
+    kind: 'stage',
+    target: 'spec',
+    reason: 'prompt handoff plan-only fixture',
   })
-  writeDoc(repoDir, 'prompt-handoff', 'plans/tasks/TASK-001.md', '# Task Plan\nID: TASK-001\n', {
-    expectedSlug: 'prompt-handoff',
-  })
+  const promptHeadSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim()
+  writeDoc(
+    repoDir,
+    'prompt-handoff',
+    'plan.md',
+    makeHandoffPlanMd(['| `D-001` | `TASK-001` | None | None | Deliver feature safely |'], specWaiver.header.lines, promptHeadSha),
+    { expectedSlug: 'prompt-handoff' },
+  )
+  writeDoc(
+    repoDir,
+    'prompt-handoff',
+    'plans/tasks/TASK-001.md',
+    makeHandoffTaskCard('TASK-001', 'Build feature', 'src/feature.ts', 'tests/feature.test.ts'),
+    { expectedSlug: 'prompt-handoff' },
+  )
   const bundleSha = computePlanBundleSha256(repoDir, 'prompt-handoff', { expectedSlug: 'prompt-handoff' })
+  await waiveHandoffDoc(host, init.id, PLAN_BUNDLE_DOC_PATH, bundleSha, 'prompt-plan')
   const appr: any = await host.command('initiative-approve', {
     initiative: init.id,
     docPath: PLAN_BUNDLE_DOC_PATH,
@@ -409,7 +553,7 @@ test('Host initiative-spawn freezes snapshot, binds trigger metadata, injects /h
     id: 'spawn-prompt-1',
     initiative: init.id,
     approvalId: appr.approval.id,
-    tasks: [{ title: 'Build feature', scope: 'Deliver feature safely', selected: true }],
+    tasks: [{ title: 'D-001: Build feature', scope: 'Deliver feature safely', selected: true }],
   })
   assert.equal(spawned.handoffRevision, 'rev-1')
   assert.equal(spawned.docPath, PLAN_BUNDLE_DOC_PATH)
@@ -514,16 +658,24 @@ test(
     const spec = writeDoc(repoDir, 'docker-handoff', 'spec.md', '# Spec\nFrozen contract\n', {
       expectedSlug: 'docker-handoff',
     })
-    writeDoc(repoDir, 'docker-handoff', 'plan.md', '# Plan\n- [ ] Verify readonly mount\n', {
+    const dockerPlanMd = makeHandoffPlanMd(['| `D-001` | `TASK-001` | None | None | Verify readonly mount |'])
+    writeDoc(repoDir, 'docker-handoff', 'plan.md', dockerPlanMd, {
       expectedSlug: 'docker-handoff',
     })
-    writeDoc(repoDir, 'docker-handoff', 'plans/tasks/TASK-001.md', '# Task 1\nNested task card body\n', {
-      expectedSlug: 'docker-handoff',
-    })
+    writeDoc(
+      repoDir,
+      'docker-handoff',
+      'plans/tasks/TASK-001.md',
+      makeHandoffTaskCard('TASK-001', 'Verify readonly mount', 'src/ro.ts', 'tests/ro.test.ts', 'Nested task card body'),
+      { expectedSlug: 'docker-handoff' },
+    )
     const bundleSha = computePlanBundleSha256(repoDir, 'docker-handoff', { expectedSlug: 'docker-handoff' })
 
+    await waiveHandoffDoc(host, init.id, 'intent.md', intent.sha256, 'docker-intent')
     await host.command('initiative-approve', { initiative: init.id, docPath: 'intent.md', sha256: intent.sha256 })
+    await waiveHandoffDoc(host, init.id, 'spec.md', spec.sha256, 'docker-spec')
     await host.command('initiative-approve', { initiative: init.id, docPath: 'spec.md', sha256: spec.sha256 })
+    await waiveHandoffDoc(host, init.id, PLAN_BUNDLE_DOC_PATH, bundleSha, 'docker-plan')
     const appr: any = await host.command('initiative-approve', {
       initiative: init.id,
       docPath: PLAN_BUNDLE_DOC_PATH,
@@ -587,7 +739,7 @@ test(
 
     // 3. Host snapshot files remain untouched
     assert.equal(lstatSync(join(frozen.dir, 'plan.md')).isFile(), true)
-    assert.equal(readFileSync(join(frozen.dir, 'plan.md'), 'utf8'), '# Plan\n- [ ] Verify readonly mount\n')
+    assert.equal(readFileSync(join(frozen.dir, 'plan.md'), 'utf8'), dockerPlanMd)
     assert.equal(existsSync(join(frozen.dir, 'injected.md')), false)
   },
 )
@@ -615,9 +767,29 @@ test('readApprovalChain and freezeHandoffSnapshot fail closed on sensitive inter
 
   const store = new InitiativeStore(host.domain.db)
   const init = store.create({ title: 'Sensitive Plan Guard', slug: 'sens-plan', stage: 'plan' })
-  const plan = writeDoc(repoDir, 'sens-plan', 'plan.md', '# Plan\n- [ ] Task 1\n', { expectedSlug: 'sens-plan' })
-  writeDoc(repoDir, 'sens-plan', 'plans/tasks/TASK-001.md', '# TASK-001\n', { expectedSlug: 'sens-plan' })
+  const sensSpecWaiver: any = await host.command('initiative-waive', {
+    id: 'hf-sens-spec-stage',
+    initiative: init.id,
+    kind: 'stage',
+    target: 'spec',
+    reason: 'sensitive guard plan-only fixture',
+  })
+  const plan = writeDoc(
+    repoDir,
+    'sens-plan',
+    'plan.md',
+    makeHandoffPlanMd(['| `D-001` | `TASK-001` | None | None | Guard sensitive dirs |'], sensSpecWaiver.header.lines),
+    { expectedSlug: 'sens-plan' },
+  )
+  writeDoc(
+    repoDir,
+    'sens-plan',
+    'plans/tasks/TASK-001.md',
+    makeHandoffTaskCard('TASK-001', 'Guard sensitive', 'src/guard.ts', 'tests/guard.test.ts'),
+    { expectedSlug: 'sens-plan' },
+  )
   const bundleSha = computePlanBundleSha256(repoDir, 'sens-plan', { expectedSlug: 'sens-plan' })
+  await waiveHandoffDoc(host, init.id, PLAN_BUNDLE_DOC_PATH, bundleSha, 'sens-plan')
   const appr: any = await host.command('initiative-approve', {
     initiative: init.id,
     docPath: PLAN_BUNDLE_DOC_PATH,

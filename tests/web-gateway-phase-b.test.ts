@@ -40,6 +40,85 @@ async function authenticate(url: string, launchToken: string) {
   return { cookie, csrfToken: json.csrfToken }
 }
 
+function makeGwTaskCard(id: string, title: string, writeFile: string, testFile: string): string {
+  return `# Task Plan: ${title}
+
+ID: ${id}
+Status: READY FOR AGENT
+Parent: FEAT-001
+Requirements: FR-001
+Depends on: None
+Parallel group: wave-1
+Parallelization class: Parallel
+Primary engineer: Initiator
+Agent role/runtime: Builder
+Agent collaboration pattern: Independent builder
+Agent execution size: Small
+Expected agent cycles: 1
+Execution location: Local
+Repository: org/pb-demo
+Base revision: 073a9af910d561b2c614202ba601a547983a9520
+Branch: work/${id.toLowerCase()}
+Worktree: wt-${id.toLowerCase()}
+Expected write set: \`${writeFile}\`, \`${testFile}\`
+Protected files/surfaces: \`src/core/*\`
+Shared contracts: None
+Delegation level: D2
+Monitoring level: M2
+Supervision units: 1
+Overnight-safe: No
+Integration target/owner: main / Initiator
+Human checkpoint: None
+
+## Objective
+${title}.
+
+## Execution Context
+Standard fixture.
+
+## Implementation Boundary
+Stay inside expected write set.
+
+## Planned Steps
+1. Implement ${title}.
+
+## Tests and Evals
+- Commands: \`node --test ${testFile}\`
+- Test files to add/update: \`${testFile}\`
+
+## Completion Evidence
+Test logs passing with 0 failures.
+
+## Stop Conditions
+Stop if blocked.
+
+## Risks and Escalation
+Escalate to Initiator.
+
+## Required Handoff
+Execution report.
+`
+}
+
+async function waiveGwDoc(host: Host, initId: string, docPath: string, sha256: string, tag: string) {
+  await host.command('initiative-waive', {
+    id: `gw-ws-${tag}`,
+    initiative: initId,
+    kind: 'structure',
+    target: docPath,
+    targetSha256: sha256,
+    reason: 'gateway fixture structure waiver',
+  })
+  await host.command('initiative-waive', {
+    id: `gw-we-${tag}`,
+    initiative: initId,
+    kind: 'eval',
+    target: docPath,
+    targetSha256: sha256,
+    reason: 'gateway fixture eval waiver',
+  })
+}
+
 test('Phase B Gateway proxies all 6 initiative routes, 3-way trace, CSRF/Origin/repo checks, hash/idempotency errors, and SSE initiative.update', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'orch-gw-pb-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
@@ -76,13 +155,61 @@ test('Phase B Gateway proxies all 6 initiative routes, 3-way trace, CSRF/Origin/
     await host.close()
   })
 
-  // Seed one initiative + plan.md (with a secret inside to verify redaction)
+  // Seed one initiative + strict plan.md + task cards (with a secret inside to verify redaction)
   const initStore = new InitiativeStore(host.domain.db)
   const init = initStore.create({ title: '达人知识图谱', slug: 'creator-kg', stage: 'plan' })
-  const planV1Content =
-    '# Plan\n\n- [ ] Build Graph Store: Add nodes and edges (key=sk-gw-pb-secret-998877)\n- [ ] Add Query API: Read graph neighbors\n'
+  const specWaiver: any = await host.command('initiative-waive', {
+    id: 'gw-waive-spec-stage',
+    initiative: init.id,
+    kind: 'stage',
+    target: 'spec',
+    reason: 'Gateway Phase B fixture plan-only initiative',
+  })
+  const planV1Content = `# Feature Execution Plan: Creator KG
+
+ID: FEAT-001
+Type: Feature
+Status: Draft
+Version: 0.1
+Verification tier: standard
+Parent epic/enabler: None
+Requirements: FR-001
+Depends on: None
+Owner: Initiator
+Integration owner: Initiator
+${specWaiver.header.lines}
+Repository: org/pb-demo
+Base revision: 073a9af910d561b2c614202ba601a547983a9520
+
+## Task Map and Dependencies
+
+### Deliverable Map
+
+| Deliverable | Tasks | Depends on | Gate after | Summary |
+|---|---|---|---|---|
+| \`D-001\` | \`TASK-001\` | None | None | Build Graph Store: Add nodes and edges (key=sk-gw-pb-secret-998877) |
+| \`D-002\` | \`TASK-002\` | None | None | Add Query API: Read graph neighbors |
+
+## Human Checkpoints
+None.
+`
   const planV1 = writeDoc(repoDir, 'creator-kg', 'plan.md', planV1Content, { expectedSlug: 'creator-kg' })
+  writeDoc(
+    repoDir,
+    'creator-kg',
+    'plans/tasks/TASK-001.md',
+    makeGwTaskCard('TASK-001', 'Build Graph Store', 'src/graph-store.ts', 'tests/graph-store.test.ts'),
+    { expectedSlug: 'creator-kg' },
+  )
+  writeDoc(
+    repoDir,
+    'creator-kg',
+    'plans/tasks/TASK-002.md',
+    makeGwTaskCard('TASK-002', 'Add Query API', 'src/query-api.ts', 'tests/query-api.test.ts'),
+    { expectedSlug: 'creator-kg' },
+  )
   const planBundleShaV1 = computePlanBundleSha256(repoDir, 'creator-kg', { expectedSlug: 'creator-kg' })
+  await waiveGwDoc(host, init.id, PLAN_BUNDLE_DOC_PATH, planBundleShaV1, 'v1')
 
   const gw = await createWebGateway({ configPath: cfgDir, distDir, activePollMs: 100, idlePollMs: 300 })
   t.after(() => gw.close())
@@ -283,6 +410,7 @@ test('Phase B Gateway proxies all 6 initiative routes, 3-way trace, CSRF/Origin/
   assert.equal((await staleSpawn.json()).code, 'APPROVAL_STALE')
 
   // Re-approve v2 as __plan_bundle__ & spawn 2 tickets (with idempotency retry & conflict)
+  await waiveGwDoc(host, init.id, PLAN_BUNDLE_DOC_PATH, planBundleShaV2, 'v2')
   const approve2Json = (await (
     await fetch(`${gw.url}/api/v1/repos/org__pb-demo/initiatives/${init.id}/approve`, {
       method: 'POST',
@@ -296,8 +424,8 @@ test('Phase B Gateway proxies all 6 initiative routes, 3-way trace, CSRF/Origin/
     id: 'sp-1',
     approvalId: approve2Json.approval.id,
     tasks: [
-      { title: 'Build Graph Store', scope: 'Add nodes and edges', selected: true },
-      { title: 'Add Query API', scope: 'Read graph neighbors', selected: true },
+      { title: 'D-001: Build Graph Store', scope: 'Add nodes and edges', selected: true },
+      { title: 'D-002: Add Query API', scope: 'Read graph neighbors', selected: true },
     ],
   }
   const spawnRes = await fetch(`${gw.url}/api/v1/repos/org__pb-demo/initiatives/${init.id}/spawn`, {

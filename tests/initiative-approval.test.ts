@@ -1,12 +1,17 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { computeDocSha256, computePlanBundleSha256, writeDoc } from '../src/host/initiative-fs.ts'
-import { extractPlanTasks, InitiativeStore, PLAN_BUNDLE_DOC_PATH } from '../src/host/initiatives.ts'
+import { computePlanBundleSha256, writeDoc } from '../src/host/initiative-fs.ts'
+import * as initiativesMod from '../src/host/initiatives.ts'
+import { InitiativeStore, PLAN_BUNDLE_DOC_PATH } from '../src/host/initiatives.ts'
 import { readHandoffManifest } from '../src/host/handoff.ts'
 import { Host } from '../src/host/runtime.ts'
+import { defaultVendorSdlcRoot } from '../src/host/sdlc-adapter.ts'
+
+const REPO_ROOT = join(import.meta.dirname, '..')
+const VENDOR_SDLC_ROOT = defaultVendorSdlcRoot(REPO_ROOT)
 
 function setupHost(t: test.TestContext) {
   const root = mkdtempSync(join(tmpdir(), 'orch-init-approval-'))
@@ -34,41 +39,178 @@ function setupHost(t: test.TestContext) {
       image: 'unused:fixture',
     },
     stateDir,
+    { vendorRoot: VENDOR_SDLC_ROOT },
   )
   t.after(() => host.close())
   return { root, repoDir, stateDir, host }
 }
 
-test('extractPlanTasks parses checkboxes, tables, headings, and prose fallback deterministically', () => {
-  const cb = extractPlanTasks(
-    `# Plan\n- [ ] Build Graph Store: Add nodes and edges tables\n- [ ] Sync Pipeline: Schedule hourly fetch\n`,
-    'Fallback',
-  )
-  assert.deepEqual(cb, [
-    { tempId: 'task-1', title: 'Build Graph Store', scope: 'Add nodes and edges tables', selected: true },
-    { tempId: 'task-2', title: 'Sync Pipeline', scope: 'Schedule hourly fetch', selected: true },
-  ])
+function makeTaskCard(id: string, title: string, writeFile: string, testFile: string): string {
+  return `# Task Plan: ${title}
 
-  const tbl = extractPlanTasks(
-    `| 任务 | 范围 |\n|---|---|\n| 索引构建 | 创建图谱节点索引 |\n| 查询接口 | 提供图谱查询 API |\n`,
-    'Fallback',
-  )
-  assert.deepEqual(tbl, [
-    { tempId: 'task-1', title: '索引构建', scope: '创建图谱节点索引', selected: true },
-    { tempId: 'task-2', title: '查询接口', scope: '提供图谱查询 API', selected: true },
-  ])
+ID: ${id}
+Status: READY FOR AGENT
+Parent: FEAT-001
+Requirements: FR-001
+Depends on: None
+Parallel group: wave-1
+Parallelization class: Parallel
+Primary engineer: Initiator
+Agent role/runtime: Builder
+Agent collaboration pattern: Independent builder
+Agent execution size: Small
+Expected agent cycles: 1
+Execution location: Local
+Repository: org/phase-b-approval
+Base revision: 073a9af910d561b2c614202ba601a547983a9520
+Branch: work/${id.toLowerCase()}
+Worktree: wt-${id.toLowerCase()}
+Expected write set: \`${writeFile}\`, \`${testFile}\`
+Protected files/surfaces: \`src/core/*\`
+Shared contracts: None
+Delegation level: D2
+Monitoring level: M2
+Supervision units: 1
+Overnight-safe: No
+Integration target/owner: main / Initiator
+Human checkpoint: None
 
-  const headings = extractPlanTasks(
-    `# Plan\n### TASK-001 · Schema\nAdd SQLite tables\n### TASK-002 · Endpoints\nExpose REST routes\n`,
-    'Fallback',
-  )
-  assert.equal(headings.length, 2)
-  assert.equal(headings[0].scope, 'Add SQLite tables')
+## Objective
+${title}.
 
-  const fallback = extractPlanTasks('# Plan\n\nImplement end-to-end feature.\n', 'Creator KG')
-  assert.deepEqual(fallback, [
-    { tempId: 'task-1', title: 'Creator KG', scope: 'Implement end-to-end feature.', selected: true },
-  ])
+## Execution Context
+Standard fixture.
+
+## Implementation Boundary
+Stay inside expected write set.
+
+## Planned Steps
+1. Implement ${title}.
+
+## Tests and Evals
+- Commands: \`node --test ${testFile}\`
+- Test files to add/update: \`${testFile}\`
+
+## Completion Evidence
+Test logs passing with 0 failures.
+
+## Stop Conditions
+Stop if blocked.
+
+## Risks and Escalation
+Escalate to Initiator.
+
+## Required Handoff
+Execution report.
+`
+}
+
+function makePlanMarkdown(rows: string[], specHeaderLines: string): string {
+  return `# Feature Execution Plan: Approval Fixture
+
+ID: FEAT-001
+Type: Feature
+Status: Draft
+Version: 0.1
+Verification tier: standard
+Parent epic/enabler: None
+Requirements: FR-001
+Depends on: None
+Owner: Initiator
+Integration owner: Initiator
+${specHeaderLines}
+Repository: org/phase-b-approval
+Base revision: 073a9af910d561b2c614202ba601a547983a9520
+
+## Task Map and Dependencies
+
+### Deliverable Map
+
+| Deliverable | Tasks | Depends on | Gate after | Summary |
+|---|---|---|---|---|
+${rows.join('\n')}
+
+## Human Checkpoints
+None.
+`
+}
+
+async function waiveStructureAndEval(host: Host, initId: string, docPath: string, sha256: string, tag: string) {
+  await host.command('initiative-waive', {
+    id: `ws-${tag}`,
+    initiative: initId,
+    kind: 'structure',
+    target: docPath,
+    targetSha256: sha256,
+    reason: 'fixture structure waiver for approval flow test',
+  })
+  await host.command('initiative-waive', {
+    id: `we-${tag}`,
+    initiative: initId,
+    kind: 'eval',
+    target: docPath,
+    targetSha256: sha256,
+    reason: 'fixture eval waiver for approval flow test',
+  })
+}
+
+test('BR-002: legacy heuristic extractPlanTasks is retired and initiative-plan-preview enforces strict Deliverable Map', async (t) => {
+  assert.equal('extractPlanTasks' in initiativesMod, false)
+
+  const { repoDir, host } = setupHost(t)
+  const store = new InitiativeStore(host.domain.db)
+  const init = store.create({ title: 'Strict Graph', slug: 'strict-graph', stage: 'plan' })
+
+  // Heuristic checkbox-only plan fails closed in initiative-plan-preview
+  writeDoc(
+    repoDir,
+    'strict-graph',
+    'plan.md',
+    '# Plan\n- [ ] Build Graph Store: Add nodes and edges tables\n- [ ] Sync Pipeline: Schedule hourly fetch\n',
+    { expectedSlug: 'strict-graph' },
+  )
+  const badPreview: any = await host.command('initiative-plan-preview', { initiative: init.id })
+  assert.equal(badPreview.ok, false)
+  assert.ok(badPreview.issues.some((i: any) => i.code === 'MISSING_DELIVERABLE_MAP'))
+
+  // Canonical Deliverable Map + task cards parse deterministically
+  writeDoc(
+    repoDir,
+    'strict-graph',
+    'plan.md',
+    makePlanMarkdown(
+      [
+        '| `D-001` | `TASK-001` | None | None | Build Graph Store |',
+        '| `D-002` | `TASK-002` | None | None | Sync Pipeline |',
+      ],
+      'Specification: [Spec](spec.md)\nSpecification version: 0.1',
+    ),
+    { expectedSlug: 'strict-graph' },
+  )
+  writeDoc(
+    repoDir,
+    'strict-graph',
+    'plans/tasks/TASK-001.md',
+    makeTaskCard('TASK-001', 'Build Graph Store', 'src/graph.ts', 'tests/graph.test.ts'),
+    { expectedSlug: 'strict-graph' },
+  )
+  writeDoc(
+    repoDir,
+    'strict-graph',
+    'plans/tasks/TASK-002.md',
+    makeTaskCard('TASK-002', 'Sync Pipeline', 'src/sync.ts', 'tests/sync.test.ts'),
+    { expectedSlug: 'strict-graph' },
+  )
+
+  const goodPreview: any = await host.command('initiative-plan-preview', { initiative: init.id })
+  assert.equal(goodPreview.ok, true)
+  assert.deepEqual(
+    goodPreview.graph.deliverables.map((d: any) => ({ id: d.id, summary: d.summary })),
+    [
+      { id: 'D-001', summary: 'Build Graph Store' },
+      { id: 'D-002', summary: 'Sync Pipeline' },
+    ],
+  )
 })
 
 test('AC-007 approval hash enforcement, stale detection on 1-byte edit, zero-turn preview, explicit spawn, idempotency, archive isolation, and bidirectional trace', async (t) => {
@@ -77,6 +219,15 @@ test('AC-007 approval hash enforcement, stale detection on 1-byte edit, zero-tur
 
   const init = store.create({ title: '达人知识图谱', slug: 'creator-kg', stage: 'plan' })
 
+  // Explicit human stage waiver for skipped spec.md (FR-008 / BR-009)
+  const specWaiver: any = await host.command('initiative-waive', {
+    id: 'waive-spec-creator-kg',
+    initiative: init.id,
+    kind: 'stage',
+    target: 'spec',
+    reason: 'Direct intent to plan for approval fixture',
+  })
+
   const intentDoc = writeDoc(
     repoDir,
     'creator-kg',
@@ -84,14 +235,34 @@ test('AC-007 approval hash enforcement, stale detection on 1-byte edit, zero-tur
     '# Intent\n\nKey leaked check: sk-approval-secret-55667788\n',
     { expectedSlug: 'creator-kg' },
   )
-  const planV1Content =
-    '# Implementation Plan\n\n- [ ] Graph Schema: Add graph tables\n- [ ] Graph Query API: Expose query endpoint\n- [ ] Optional Docs: Write user guide\n'
+  const planV1Content = makePlanMarkdown(
+    [
+      '| `D-001` | `TASK-001` | None | None | Add graph tables |',
+      '| `D-002` | `TASK-002` | None | None | Expose query endpoint |',
+      '| `D-003` | `TASK-003` | None | None | Write user guide |',
+    ],
+    specWaiver.header.lines,
+  )
   const planV1 = writeDoc(repoDir, 'creator-kg', 'plan.md', planV1Content, { expectedSlug: 'creator-kg' })
   const task1Doc = writeDoc(
     repoDir,
     'creator-kg',
     'plans/tasks/TASK-001.md',
-    '# Task Plan: Graph Schema\nID: TASK-001\n',
+    makeTaskCard('TASK-001', 'Graph Schema', 'src/graph-schema.ts', 'tests/graph-schema.test.ts'),
+    { expectedSlug: 'creator-kg' },
+  )
+  writeDoc(
+    repoDir,
+    'creator-kg',
+    'plans/tasks/TASK-002.md',
+    makeTaskCard('TASK-002', 'Graph Query API', 'src/graph-api.ts', 'tests/graph-api.test.ts'),
+    { expectedSlug: 'creator-kg' },
+  )
+  writeDoc(
+    repoDir,
+    'creator-kg',
+    'plans/tasks/TASK-003.md',
+    makeTaskCard('TASK-003', 'Optional Docs', 'docs/user-guide.md', 'tests/docs-check.test.ts'),
     { expectedSlug: 'creator-kg' },
   )
   const bundleShaV1 = computePlanBundleSha256(repoDir, 'creator-kg', { expectedSlug: 'creator-kg' })
@@ -102,7 +273,7 @@ test('AC-007 approval hash enforcement, stale detection on 1-byte edit, zero-tur
   // 1. initiatives-list & initiative-show (redacted content + exact raw sha256 + nested docTree + chain fields)
   const listed: any = await host.command('initiatives-list', { repo: 'org/phase-b-approval' })
   assert.equal(listed.initiatives.length, 1)
-  assert.equal(listed.initiatives[0].docCount, 3)
+  assert.equal(listed.initiatives[0].docCount, 5)
   assert.equal(listed.initiatives[0].pendingApproval, true)
 
   const shownV1: any = await host.command('initiative-show', {
@@ -132,7 +303,7 @@ test('AC-007 approval hash enforcement, stale detection on 1-byte edit, zero-tur
       id: 'spawn-unapproved',
       initiative: init.id,
       approvalId: 'missing-approval',
-      tasks: [{ title: 'Graph Schema', scope: 'Add graph tables', selected: true }],
+      deliverables: [{ deliverableId: 'D-001', selected: true }],
     }),
     /APPROVAL_REQUIRED/,
   )
@@ -175,7 +346,28 @@ test('AC-007 approval hash enforcement, stale detection on 1-byte edit, zero-tur
     /PATH_TRAVERSAL/,
   )
 
-  // 4. Approve __plan_bundle__ v1 -> stage awaiting_approval, deterministic proposedTickets, zero model turns
+  // 4. Sequential gate: approving __plan_bundle__ before intent.md is approved blocks with UPSTREAM_STAGE_REQUIRED
+  await waiveStructureAndEval(host, init.id, 'intent.md', intentDoc.sha256, 'ck-intent')
+  await waiveStructureAndEval(host, init.id, PLAN_BUNDLE_DOC_PATH, bundleShaV1, 'ck-plan-v1')
+  await assert.rejects(
+    host.command('initiative-approve', {
+      repo: 'org/phase-b-approval',
+      initiative: init.id,
+      docPath: PLAN_BUNDLE_DOC_PATH,
+      sha256: bundleShaV1,
+      approver: 'me',
+    }),
+    /UPSTREAM_STAGE_REQUIRED/,
+  )
+
+  // Approve intent.md first, then approve __plan_bundle__ v1 -> awaiting_approval, 3 proposedTickets, zero turns
+  await host.command('initiative-approve', {
+    repo: 'org/phase-b-approval',
+    initiative: init.id,
+    docPath: 'intent.md',
+    sha256: intentDoc.sha256,
+    approver: 'me',
+  })
   const approveV1: any = await host.command('initiative-approve', {
     repo: 'org/phase-b-approval',
     initiative: init.id,
@@ -188,27 +380,6 @@ test('AC-007 approval hash enforcement, stale detection on 1-byte edit, zero-tur
   assert.equal(approveV1.approval.docPath, PLAN_BUNDLE_DOC_PATH)
   assert.equal(approveV1.approval.sha256, bundleShaV1)
   assert.equal(approveV1.proposedTickets.length, 3)
-
-  // Upstream intent.md exists and is unapproved -> spawn MUST block with APPROVAL_REQUIRED
-  await assert.rejects(
-    host.command('initiative-spawn', {
-      repo: 'org/phase-b-approval',
-      id: 'spawn-upstream-unapproved',
-      initiative: init.id,
-      approvalId: approveV1.approval.id,
-      tasks: [{ title: 'Graph Schema', scope: 'Add graph tables', selected: true }],
-    }),
-    /APPROVAL_REQUIRED/,
-  )
-
-  // Approve intent.md so upstream chain is valid
-  await host.command('initiative-approve', {
-    repo: 'org/phase-b-approval',
-    initiative: init.id,
-    docPath: 'intent.md',
-    sha256: intentDoc.sha256,
-    approver: 'me',
-  })
 
   // 5. Mutate plan.md by 1 byte -> marks __plan_bundle__ stale and blocks spawn
   const planV2Content = planV1Content + ' '
@@ -231,7 +402,7 @@ test('AC-007 approval hash enforcement, stale detection on 1-byte edit, zero-tur
       id: 'spawn-stale',
       initiative: init.id,
       approvalId: approveV1.approval.id,
-      tasks: [{ title: 'Graph Schema', scope: 'Add graph tables', selected: true }],
+      deliverables: [{ deliverableId: 'D-001', selected: true }],
     }),
     /APPROVAL_STALE/,
   )
@@ -243,7 +414,8 @@ test('AC-007 approval hash enforcement, stale detection on 1-byte edit, zero-tur
     initTurnsBefore,
   )
 
-  // 6. Re-approve __plan_bundle__ v2, then spawn 2 selected tasks (skipping 3rd unselected task)
+  // 6. Re-approve __plan_bundle__ v2, then spawn 2 selected deliverables (skipping 3rd unselected deliverable)
+  await waiveStructureAndEval(host, init.id, PLAN_BUNDLE_DOC_PATH, bundleShaV2, 'ck-plan-v2')
   const approveV2: any = await host.command('initiative-approve', {
     repo: 'org/phase-b-approval',
     initiative: init.id,
@@ -257,10 +429,10 @@ test('AC-007 approval hash enforcement, stale detection on 1-byte edit, zero-tur
     id: 'spawn-batch-1',
     initiative: init.id,
     approvalId: approveV2.approval.id,
-    tasks: [
-      { title: 'Graph Schema', scope: 'Add graph tables (adjusted scope)', selected: true },
-      { title: 'Graph Query API', scope: 'Expose query endpoint', selected: true },
-      { title: 'Optional Docs', scope: 'Write user guide', selected: false },
+    deliverables: [
+      { deliverableId: 'D-001', title: 'Graph Schema', scope: 'Add graph tables (adjusted scope)', selected: true },
+      { deliverableId: 'D-002', title: 'Graph Query API', scope: 'Expose query endpoint', selected: true },
+      { deliverableId: 'D-003', title: 'Optional Docs', scope: 'Write user guide', selected: false },
     ],
   }
   const spawned1: any = await host.command('initiative-spawn', spawnPayload)
@@ -280,7 +452,8 @@ test('AC-007 approval hash enforcement, stale detection on 1-byte edit, zero-tur
   const manifest = readHandoffManifest(snapshotDir)
   assert.equal(manifest.planBundleSha256, bundleShaV2)
   assert.equal(manifest.intentSha256, intentDoc.sha256)
-  assert.deepEqual(manifest.allowedTestPaths, [])
+  assert.ok(manifest.allowedTestPaths.includes('tests/graph-schema.test.ts'))
+  assert.deepEqual(manifest.humanNarrowing.deselectedDeliverables, ['D-003'])
 
   // Zero LLM Eval turns were queued to spawn those 2 tickets
   assert.equal(Number(host.domain.db.prepare('SELECT COUNT(*) AS n FROM host_turns').get()!.n), hostTurnsBefore)
@@ -298,7 +471,7 @@ test('AC-007 approval hash enforcement, stale detection on 1-byte edit, zero-tur
   await assert.rejects(
     host.command('initiative-spawn', {
       ...spawnPayload,
-      tasks: [{ title: 'Different Task', scope: 'Changed scope', selected: true }],
+      deliverables: [{ deliverableId: 'D-001', title: 'Different Task', scope: 'Changed scope', selected: true }],
     }),
     /IDEMPOTENCY_CONFLICT/,
   )
@@ -400,7 +573,7 @@ test('AC-007 approval hash enforcement, stale detection on 1-byte edit, zero-tur
       id: 'spawn-after-archive',
       initiative: init.id,
       approvalId: approveV2.approval.id,
-      tasks: [{ title: 'Blocked', scope: 'Archived', selected: true }],
+      deliverables: [{ deliverableId: 'D-001', selected: true }],
     }),
     /INITIATIVE_ARCHIVED/,
   )
@@ -490,14 +663,30 @@ test('FR-006 full-chain freshness: stale spec.md blocks spawn even when __plan_b
   const full = store.create({ title: 'Full Chain', slug: 'full-chain', stage: 'plan' })
   const intent = writeDoc(repoDir, 'full-chain', 'intent.md', '# Intent\nGoal\n', { expectedSlug: 'full-chain' })
   const specV1 = writeDoc(repoDir, 'full-chain', 'spec.md', '# Spec\nVersion 1\n', { expectedSlug: 'full-chain' })
-  writeDoc(repoDir, 'full-chain', 'plan.md', '# Plan\n- [ ] Build core: Implement core\n', {
-    expectedSlug: 'full-chain',
-  })
-  writeDoc(repoDir, 'full-chain', 'plans/tasks/TASK-001.md', '# Task 1\nBody\n', { expectedSlug: 'full-chain' })
+  writeDoc(
+    repoDir,
+    'full-chain',
+    'plan.md',
+    makePlanMarkdown(
+      ['| `D-001` | `TASK-001` | None | None | Implement core |'],
+      'Specification: [Spec](spec.md)\nSpecification version: 0.1',
+    ),
+    { expectedSlug: 'full-chain' },
+  )
+  writeDoc(
+    repoDir,
+    'full-chain',
+    'plans/tasks/TASK-001.md',
+    makeTaskCard('TASK-001', 'Build core', 'src/core-impl.ts', 'tests/core-impl.test.ts'),
+    { expectedSlug: 'full-chain' },
+  )
   const bundleSha = computePlanBundleSha256(repoDir, 'full-chain', { expectedSlug: 'full-chain' })
 
+  await waiveStructureAndEval(host, full.id, 'intent.md', intent.sha256, 'fc-intent')
   await host.command('initiative-approve', { initiative: full.id, docPath: 'intent.md', sha256: intent.sha256 })
+  await waiveStructureAndEval(host, full.id, 'spec.md', specV1.sha256, 'fc-spec1')
   await host.command('initiative-approve', { initiative: full.id, docPath: 'spec.md', sha256: specV1.sha256 })
+  await waiveStructureAndEval(host, full.id, PLAN_BUNDLE_DOC_PATH, bundleSha, 'fc-plan')
   const planAppr: any = await host.command('initiative-approve', {
     initiative: full.id,
     docPath: PLAN_BUNDLE_DOC_PATH,
@@ -518,41 +707,64 @@ test('FR-006 full-chain freshness: stale spec.md blocks spawn even when __plan_b
       id: 'spawn-stale-spec',
       initiative: full.id,
       approvalId: planAppr.approval.id,
-      tasks: [{ title: 'Build core', scope: 'Implement core', selected: true }],
+      deliverables: [{ deliverableId: 'D-001', selected: true }],
     }),
     /APPROVAL_STALE.*spec\.md/,
   )
 
   // Re-approve spec.md -> chain becomes valid and spawn succeeds
+  await waiveStructureAndEval(host, full.id, 'spec.md', specV2.sha256, 'fc-spec2')
   await host.command('initiative-approve', { initiative: full.id, docPath: 'spec.md', sha256: specV2.sha256 })
   const spawnedFull: any = await host.command('initiative-spawn', {
     id: 'spawn-after-spec-reapprove',
     initiative: full.id,
     approvalId: planAppr.approval.id,
-    tasks: [{ title: 'Build core', scope: 'Implement core', selected: true }],
+    deliverables: [{ deliverableId: 'D-001', selected: true }],
   })
   assert.equal(spawnedFull.ok, true)
   assert.equal(spawnedFull.handoffRevision, 'rev-1')
 
   // Mutating nested plans/tasks/TASK-001.md invalidates __plan_bundle__ and blocks spawn
-  writeDoc(repoDir, 'full-chain', 'plans/tasks/TASK-001.md', '# Task 1\nChanged task card\n', {
-    expectedSlug: 'full-chain',
-  })
+  writeDoc(
+    repoDir,
+    'full-chain',
+    'plans/tasks/TASK-001.md',
+    makeTaskCard('TASK-001', 'Build core v2', 'src/core-impl.ts', 'tests/core-impl.test.ts'),
+    { expectedSlug: 'full-chain' },
+  )
   await assert.rejects(
     host.command('initiative-spawn', {
       id: 'spawn-nested-mutated',
       initiative: full.id,
       approvalId: planAppr.approval.id,
-      tasks: [{ title: 'Build core', scope: 'Implement core', selected: true }],
+      deliverables: [{ deliverableId: 'D-001', selected: true }],
     }),
     /APPROVAL_STALE/,
   )
 
   // Case 2: Plan-only legacy initiative with a pre-MVP-0 DB row `docPath = 'plan.md'`
   const legacyInit = store.create({ title: 'Legacy Plan Only', slug: 'legacy-plan', stage: 'awaiting_approval' })
-  const legacyPlan = writeDoc(repoDir, 'legacy-plan', 'plan.md', '# Plan\n- [ ] Legacy task: Ship fix\n', {
-    expectedSlug: 'legacy-plan',
+  const legacySpecWaiver: any = await host.command('initiative-waive', {
+    id: 'waive-spec-legacy-plan',
+    initiative: legacyInit.id,
+    kind: 'stage',
+    target: 'spec',
+    reason: 'Legacy plan-only initiative with human stage waiver',
   })
+  const legacyPlan = writeDoc(
+    repoDir,
+    'legacy-plan',
+    'plan.md',
+    makePlanMarkdown(['| `D-001` | `TASK-001` | None | None | Ship fix |'], legacySpecWaiver.header.lines),
+    { expectedSlug: 'legacy-plan' },
+  )
+  writeDoc(
+    repoDir,
+    'legacy-plan',
+    'plans/tasks/TASK-001.md',
+    makeTaskCard('TASK-001', 'Legacy task', 'src/legacy-fix.ts', 'tests/legacy-fix.test.ts'),
+    { expectedSlug: 'legacy-plan' },
+  )
   // Seed pre-MVP-0 DB row directly (recordApproval now rejects plan.md)
   host.domain.db
     .prepare(
@@ -574,13 +786,14 @@ test('FR-006 full-chain freshness: stale spec.md blocks spawn even when __plan_b
       id: 'spawn-legacy-fail-closed',
       initiative: legacyInit.id,
       approvalId: 'appr-legacy-plan-1',
-      tasks: [{ title: 'Legacy task', scope: 'Ship fix', selected: true }],
+      deliverables: [{ deliverableId: 'D-001', selected: true }],
     }),
     /APPROVAL_STALE/,
   )
 
-  // One-time re-approval as __plan_bundle__ succeeds without intent.md / spec.md
+  // One-time re-approval as __plan_bundle__ succeeds without intent.md / spec.md (with persisted spec waiver)
   const legacyBundleSha = computePlanBundleSha256(repoDir, 'legacy-plan', { expectedSlug: 'legacy-plan' })
+  await waiveStructureAndEval(host, legacyInit.id, PLAN_BUNDLE_DOC_PATH, legacyBundleSha, 'legacy-plan')
   const reapproved: any = await host.command('initiative-approve', {
     initiative: legacyInit.id,
     docPath: PLAN_BUNDLE_DOC_PATH,
@@ -594,7 +807,7 @@ test('FR-006 full-chain freshness: stale spec.md blocks spawn even when __plan_b
     id: 'spawn-legacy-ok',
     initiative: legacyInit.id,
     approvalId: reapproved.approval.id,
-    tasks: [{ title: 'Legacy task', scope: 'Ship fix', selected: true }],
+    deliverables: [{ deliverableId: 'D-001', selected: true }],
   })
   assert.equal(spawnedLegacy.ok, true)
   assert.equal(spawnedLegacy.handoffRevision, 'rev-1')
@@ -602,5 +815,5 @@ test('FR-006 full-chain freshness: stale spec.md blocks spawn even when __plan_b
   assert.equal(legacyManifest.intentSha256, null)
   assert.equal(legacyManifest.specSha256, null)
   assert.equal(legacyManifest.planBundleSha256, legacyBundleSha)
-  assert.deepEqual(legacyManifest.allowedTestPaths, [])
+  assert.ok(legacyManifest.allowedTestPaths.includes('tests/legacy-fix.test.ts'))
 })
