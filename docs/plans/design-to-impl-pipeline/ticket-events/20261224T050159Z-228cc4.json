@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "id": "20261224T050159Z-228cc4",
+  "ticket": "design-to-impl-pipeline",
+  "type": "branch",
+  "at": "2026-12-24T05:01:59Z",
+  "seq": 1798088519350694000,
+  "branch": "work/design-to-impl-mvp1",
+  "data": {
+    "branch": "work/design-to-impl-mvp1",
+    "base": "work/design-to-impl-mvp0",
+    "tasks": [
+      "TASK-004",
+      "TASK-005",
+      "TASK-006",
+      "TASK-007",
+      "TASK-008",
+      "TASK-009"
+    ],
+    "purpose": "MVP-1: vendor/sdlc-tickets, plan-graph, SQLite v5, 7 roles, Deliverable/GATE orchestration, Gateway/UI, acceptance"
+  }
+}
