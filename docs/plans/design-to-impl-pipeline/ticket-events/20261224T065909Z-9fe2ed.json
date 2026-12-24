@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "id": "20261224T065909Z-9fe2ed",
+  "ticket": "design-to-impl-pipeline",
+  "type": "task",
+  "at": "2026-12-24T06:59:09Z",
+  "seq": 1798095549758937000,
+  "branch": "work/design-to-impl-mvp1",
+  "data": {
+    "task": "TASK-009",
+    "status": "Done",
+    "commit": "",
+    "note": "Add MVP-1 E2E acceptance suite (AC-004..AC-007, AC-012), schema-v1 continuous eval (100% pass), and GATE-003 acceptance record"
+  }
+}
