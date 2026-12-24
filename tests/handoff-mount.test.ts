@@ -21,6 +21,7 @@ import { checked } from '../src/executor/process.ts'
 import { prepareTicket, ticketKey } from '../src/executor/workspace.ts'
 import {
   freezeHandoffSnapshot,
+  HandoffError,
   HANDOFF_MANIFEST_FILE,
   HANDOFF_MANIFEST_SCHEMA,
   HANDOFF_UPSTREAM_REPORTS_DIR,
@@ -29,7 +30,7 @@ import {
   resolveHandoffDir,
   ticketHandoffRef,
 } from '../src/host/handoff.ts'
-import { computePlanBundleSha256, writeDoc } from '../src/host/initiative-fs.ts'
+import { computeDocSha256, computePlanBundleSha256, planBundleDigest, writeDoc } from '../src/host/initiative-fs.ts'
 import { InitiativeStore, PLAN_BUNDLE_DOC_PATH } from '../src/host/initiatives.ts'
 import { Host } from '../src/host/runtime.ts'
 
@@ -590,3 +591,111 @@ test(
     assert.equal(existsSync(join(frozen.dir, 'injected.md')), false)
   },
 )
+
+test('readApprovalChain and freezeHandoffSnapshot fail closed on sensitive intermediate directories under plans/', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'orch-handoff-sensitive-'))
+  const stateDir = join(root, 'state')
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 })
+  const repoDir = setupGitRepo(root)
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+
+  const host = new Host(
+    {
+      actor: 'me',
+      repository: 'org/handoff-sensitive',
+      repoDir,
+      provider: 'openai',
+      codex: '/unused',
+      modelKeyEnv: 'PATH',
+      image: 'unused:fixture',
+    },
+    stateDir,
+  )
+  t.after(() => host.close())
+
+  const store = new InitiativeStore(host.domain.db)
+  const init = store.create({ title: 'Sensitive Plan Guard', slug: 'sens-plan', stage: 'plan' })
+  const plan = writeDoc(repoDir, 'sens-plan', 'plan.md', '# Plan\n- [ ] Task 1\n', { expectedSlug: 'sens-plan' })
+  writeDoc(repoDir, 'sens-plan', 'plans/tasks/TASK-001.md', '# TASK-001\n', { expectedSlug: 'sens-plan' })
+  const bundleSha = computePlanBundleSha256(repoDir, 'sens-plan', { expectedSlug: 'sens-plan' })
+  const appr: any = await host.command('initiative-approve', {
+    initiative: init.id,
+    docPath: PLAN_BUNDLE_DOC_PATH,
+    sha256: bundleSha,
+  })
+
+  // Drop an out-of-band sensitive directory under plans/
+  const leakRel = 'plans/credentials/leak.md'
+  const leakAbs = join(repoDir, 'docs', 'initiatives', 'sens-plan', 'plans', 'credentials', 'leak.md')
+  mkdirSync(join(repoDir, 'docs', 'initiatives', 'sens-plan', 'plans', 'credentials'), { recursive: true })
+  writeFileSync(leakAbs, '# secret credentials\n', 'utf8')
+
+  // 1. readApprovalChain fails closed (SENSITIVE_PATH) so spawn cannot proceed
+  const invalidChain = readApprovalChain(repoDir, store, init)
+  assert.equal(invalidChain.chainValid, false)
+  assert.equal(invalidChain.plan.status, 'stale')
+  assert.match(invalidChain.plan.error ?? '', /SENSITIVE_PATH/)
+
+  // 2. Direct defense-in-depth: even if a synthetic valid chain includes a sensitive path,
+  //    freezeHandoffSnapshot rejects it with HANDOFF_UNSAFE_PATH and writes no snapshot.
+  const leakBytes = Buffer.from('# secret credentials\n', 'utf8')
+  const leakSha = computeDocSha256(leakBytes)
+  const syntheticEntries = [
+    { path: 'plan.md', sha256: plan.sha256, bytes: plan.bytes },
+    { path: leakRel, sha256: leakSha, bytes: leakBytes.length },
+  ]
+  const syntheticChain = {
+    ...invalidChain,
+    chainValid: true,
+    plan: {
+      ...invalidChain.plan,
+      present: true,
+      sha256: planBundleDigest(syntheticEntries),
+      status: 'valid' as const,
+      error: null,
+      entries: syntheticEntries,
+    },
+  }
+  assert.throws(
+    () =>
+      freezeHandoffSnapshot({
+        stateDir,
+        repoDir,
+        initiativeId: init.id,
+        slug: init.slug,
+        chain: syntheticChain,
+        planApprovalId: appr.approval.id,
+        spawnId: 'spawn-sens-1',
+        confirmedTasks: [{ title: 'Task 1', scope: 'Scoped' }],
+      }),
+    (e: unknown) => e instanceof HandoffError && e.code === 'HANDOFF_UNSAFE_PATH',
+  )
+  assert.equal(existsSync(join(stateDir, 'initiatives', init.id, 'revisions', 'rev-1')), false)
+
+  // Also rejects sensitive leaf filenames and .env* directories directly
+  for (const badPath of ['plans/tasks/id_rsa.md', 'plans/.envrc/leak.md', 'plans/.git/leak.md']) {
+    const forgedEntries = [
+      { path: 'plan.md', sha256: plan.sha256, bytes: plan.bytes },
+      { path: badPath, sha256: leakSha, bytes: leakBytes.length },
+    ]
+    assert.throws(
+      () =>
+        freezeHandoffSnapshot({
+          stateDir,
+          repoDir,
+          initiativeId: init.id,
+          slug: init.slug,
+          chain: {
+            ...syntheticChain,
+            plan: { ...syntheticChain.plan, sha256: planBundleDigest(forgedEntries), entries: forgedEntries },
+          },
+          planApprovalId: appr.approval.id,
+          spawnId: 'spawn-sens-2',
+          confirmedTasks: [{ title: 'Task 1', scope: 'Scoped' }],
+        }),
+      (e: unknown) => e instanceof HandoffError && e.code === 'HANDOFF_UNSAFE_PATH',
+      `expected HANDOFF_UNSAFE_PATH for ${badPath}`,
+    )
+  }
+  assert.equal(existsSync(join(stateDir, 'initiatives', init.id, 'revisions', 'rev-1')), false)
+})

@@ -20,6 +20,7 @@ import {
   computePlanBundle,
   computePlanBundleSha256,
   InitiativeSecurityError,
+  isSensitiveSegment,
   listFiles,
   listInitiativeDocs,
   MAX_INITIATIVE_DOC_BYTES,
@@ -787,6 +788,227 @@ test('15. computePlanBundleSha256 is byte-identical to evaluate_plan.py bundle_s
     rmSync(join(slugDir, 'plans', '.hidden.md'))
     assert.equal(computePlanBundleSha256(repoDir, 'bundle'), bundle.bundleSha256)
     assert.throws(() => computePlanBundleSha256(repoDir, 'missing'), (e: unknown) => (e as { code?: string }).code === 'ENOENT')
+  } finally {
+    cleanup()
+  }
+})
+
+test('16. search preserves blank context lines and empty matches as "" (never "Activity") across rg and JS fallback', () => {
+  const { repoDir, cleanup } = setupGitRepo()
+  try {
+    const longBody = 'x'.repeat(320)
+    writeFileSync(
+      join(repoDir, 'src', 'blanks.ts'),
+      [
+        'const a = 1;',
+        '',
+        'const TARGET = 2;',
+        '   ',
+        'const b = 3;',
+        `\x1b[31mconst secretLine = token=my-inline-secret\x1b[0m`,
+        `const longLine = "${longBody}";`,
+      ].join('\n') + '\n',
+      'utf8',
+    )
+
+    // Blank and whitespace-only context lines adjacent to a match must return "" (not "Activity")
+    for (const opts of [{ subPath: 'src/blanks.ts', contextLines: 1 }, { subPath: 'src/blanks.ts', contextLines: 1, rgPath: MISSING_RG }]) {
+      const res = search(repoDir, 'TARGET', opts)
+      assert.equal(res.engine, opts.rgPath ? 'js' : 'rg')
+      assert.deepEqual(res.matches, [
+        {
+          path: 'src/blanks.ts',
+          line: 3,
+          text: 'const TARGET = 2;',
+          before: [''],
+          after: [''],
+        },
+      ])
+    }
+
+    // Empty-line regex match (^$) must return text: "" (not "Activity") on both engines
+    const emptyRg = search(repoDir, '^$', { subPath: 'src/blanks.ts', regex: true, contextLines: 1 })
+    const emptyJs = search(repoDir, '^$', { subPath: 'src/blanks.ts', regex: true, contextLines: 1, rgPath: MISSING_RG })
+    assert.equal(emptyRg.engine, 'rg')
+    assert.equal(emptyJs.engine, 'js')
+    assert.deepEqual(emptyRg.matches, [
+      {
+        path: 'src/blanks.ts',
+        line: 2,
+        text: '',
+        before: ['const a = 1;'],
+        after: ['const TARGET = 2;'],
+      },
+    ])
+    assert.deepEqual(emptyJs.matches, emptyRg.matches)
+
+    // Whitespace-only query does not turn into "Activity" and matches line 4 as ""
+    const wsRg = search(repoDir, '   ', { subPath: 'src/blanks.ts' })
+    const wsJs = search(repoDir, '   ', { subPath: 'src/blanks.ts', rgPath: MISSING_RG })
+    assert.equal(wsRg.query, '')
+    assert.deepEqual(wsRg.matches, [{ path: 'src/blanks.ts', line: 4, text: '' }])
+    assert.deepEqual(wsJs.matches, wsRg.matches)
+
+    // ANSI stripping, secret redaction, and 280-char capping remain enforced
+    for (const opts of [{ subPath: 'src/blanks.ts', secrets: ['my-inline-secret'] }, { subPath: 'src/blanks.ts', secrets: ['my-inline-secret'], rgPath: MISSING_RG }]) {
+      const red = search(repoDir, 'secretLine', opts)
+      assert.equal(red.matches.length, 1)
+      assert.equal(red.matches[0].text, 'const secretLine = token=[REDACTED]')
+      assert.ok(!red.matches[0].text.includes('\x1b'))
+
+      const capped = search(repoDir, 'longLine', opts)
+      assert.equal(capped.matches.length, 1)
+      assert.ok(capped.matches[0].text.length <= 280)
+      assert.ok(capped.matches[0].text.endsWith('...'))
+    }
+  } finally {
+    cleanup()
+  }
+})
+
+test('17. computePlanBundle fails closed with SENSITIVE_PATH on sensitive intermediate directories or files under plans/', () => {
+  const { repoDir, cleanup } = setupSandbox()
+  try {
+    const slugDir = join(repoDir, 'docs', 'initiatives', 'sens')
+    writeDoc(repoDir, 'sens', 'plan.md', '# Plan\n')
+    writeDoc(repoDir, 'sens', 'plans/tasks/TASK-001.md', '# TASK-001\n')
+    const baseline = computePlanBundleSha256(repoDir, 'sens')
+
+    const assertBlocked = (setup: () => void, teardown: () => void, expectedCode: 'SENSITIVE_PATH' | 'INVALID_FILENAME', label: string) => {
+      const violations: InitiativeFsViolation[] = []
+      setup()
+      try {
+        assert.throws(
+          () => computePlanBundle(repoDir, 'sens', { onViolation: (v) => violations.push(v) }),
+          (e: unknown) => e instanceof InitiativeSecurityError && e.code === expectedCode,
+          `expected ${expectedCode} for ${label}`,
+        )
+        assert.equal(violations[0]?.code, expectedCode)
+      } finally {
+        teardown()
+      }
+    }
+
+    // Out-of-band plans/credentials/leak.md is hidden from listInitiativeDocs AND rejected by computePlanBundle
+    assertBlocked(
+      () => {
+        mkdirSync(join(slugDir, 'plans', 'credentials'), { recursive: true })
+        writeFileSync(join(slugDir, 'plans', 'credentials', 'leak.md'), '# leaked\n')
+        assert.deepEqual(
+          listInitiativeDocs(repoDir, 'sens').map((d) => d.filename),
+          ['plan.md', 'plans/tasks/TASK-001.md'],
+        )
+      },
+      () => rmSync(join(slugDir, 'plans', 'credentials'), { recursive: true, force: true }),
+      'SENSITIVE_PATH',
+      'plans/credentials/leak.md',
+    )
+
+    // Nested sensitive directory
+    assertBlocked(
+      () => {
+        mkdirSync(join(slugDir, 'plans', 'tasks', 'my-credentials'), { recursive: true })
+        writeFileSync(join(slugDir, 'plans', 'tasks', 'my-credentials', 'leak.md'), '# nested leak\n')
+      },
+      () => rmSync(join(slugDir, 'plans', 'tasks', 'my-credentials'), { recursive: true, force: true }),
+      'SENSITIVE_PATH',
+      'plans/tasks/my-credentials/leak.md',
+    )
+
+    // Out-of-band plans/.git/ fails closed immediately without recursing
+    assertBlocked(
+      () => {
+        mkdirSync(join(slugDir, 'plans', '.git'), { recursive: true })
+        writeFileSync(join(slugDir, 'plans', '.git', 'HEAD'), 'ref: refs/heads/main\n')
+      },
+      () => rmSync(join(slugDir, 'plans', '.git'), { recursive: true, force: true }),
+      'SENSITIVE_PATH',
+      'plans/.git/HEAD',
+    )
+
+    // Out-of-band plans/.env/ or plans/.envrc
+    assertBlocked(
+      () => {
+        mkdirSync(join(slugDir, 'plans', '.env'), { recursive: true })
+        writeFileSync(join(slugDir, 'plans', '.env', 'leak.md'), '# env leak\n')
+      },
+      () => rmSync(join(slugDir, 'plans', '.env'), { recursive: true, force: true }),
+      'SENSITIVE_PATH',
+      'plans/.env/leak.md',
+    )
+
+    assertBlocked(
+      () => writeFileSync(join(slugDir, 'plans', '.envrc'), 'export SECRET=1\n'),
+      () => rmSync(join(slugDir, 'plans', '.envrc'), { force: true }),
+      'SENSITIVE_PATH',
+      'plans/.envrc',
+    )
+
+    // Out-of-band sensitive leaf .md
+    assertBlocked(
+      () => writeFileSync(join(slugDir, 'plans', 'tasks', 'credentials.md'), '# creds\n'),
+      () => rmSync(join(slugDir, 'plans', 'tasks', 'credentials.md'), { force: true }),
+      'SENSITIVE_PATH',
+      'plans/tasks/credentials.md',
+    )
+
+    // Hidden non-sensitive directory containing .md fails closed with INVALID_FILENAME
+    assertBlocked(
+      () => {
+        mkdirSync(join(slugDir, 'plans', '.drafts'), { recursive: true })
+        writeFileSync(join(slugDir, 'plans', '.drafts', 'hidden.md'), '# hidden\n')
+      },
+      () => rmSync(join(slugDir, 'plans', '.drafts'), { recursive: true, force: true }),
+      'INVALID_FILENAME',
+      'plans/.drafts/hidden.md',
+    )
+
+    assert.equal(computePlanBundleSha256(repoDir, 'sens'), baseline)
+  } finally {
+    cleanup()
+  }
+})
+
+test('18. isSensitiveSegment blocks dotless .env* variants (.envrc, .env_local, .env-prod) while keeping normal env* files readable', () => {
+  const { repoDir, cleanup } = setupGitRepo()
+  try {
+    assert.equal(isSensitiveSegment('.envrc'), true)
+    assert.equal(isSensitiveSegment('.ENVRC'), true)
+    assert.equal(isSensitiveSegment('.env_local'), true)
+    assert.equal(isSensitiveSegment('.env-prod'), true)
+    assert.equal(isSensitiveSegment('env.ts'), false)
+    assert.equal(isSensitiveSegment('dotenv.config.ts'), false)
+
+    writeFileSync(join(repoDir, '.envrc'), 'export DIRENV_SECRET=envrc-secret-needle\n', 'utf8')
+    writeFileSync(join(repoDir, '.env_local'), 'LOCAL_SECRET=envrc-secret-needle\n', 'utf8')
+    writeFileSync(join(repoDir, '.env-prod'), 'PROD_SECRET=envrc-secret-needle\n', 'utf8')
+    writeFileSync(join(repoDir, 'src', 'env.ts'), 'export const envFlag = true\n', 'utf8')
+
+    for (const engine of ['git', 'walk'] as const) {
+      const listed = listFiles(repoDir, { engine })
+      assert.ok(listed.files.includes('src/env.ts'))
+      assert.ok(!listed.files.includes('.envrc'))
+      assert.ok(!listed.files.includes('.env_local'))
+      assert.ok(!listed.files.includes('.env-prod'))
+    }
+
+    for (const opts of [{}, { rgPath: MISSING_RG }]) {
+      assert.equal(search(repoDir, 'envrc-secret-needle', opts).matches.length, 0)
+    }
+
+    for (const target of ['.envrc', '.ENVRC', '.env_local', '.env-prod']) {
+      assert.throws(
+        () => readFile(repoDir, target),
+        (e: unknown) => e instanceof InitiativeSecurityError && e.code === 'SENSITIVE_PATH',
+        `expected SENSITIVE_PATH for readFile(${target})`,
+      )
+      assert.throws(
+        () => readFileLines(repoDir, target),
+        (e: unknown) => e instanceof InitiativeSecurityError && e.code === 'SENSITIVE_PATH',
+        `expected SENSITIVE_PATH for readFileLines(${target})`,
+      )
+    }
+    assert.equal(readFile(repoDir, 'src/env.ts').content, 'export const envFlag = true\n')
   } finally {
     cleanup()
   }

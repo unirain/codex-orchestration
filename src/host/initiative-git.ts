@@ -1,10 +1,11 @@
-import { sanitizeDetail, sanitizeSummary } from './activity.ts'
+import { sanitizeDetail } from './activity.ts'
 import {
   capUtf8,
   hasSensitiveSegment,
   parseRelativeSegments,
   resolveRealRepoDir,
   runIsolatedGit,
+  sanitizeLine,
   type InitiativeFsCommonOptions,
   type IsolatedGitResult,
 } from './initiative-fs.ts'
@@ -182,11 +183,11 @@ function literalPathspec(rawPath: string, options: GitInfoOptions): string {
 }
 
 function single(text: string, secrets: readonly string[]): string {
-  return sanitizeSummary(text, secrets)
+  return sanitizeLine(text, secrets)
 }
 
 function failed(res: IsolatedGitResult, secrets: readonly string[]): never {
-  const detail = sanitizeSummary(res.stderr || `exit ${res.status}`, secrets)
+  const detail = sanitizeLine(res.stderr, secrets) || `exit ${res.status}`
   throw new InitiativeGitError('GIT_FAILED', detail)
 }
 

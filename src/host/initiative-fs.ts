@@ -17,6 +17,7 @@ import {
 } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { sanitizeDetail, sanitizeSummary } from './activity.ts'
+import { redact } from './supervision.ts'
 
 export const MAX_READ_FILE_BYTES = 64 * 1024
 export const MAX_SEARCH_RESULTS = 50
@@ -61,6 +62,33 @@ const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,62}$/
 const WINDOWS_DRIVE_RE = /^[A-Za-z]:/
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/
+const MAX_LINE_CHARS = 280
+// eslint-disable-next-line no-control-regex
+const ANSI_ESCAPE_RE = /\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])/g
+// eslint-disable-next-line no-control-regex
+const LINE_CONTROL_RE = /[\x00-\x1f\x7f-\x9f]/g
+
+/**
+ * Sanitizes a single line for search results or git metadata: strips ANSI escapes, redacts
+ * secrets, collapses whitespace/control characters onto one line, caps length at 280 chars,
+ * and preserves `""` for empty or whitespace-only lines.
+ */
+export function sanitizeLine(
+  text: string,
+  secrets: readonly string[] = [],
+  maxChars = MAX_LINE_CHARS,
+): string {
+  const strippedAnsi = text.replace(ANSI_ESCAPE_RE, '')
+  const redacted = redact(strippedAnsi, secrets)
+  const singleLine = redacted
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(LINE_CONTROL_RE, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!singleLine) return ''
+  if (singleLine.length <= maxChars) return singleLine
+  return singleLine.slice(0, maxChars - 3).trimEnd() + '...'
+}
 
 export type InitiativeFsOperation =
   | 'listFiles'
@@ -277,7 +305,7 @@ export function isSensitiveSegment(segment: string): boolean {
   const lower = segment.trim().toLowerCase()
   if (!lower) return false
   if (lower === '.git') return true
-  if (lower === '.env' || lower.startsWith('.env.')) return true
+  if (lower.startsWith('.env')) return true
   if (lower.endsWith('.pem') || lower.endsWith('.key')) return true
   if (lower.startsWith('id_rsa')) return true
   if (lower.includes('credentials')) return true
@@ -1442,7 +1470,7 @@ export function search(
         done = true
         return
       }
-      const cleanText = sanitizeSummary(fh.text.get(lineNo) ?? '', secrets)
+      const cleanText = sanitizeLine(fh.text.get(lineNo) ?? '', secrets)
       const match: SearchMatch = { path: file.rel, line: lineNo, text: cleanText }
       let entryBytes = Buffer.byteLength(cleanText, 'utf8') + Buffer.byteLength(file.rel, 'utf8')
       if (context > 0) {
@@ -1450,11 +1478,11 @@ export function search(
         const after: string[] = []
         for (let l = lineNo - context; l < lineNo; l++) {
           const t = fh.text.get(l)
-          if (t !== undefined && l >= 1) before.push(sanitizeSummary(t, secrets))
+          if (t !== undefined && l >= 1) before.push(sanitizeLine(t, secrets))
         }
         for (let l = lineNo + 1; l <= lineNo + context; l++) {
           const t = fh.text.get(l)
-          if (t !== undefined) after.push(sanitizeSummary(t, secrets))
+          if (t !== undefined) after.push(sanitizeLine(t, secrets))
         }
         match.before = before
         match.after = after
@@ -1505,7 +1533,7 @@ export function search(
   }
 
   return {
-    query: sanitizeSummary(query, secrets),
+    query: sanitizeLine(query, secrets),
     matches,
     truncated,
     engine: usedJs ? 'js' : 'rg',
@@ -2004,6 +2032,9 @@ export function computePlanBundle(
         if (entry.isSymbolicLink()) {
           failSecurity(options, 'SYMLINK_ESCAPE', 'planBundle', target, 'Symbolic links are prohibited inside plans/')
         }
+        if (isSensitiveSegment(entry.name)) {
+          failSecurity(options, 'SENSITIVE_PATH', 'planBundle', target, 'Sensitive path is prohibited inside plans/')
+        }
         if (entry.isDirectory()) {
           if (depth + 1 >= MAX_INITIATIVE_DOC_DEPTH) {
             failSecurity(options, 'INVALID_PATH', 'planBundle', target, 'plans/ nesting is too deep')
@@ -2012,11 +2043,12 @@ export function computePlanBundle(
           continue
         }
         if (!entry.name.endsWith('.md')) continue
-        if (rel.split('/').some((s) => s.startsWith('.'))) {
-          failSecurity(options, 'INVALID_FILENAME', 'planBundle', target, 'Hidden Markdown files are prohibited in plan bundles')
+        const segments = rel.split('/')
+        if (hasSensitiveSegment(segments)) {
+          failSecurity(options, 'SENSITIVE_PATH', 'planBundle', target, 'Sensitive path is prohibited inside plans/')
         }
-        if (isSensitiveSegment(entry.name)) {
-          failSecurity(options, 'SENSITIVE_PATH', 'planBundle', target, 'Sensitive filename is prohibited')
+        if (segments.some((s) => s.startsWith('.'))) {
+          failSecurity(options, 'INVALID_FILENAME', 'planBundle', target, 'Hidden Markdown files are prohibited in plan bundles')
         }
         if (!entry.isFile()) {
           failSecurity(options, 'INVALID_PATH', 'planBundle', target, 'Plan bundle entry is not a regular file')

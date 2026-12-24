@@ -188,3 +188,39 @@ test('initiative_git_info runs isolated: no inherited GIT_* env, no hooks, no in
     cleanup()
   }
 })
+
+test('initiative_git_info preserves empty commit subject as "" (never "Activity") while stripping ANSI, redacting secrets, and capping length', () => {
+  const { repoDir, cleanup } = setupRepo()
+  try {
+    // Commit with an empty subject (--allow-empty-message)
+    writeFileSync(join(repoDir, 'src', 'app.ts'), 'export const v = 4\n')
+    git(repoDir, 'add', 'src/app.ts')
+    git(repoDir, 'commit', '-q', '--allow-empty-message', '-m', '')
+
+    const head = gitInfo(repoDir, 'head') as GitHeadInfo
+    assert.equal(head.subject, '')
+
+    const log = gitInfo(repoDir, 'log', { maxCount: 2 }) as GitLogInfo
+    assert.equal(log.commits[0].subject, '')
+    assert.equal(log.commits[1].subject, 'third commit')
+
+    const show = gitInfo(repoDir, 'show', { ref: 'HEAD' }) as GitShowInfo
+    assert.equal(show.subject, '')
+
+    // Commit with ANSI escapes, secret, and >280 chars still sanitizes cleanly
+    const longMsg = `\x1b[31mfeat: token=my-commit-secret ${'a'.repeat(300)}\x1b[0m`
+    writeFileSync(join(repoDir, 'src', 'app.ts'), 'export const v = 5\n')
+    git(repoDir, 'add', 'src/app.ts')
+    git(repoDir, 'commit', '-q', '-m', longMsg)
+
+    const headSanitized = gitInfo(repoDir, 'head', { secrets: ['my-commit-secret'] }) as GitHeadInfo
+    assert.ok(headSanitized.subject !== null)
+    assert.ok(!headSanitized.subject.includes('\x1b'))
+    assert.ok(!headSanitized.subject.includes('my-commit-secret'))
+    assert.ok(headSanitized.subject.includes('token=[REDACTED]'))
+    assert.ok(headSanitized.subject.length <= 280)
+    assert.ok(headSanitized.subject.endsWith('...'))
+  } finally {
+    cleanup()
+  }
+})

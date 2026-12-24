@@ -20,6 +20,7 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import {
   computePlanBundle,
   computeDocSha256,
+  hasSensitiveSegment,
   MAX_INITIATIVE_DOC_BYTES,
   planBundleDigest,
   readInitiativeDoc,
@@ -542,7 +543,12 @@ export function freezeHandoffSnapshot(input: FreezeHandoffInput): FrozenHandoff 
   const collected: Array<{ record: HandoffFileRecord; data: Buffer }> = []
   for (const source of sources) {
     const segments = source.path.split('/')
+    if (hasSensitiveSegment(segments)) {
+      throw new HandoffError('HANDOFF_UNSAFE_PATH', `sensitive document path is prohibited in snapshot: ${source.path}`)
+    }
     if (
+      source.path.includes('\\') ||
+      source.path.includes('\0') ||
       !segments.length ||
       segments.some((s) => !s || s === '.' || s === '..' || s.startsWith('.')) ||
       !source.path.endsWith('.md')
