@@ -17,6 +17,14 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { GithubConfig } from './github.ts'
 import type { Preparation } from '../executor/workspace.ts'
 
+export const DEFAULT_VERIFIER_TEST_PATHS: readonly string[] = ['tests/**', '**/*.test.*', '**/*.spec.*']
+
+/**
+ * OS-managed top-level root symlinks (notably macOS `/var -> private/var`, `/tmp -> private/tmp`,
+ * `/etc -> private/etc`) that may safely appear in an ancestor chain when owned by root (uid 0).
+ */
+const ALLOWED_SYSTEM_ROOT_SYMLINKS: ReadonlySet<string> = new Set(['/var', '/tmp', '/etc'])
+
 export interface Config {
   repository: string
   repoDir: string
@@ -29,10 +37,196 @@ export interface Config {
   mainModel?: string
   workerModel?: string
   designModel?: string
+  evaluatorModel?: string
+  researcherModel?: string
+  verifierTestModel?: string
+  verifierCheckModel?: string
+  designSkillsDir?: string
+  verifierTestPaths?: string[]
   allow?: string[]
   github?: GithubConfig
   excerptBytes?: number
 }
+
+const OPTIONAL_MODEL_FIELDS = [
+  'mainModel',
+  'workerModel',
+  'designModel',
+  'evaluatorModel',
+  'researcherModel',
+  'verifierTestModel',
+  'verifierCheckModel',
+] as const
+
+export function resolveVerifierTestPaths(config?: Pick<Config, 'verifierTestPaths'>): string[] {
+  return config?.verifierTestPaths !== undefined
+    ? [...config.verifierTestPaths]
+    : [...DEFAULT_VERIFIER_TEST_PATHS]
+}
+
+export function validateVerifierTestPaths(raw: unknown): string[] {
+  if (!Array.isArray(raw)) {
+    throw Error('verifierTestPaths must be an array of relative path/glob strings')
+  }
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (typeof item !== 'string' || !item.trim() || item.includes('\0')) {
+      throw Error('verifierTestPaths entries must be non-empty strings without NUL bytes')
+    }
+    const normalized = item.trim().replace(/\\/g, '/').replace(/^(?:\.\/)+/, '')
+    if (!normalized || normalized.startsWith('/') || /^[A-Za-z]:/.test(normalized)) {
+      throw Error(`verifierTestPaths entry must be a relative path/glob: ${item}`)
+    }
+    if (normalized.split('/').some((seg) => seg === '..')) {
+      throw Error(`verifierTestPaths entry must not contain parent traversal (..): ${item}`)
+    }
+    if (!seen.has(normalized)) {
+      seen.add(normalized)
+      out.push(normalized)
+    }
+  }
+  return out
+}
+
+function isWithinOrEqualPath(rootDir: string, candidate: string): boolean {
+  const normRoot = rootDir.length > 1 && rootDir.endsWith(sep) ? rootDir.slice(0, -1) : rootDir
+  const normCand = candidate.length > 1 && candidate.endsWith(sep) ? candidate.slice(0, -1) : candidate
+  if (normCand === normRoot) return true
+  const prefix = normRoot === sep ? sep : normRoot + sep
+  return normCand.startsWith(prefix)
+}
+
+function validateAncestorChain(normalizedDir: string, currentUid: number | undefined): void {
+  let cur = dirname(normalizedDir)
+  while (true) {
+    let st
+    try {
+      st = lstatSync(cur)
+    } catch {
+      throw Error(`designSkillsDir ancestor directory does not exist: ${cur}`)
+    }
+    if (st.isSymbolicLink()) {
+      const isAllowedSystemLink =
+        dirname(cur) === '/' && ALLOWED_SYSTEM_ROOT_SYMLINKS.has(cur) && st.uid === 0
+      if (!isAllowedSystemLink) {
+        throw Error(`designSkillsDir ancestor must not be a symbolic link: ${cur}`)
+      }
+      let targetSt
+      try {
+        targetSt = statSync(cur)
+      } catch {
+        throw Error(`designSkillsDir system symlink target is inaccessible: ${cur}`)
+      }
+      if (!targetSt.isDirectory() || targetSt.uid !== 0) {
+        throw Error(`designSkillsDir system symlink target is untrusted: ${cur}`)
+      }
+      const targetWritable = (targetSt.mode & 0o022) !== 0
+      const targetSticky = (targetSt.mode & 0o1000) !== 0
+      if (targetWritable && !targetSticky) {
+        throw Error(`designSkillsDir system symlink target must not be group/world writable: ${cur}`)
+      }
+    } else {
+      if (!st.isDirectory()) {
+        throw Error(`designSkillsDir ancestor is not a directory: ${cur}`)
+      }
+      if (currentUid !== undefined && st.uid !== 0 && st.uid !== currentUid) {
+        throw Error(`designSkillsDir ancestor directory must be owned by root or the current user: ${cur}`)
+      }
+      const groupOrWorldWritable = (st.mode & 0o022) !== 0
+      const sticky = (st.mode & 0o1000) !== 0
+      if (groupOrWorldWritable && !(sticky && st.uid === 0)) {
+        throw Error(`designSkillsDir ancestor directory must not be group or world writable: ${cur}`)
+      }
+    }
+    const parent = dirname(cur)
+    if (parent === cur) break
+    cur = parent
+  }
+}
+
+/**
+ * Validates a trusted local `designSkillsDir` override (SEC-001):
+ * - Absolute path without NUL bytes or `..` segments
+ * - Leaf directory exists, is a real directory (not symlink), owned by current OS user, `mode & 0o022 === 0`
+ * - Every ancestor directory up to `/` is validated against user-space intermediate symlinks and
+ *   non-sticky group/world-writable directories (allowing root-owned OS root symlinks `/var`, `/tmp`, `/etc`
+ *   and root-owned sticky directories such as `/private/tmp`)
+ * - Resolved real path must NEVER point inside (or equal to) `realpathSync(repoDir)`
+ */
+export function validateTrustedDesignSkillsDir(dirPath: string, repoDir?: string): string {
+  if (typeof dirPath !== 'string' || !dirPath.trim() || dirPath.includes('\0')) {
+    throw Error('designSkillsDir must be a non-empty path without NUL bytes')
+  }
+  const trimmed = dirPath.trim()
+  if (!isAbsolute(trimmed)) {
+    throw Error('designSkillsDir must be an absolute path')
+  }
+  const rawSegments = trimmed.split('/').filter((s) => s.length > 0)
+  if (rawSegments.some((s) => s === '..' || s === '.')) {
+    throw Error('designSkillsDir must not contain relative (. or ..) path segments')
+  }
+  const normalized = rawSegments.length === 0 ? '/' : '/' + rawSegments.join('/')
+  const currentUid = process.getuid?.()
+
+  let leafStat
+  try {
+    leafStat = lstatSync(normalized)
+  } catch {
+    throw Error(`designSkillsDir does not exist: ${normalized}`)
+  }
+  if (leafStat.isSymbolicLink()) {
+    throw Error('designSkillsDir must not be a symbolic link')
+  }
+  if (!leafStat.isDirectory()) {
+    throw Error('designSkillsDir must be a directory')
+  }
+  if (currentUid !== undefined && leafStat.uid !== currentUid) {
+    throw Error('designSkillsDir must be owned by the current user')
+  }
+  if ((leafStat.mode & 0o022) !== 0) {
+    throw Error('designSkillsDir must not be group or world writable')
+  }
+
+  // Validate syntactic ancestor chain (catches intermediate symlinks before resolution).
+  validateAncestorChain(normalized, currentUid)
+
+  // Resolve realpath and validate the canonical chain + leaf as well.
+  let realSkillsDir: string
+  try {
+    realSkillsDir = realpathSync(normalized)
+  } catch {
+    throw Error(`designSkillsDir cannot be resolved: ${normalized}`)
+  }
+  const realLeafStat = lstatSync(realSkillsDir)
+  if (realLeafStat.isSymbolicLink() || !realLeafStat.isDirectory()) {
+    throw Error('designSkillsDir resolved path must be a real directory')
+  }
+  if (currentUid !== undefined && realLeafStat.uid !== currentUid) {
+    throw Error('designSkillsDir resolved directory must be owned by the current user')
+  }
+  if ((realLeafStat.mode & 0o022) !== 0) {
+    throw Error('designSkillsDir resolved directory must not be group or world writable')
+  }
+  if (realSkillsDir !== normalized) {
+    validateAncestorChain(realSkillsDir, currentUid)
+  }
+
+  if (repoDir !== undefined) {
+    let realRepoDir: string
+    try {
+      realRepoDir = realpathSync(repoDir)
+    } catch {
+      throw Error(`Cannot resolve repoDir to verify designSkillsDir boundary: ${repoDir}`)
+    }
+    if (isWithinOrEqualPath(realRepoDir, realSkillsDir)) {
+      throw Error('designSkillsDir must not point inside the target repository (repoDir)')
+    }
+  }
+
+  return realSkillsDir
+}
+
 export function loadConfig(file: string): Config {
   const stat = lstatSync(file)
   if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o022) !== 0)
@@ -44,7 +238,33 @@ export function loadConfig(file: string): Config {
     throw Error('Invalid checkout, executable or credential reference')
   if (!['deepseek', 'openai'].includes(c.provider)) throw Error('Unknown model provider')
   if (c.github && c.github.repo !== c.repository) throw Error('GitHub repository must match the binding')
-  return { ...c, repoDir: realpathSync(c.repoDir) }
+  const realRepoDir = realpathSync(c.repoDir)
+  const normalizedModels: Partial<Pick<Config, (typeof OPTIONAL_MODEL_FIELDS)[number]>> = {}
+  for (const field of OPTIONAL_MODEL_FIELDS) {
+    const val = c[field]
+    if (val !== undefined) {
+      if (typeof val !== 'string' || !val.trim()) {
+        throw Error('Invalid binding setting: ' + field)
+      }
+      normalizedModels[field] = val.trim()
+    }
+  }
+  const designSkillsDir =
+    c.designSkillsDir !== undefined
+      ? validateTrustedDesignSkillsDir(c.designSkillsDir, realRepoDir)
+      : undefined
+  const verifierTestPaths =
+    c.verifierTestPaths !== undefined
+      ? validateVerifierTestPaths(c.verifierTestPaths)
+      : [...DEFAULT_VERIFIER_TEST_PATHS]
+
+  return {
+    ...c,
+    ...normalizedModels,
+    repoDir: realRepoDir,
+    ...(designSkillsDir !== undefined ? { designSkillsDir } : {}),
+    verifierTestPaths,
+  }
 }
 export function instanceDir(c: Config) {
   const root = process.env.ORCH_STATE_ROOT || join(homedir(), '.local', 'state', 'codex-orchestration')
@@ -401,6 +621,32 @@ function validateNewConfig(input: Config): Config {
   }
   if (typeof input.designModel === 'string' && input.designModel.trim()) {
     normalized.designModel = input.designModel.trim()
+  }
+  if (typeof input.evaluatorModel === 'string' && input.evaluatorModel.trim()) {
+    normalized.evaluatorModel = input.evaluatorModel.trim()
+  }
+  if (typeof input.researcherModel === 'string' && input.researcherModel.trim()) {
+    normalized.researcherModel = input.researcherModel.trim()
+  }
+  if (typeof input.verifierTestModel === 'string' && input.verifierTestModel.trim()) {
+    normalized.verifierTestModel = input.verifierTestModel.trim()
+  }
+  if (typeof input.verifierCheckModel === 'string' && input.verifierCheckModel.trim()) {
+    normalized.verifierCheckModel = input.verifierCheckModel.trim()
+  }
+  if (input.designSkillsDir !== undefined) {
+    try {
+      normalized.designSkillsDir = validateTrustedDesignSkillsDir(input.designSkillsDir, realRepoDir)
+    } catch (err) {
+      throw new ConfigWriteError('BAD_REQUEST', err instanceof Error ? err.message : String(err))
+    }
+  }
+  if (input.verifierTestPaths !== undefined) {
+    try {
+      normalized.verifierTestPaths = validateVerifierTestPaths(input.verifierTestPaths)
+    } catch (err) {
+      throw new ConfigWriteError('BAD_REQUEST', err instanceof Error ? err.message : String(err))
+    }
   }
   if (typeof input.excerptBytes === 'number' && Number.isSafeInteger(input.excerptBytes) && input.excerptBytes > 0) {
     normalized.excerptBytes = input.excerptBytes
