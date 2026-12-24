@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "id": "20261224T074947Z-15cb3a",
+  "ticket": "design-to-impl-pipeline",
+  "type": "branch",
+  "at": "2026-12-24T07:49:47Z",
+  "seq": 1798098587904595000,
+  "branch": "work/design-to-impl-mvp2",
+  "data": {
+    "branch": "work/design-to-impl-mvp2",
+    "base": "work/design-to-impl-mvp1",
+    "tasks": [
+      "TASK-010",
+      "TASK-011",
+      "TASK-012",
+      "TASK-013",
+      "TASK-014",
+      "TASK-015"
+    ],
+    "purpose": "MVP-2: Revisions, two-stage Verifier, dual-mode Researcher, optional remote integration branch, Gateway/UI, full acceptance"
+  }
+}
