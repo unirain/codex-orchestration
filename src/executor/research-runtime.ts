@@ -12,7 +12,7 @@ import {
   realpathSync,
   rmSync,
 } from 'node:fs'
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { checked, redact, run } from './process.ts'
 
 export const RESEARCH_CONTAINER_REPO_PATH = '/repo'
@@ -25,6 +25,35 @@ export const DEFAULT_RESEARCH_LIFETIME_MS = 300_000 // 5 minutes
 export const MAX_RESEARCH_LIFETIME_MS = 300_000
 export const MAX_RESEARCH_OUTPUT_BYTES = 64 * 1024
 export const RESEARCH_LABEL_KIND = 'local.codex-orchestration.kind=research'
+export const RESEARCH_STATE_LABEL_KEY = 'local.codex-orchestration.state'
+
+function canonicalStateDir(stateDir: string): string {
+  const resolved = resolve(stateDir)
+  try {
+    return realpathSync(resolved)
+  } catch {
+    // Walk up to the nearest existing ancestor so symlinked prefixes (e.g. /var -> /private/var on macOS)
+    // canonicalize identically before and after stateDir is created.
+    const tail: string[] = []
+    let cur = resolved
+    while (true) {
+      const parent = dirname(cur)
+      if (parent === cur) return resolved
+      tail.unshift(basename(cur))
+      cur = parent
+      try {
+        return join(realpathSync(cur), ...tail)
+      } catch {
+        continue
+      }
+    }
+  }
+}
+
+export function researchStateLabel(stateDir: string): string {
+  const hash = createHash('sha256').update(canonicalStateDir(stateDir)).digest('hex').slice(0, 24)
+  return `${RESEARCH_STATE_LABEL_KEY}=${hash}`
+}
 
 const FORBIDDEN_UIDS = new Set(['0', '61000', '61001'])
 
@@ -140,6 +169,8 @@ export interface ResearchContainerOptions {
   lifetimeMs?: number
   /** Default per-command timeout in ms (default & hard cap 30 seconds = 30_000 ms). */
   commandTimeoutMs?: number
+  /** Optional session-level abort signal that tears down the entire container when aborted. */
+  sessionSignal?: AbortSignal
   /** Extra secret literals to redact from command outputs. */
   secrets?: readonly string[]
 }
@@ -387,15 +418,29 @@ function forceRemoveDir(dir: string): void {
 function runHeadCapped(
   command: string,
   args: string[],
-  options: { env?: NodeJS.ProcessEnv; timeoutMs: number; outputLimit: number },
-): Promise<{ code: number | null; output: string; truncated: boolean; timedOut: boolean }> {
+  options: { env?: NodeJS.ProcessEnv; timeoutMs: number; outputLimit: number; signal?: AbortSignal },
+): Promise<{ code: number | null; output: string; truncated: boolean; timedOut: boolean; aborted: boolean }> {
   return new Promise((resolvePromise, rejectPromise) => {
+    if (options.signal?.aborted) {
+      resolvePromise({ code: null, output: '', truncated: false, timedOut: true, aborted: true })
+      return
+    }
     const proc = spawn(command, args, { env: options.env, detached: true, stdio: 'pipe' })
     const limit = Math.max(1024, options.outputLimit)
     const chunks: Buffer[] = []
     let collected = 0
     let truncated = false
     let timedOut = false
+    let aborted = false
+    const killTree = () => {
+      if (proc.pid) {
+        try {
+          process.kill(-proc.pid, 'SIGKILL')
+        } catch {
+          /* already exited */
+        }
+      }
+    }
     const append = (chunk: Buffer) => {
       if (collected >= limit) {
         truncated = true
@@ -415,24 +460,28 @@ function runHeadCapped(
     proc.stderr.on('data', append)
     proc.stdin.on('error', () => {})
     proc.stdin.end()
+    const onAbort = () => {
+      aborted = true
+      timedOut = true
+      killTree()
+    }
+    options.signal?.addEventListener('abort', onAbort, { once: true })
     const timer = setTimeout(() => {
       timedOut = true
-      if (proc.pid) {
-        try {
-          process.kill(-proc.pid, 'SIGKILL')
-        } catch {
-          /* already exited */
-        }
-      }
+      killTree()
     }, options.timeoutMs)
-    proc.once('error', (error) => {
+    const cleanup = () => {
       clearTimeout(timer)
+      options.signal?.removeEventListener('abort', onAbort)
+    }
+    proc.once('error', (error) => {
+      cleanup()
       rejectPromise(error)
     })
     proc.once('close', (code) => {
-      clearTimeout(timer)
+      cleanup()
       const output = Buffer.concat(chunks, collected).toString('utf8').trimEnd()
-      resolvePromise({ code: timedOut ? null : code, output, truncated, timedOut })
+      resolvePromise({ code: timedOut || aborted ? null : code, output, truncated, timedOut, aborted })
     })
   })
 }
@@ -875,7 +924,9 @@ export async function openResearchContainer(
   }
 
   const runSeed = options.runId ?? randomUUID()
-  const runTag = createHash('sha256').update(`${resolve(options.stateDir)}\0${runSeed}`).digest('hex').slice(0, 24)
+  const canonicalDir = canonicalStateDir(options.stateDir)
+  const stateLabel = researchStateLabel(options.stateDir)
+  const runTag = createHash('sha256').update(`${canonicalDir}\0${runSeed}`).digest('hex').slice(0, 24)
   const containerName = `orch-research-${runTag}`
   const lifetimeSeconds = Math.max(1, Math.ceil(lifetimeMs / 1000))
 
@@ -911,6 +962,8 @@ export async function openResearchContainer(
         'max-file=2',
         '--label',
         RESEARCH_LABEL_KIND,
+        '--label',
+        stateLabel,
         '--label',
         `local.codex-orchestration.research=${runTag}`,
         '--user',
@@ -963,10 +1016,15 @@ export async function openResearchContainer(
     return capUtf8(cleaned, MAX_RESEARCH_OUTPUT_BYTES)
   }
 
+  const onSessionAbort = () => {
+    void close()
+  }
+
   const close = (): Promise<void> => {
     if (closingPromise) return closingPromise
     isClosed = true
     clearTimeout(lifetimeTimer)
+    options.sessionSignal?.removeEventListener('abort', onSessionAbort)
     closingPromise = (async () => {
       try {
         await removeContainer()
@@ -976,6 +1034,14 @@ export async function openResearchContainer(
     })()
     return closingPromise
   }
+
+  if (options.sessionSignal?.aborted) {
+    await close()
+    throw new ResearchContainerError('CONTAINER_CLOSED', 'Research session aborted before start', {
+      degradable: false,
+    })
+  }
+  options.sessionSignal?.addEventListener('abort', onSessionAbort, { once: true })
 
   const lifetimeTimer = setTimeout(() => {
     lifetimeExpired = true
@@ -1040,34 +1106,27 @@ export async function openResearchContainer(
         command,
       ]
 
-      let aborted = false
-      const onAbort = () => {
-        aborted = true
-        void close()
-      }
-      execOpts?.signal?.addEventListener('abort', onAbort, { once: true })
-      try {
-        const res = await runHeadCapped(bin, execArgs, {
-          env,
-          timeoutMs: effectiveTimeoutMs + 1000,
-          outputLimit: MAX_RESEARCH_OUTPUT_BYTES + 1024,
-        })
-        const durationMs = Date.now() - startedAt
-        const timedOut =
-          res.timedOut || res.code === 124 || (res.code === 137 && durationMs >= effectiveTimeoutMs - 50)
-        const capped = redactOutput(res.output)
-        return {
-          code: timedOut ? null : res.code,
-          output: capped.text,
-          truncated: res.truncated || capped.truncated,
-          timedOut,
-          durationMs,
-        }
-      } catch (err) {
-        if (aborted) throw err
-        throw err
-      } finally {
-        execOpts?.signal?.removeEventListener('abort', onAbort)
+      // Per-command signal ONLY terminates this single `docker exec` child process;
+      // it MUST NEVER close or destroy the Research container (session lifetime handles teardown).
+      const res = await runHeadCapped(bin, execArgs, {
+        env,
+        timeoutMs: effectiveTimeoutMs + 1000,
+        outputLimit: MAX_RESEARCH_OUTPUT_BYTES + 1024,
+        signal: execOpts?.signal,
+      })
+      const durationMs = Date.now() - startedAt
+      const timedOut =
+        res.timedOut ||
+        res.aborted ||
+        res.code === 124 ||
+        (res.code === 137 && durationMs >= effectiveTimeoutMs - 50)
+      const capped = redactOutput(res.output)
+      return {
+        code: timedOut ? null : res.code,
+        output: capped.text,
+        truncated: res.truncated || capped.truncated,
+        timedOut,
+        durationMs,
       }
     },
     close,
@@ -1075,8 +1134,9 @@ export async function openResearchContainer(
 }
 
 /**
- * Startup/orphan cleanup hook: destroys any leftover containers labeled as research containers
- * and removes stale `research-*` temporary copies under `<stateDir>/research-tmp`.
+ * Startup/orphan cleanup hook: destroys leftover containers labeled as research containers
+ * (scoped to `stateDir` whenever provided) and removes stale `research-*` temporary copies
+ * under `<stateDir>/research-tmp`.
  */
 export async function reapResearchContainers(
   options: { stateDir?: string; tempBaseDir?: string; docker?: string } = {},
@@ -1086,9 +1146,13 @@ export async function reapResearchContainers(
   let containersRemoved = 0
   let tempDirsRemoved = 0
 
+  const filters = ['--filter', `label=${RESEARCH_LABEL_KIND}`]
+  if (options.stateDir) {
+    filters.push('--filter', `label=${researchStateLabel(options.stateDir)}`)
+  }
   const listed = await run(
     bin,
-    ['ps', '-aq', '--filter', `label=${RESEARCH_LABEL_KIND}`],
+    ['ps', '-aq', ...filters],
     { env, timeoutMs: 10_000 },
   ).catch(() => null)
   if (listed && listed.code === 0 && listed.output.trim()) {

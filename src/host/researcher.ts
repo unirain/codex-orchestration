@@ -498,6 +498,11 @@ export class ResearcherScheduler {
     await this.acquireSlot()
     const startedAt = this.now()
     const deadline = Date.now() + this.timeoutMs
+    const sessionAbort = new AbortController()
+    const sessionTimer = setTimeout(() => {
+      sessionAbort.abort(new Error(`Research session exceeded ${this.timeoutMs}ms lifetime`))
+    }, Math.max(10, this.timeoutMs))
+    sessionTimer.unref?.()
     let mode: ResearcherMode = 'host_readonly'
     let degraded = false
     let degradeReason: ResearcherDegradeReason | null = null
@@ -512,14 +517,14 @@ export class ResearcherScheduler {
       if (this.containerProvider && !request.forceHostReadonly) {
         try {
           const openTimed = await runWithTimeout(
-            (signal) =>
+            () =>
               this.containerProvider!.open({
                 runId,
                 repoDir: this.repoDir,
                 maxCopyBytes: this.maxCopyBytes,
                 maxCopyFiles: this.maxCopyFiles,
                 timeoutMs: Math.max(10, deadline - Date.now()),
-                signal,
+                signal: sessionAbort.signal,
               }),
             Math.max(10, deadline - Date.now()),
           )
@@ -554,6 +559,8 @@ export class ResearcherScheduler {
       }
 
       // Wrap container command execution with per-command timeout, 64 KiB cap, and redaction.
+      // Give the outer timeout a +2s grace buffer above the container's inner `timeoutMs` so a slow
+      // command is killed cleanly by the container without racing or tearing down the session container.
       const execReadonly = container
         ? async (command: string, requestedTimeoutMs?: number): Promise<ResearchCommandOutput> => {
             const remaining = Math.max(10, deadline - Date.now())
@@ -563,10 +570,11 @@ export class ResearcherScheduler {
                 ? Math.min(requestedTimeoutMs, this.commandTimeoutMs)
                 : this.commandTimeoutMs,
             )
+            const outerTimeoutMs = Math.min(remaining, cmdTimeout + 2_000)
             try {
               const timed = await runWithTimeout(
                 (signal) => container!.execReadonly(command, { timeoutMs: cmdTimeout, signal }),
-                cmdTimeout,
+                outerTimeoutMs,
               )
               if (timed.timedOut) {
                 return {
@@ -829,6 +837,8 @@ export class ResearcherScheduler {
         error: redact(err instanceof Error ? err.message : String(err), secrets),
       })
     } finally {
+      clearTimeout(sessionTimer)
+      sessionAbort.abort(new Error('Research session ended'))
       await session?.close?.()
       await container?.close?.()
       this.releaseSlot()

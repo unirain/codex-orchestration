@@ -1,7 +1,11 @@
+import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
-import { join } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
+import { promisify } from 'node:util'
 import { openDomain, terminalTrigger } from '../domain.ts'
+
+const execFileAsync = promisify(execFile)
 import type { Domain, Effect } from '../domain.ts'
 import { key } from '../core/ids.ts'
 import { waitsForPerson, type Ticket } from '../core/model.ts'
@@ -805,6 +809,7 @@ export class Host {
     protectedFiles: string[]
     allowedTestPaths: string[]
     verifyCommands: string[]
+    targetBaseBranch: string | null
     targetBaseRef: string
     workspace: PriorAttemptWorkspace | undefined
   } | null {
@@ -837,9 +842,13 @@ export class Host {
       }
     }
     const workspace = this.resolveTicketWorkspace(ticketId)
-    const metaBase = typeof originTrigger?.meta?.baseBranch === 'string' ? originTrigger.meta.baseBranch : null
+    const metaBase =
+      typeof originTrigger?.meta?.baseBranch === 'string' && originTrigger.meta.baseBranch.trim()
+        ? originTrigger.meta.baseBranch.trim()
+        : null
     const cfgBase = this.config.prepare?.kind === 'git' ? this.config.prepare.baseBranch : undefined
-    const targetBaseRef = workspace?.baseCommit || workspace?.baseBranch || metaBase || cfgBase || 'HEAD~1'
+    const targetBaseBranch = workspace?.baseBranch || metaBase || cfgBase || null
+    const targetBaseRef = targetBaseBranch || workspace?.baseCommit || 'HEAD~1'
     const bundleSha256 =
       deliverable?.planBundleSha256 ??
       manifestBundleSha ??
@@ -855,9 +864,157 @@ export class Host {
       protectedFiles: deliverable ? deliverable.protectedFiles : manifestProtected,
       allowedTestPaths: deliverable ? deliverable.allowedTestPaths : manifestAllowedTests,
       verifyCommands: deliverable ? deliverable.verifyCommands : manifestCommands,
+      targetBaseBranch,
       targetBaseRef,
       workspace,
     }
+  }
+  /**
+   * Refreshes and resolves the live target base branch ref inside `workspace.gitDir` so 3-dot
+   * merge-base diffs (`{targetBaseRef}...HEAD`) compare strictly against the live tip of
+   * `targetBaseBranch` rather than a frozen spawn-time `workspace.baseCommit` (Spec v0.3 Constraint #3).
+   * Falls back to `workspace.baseCommit` only when the live base ref cannot be fetched or resolved.
+   */
+  private async resolveLiveTargetBaseRef(
+    workspace: PriorAttemptWorkspace,
+    targetBaseBranch: string | null,
+  ): Promise<string> {
+    const fallback = workspace.baseCommit || 'HEAD~1'
+    const branch = targetBaseBranch?.trim() ?? ''
+    if (
+      !branch ||
+      branch.startsWith('-') ||
+      branch.includes('..') ||
+      branch.includes(':') ||
+      !/^[A-Za-z0-9._/@{}~^+-]+$/.test(branch)
+    ) {
+      return fallback
+    }
+
+    const gitBin = this.gitPath ?? 'git'
+    const gh = this.config.github
+    const baseGitEnv: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH ?? '/usr/bin:/bin:/usr/local/bin',
+      HOME: '/dev/null',
+      LANG: 'C',
+      LC_ALL: 'C',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_TERMINAL_PROMPT: '0',
+      GIT_OPTIONAL_LOCKS: '0',
+      GIT_NO_REPLACE_OBJECTS: '1',
+    }
+    const remoteGitEnv: NodeJS.ProcessEnv = gh
+      ? {
+          ...baseGitEnv,
+          GH_CONFIG_DIR: gh.configDir,
+          GH_HOST: 'github.com',
+          GIT_CONFIG_COUNT: '1',
+          GIT_CONFIG_KEY_0: 'credential.https://github.com.helper',
+          GIT_CONFIG_VALUE_0: '!' + "'" + gh.gh.replaceAll("'", "'\\''") + "'" + ' auth git-credential',
+        }
+      : baseGitEnv
+
+    const runGitQuiet = async (
+      args: string[],
+      opts: { cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number } = {},
+    ): Promise<{ ok: boolean; stdout: string }> => {
+      try {
+        const res = await execFileAsync(
+          gitBin,
+          ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args],
+          {
+            cwd: opts.cwd,
+            env: opts.env ?? baseGitEnv,
+            timeout: opts.timeoutMs ?? 20_000,
+            killSignal: 'SIGKILL',
+            maxBuffer: 4 * 1024 * 1024,
+            encoding: 'utf8',
+          },
+        )
+        return { ok: true, stdout: String(res.stdout ?? '').trim() }
+      } catch {
+        return { ok: false, stdout: '' }
+      }
+    }
+
+    const validBranch = await runGitQuiet(['check-ref-format', '--branch', branch], { timeoutMs: 5_000 })
+    if (!validBranch.ok) return fallback
+
+    const targetGitArgs = workspace.gitDir ? ['--git-dir', workspace.gitDir] : ['-C', workspace.directory]
+    const targetCwd = existsSync(workspace.directory) ? workspace.directory : this.dir
+    const remoteRef = `refs/remotes/origin/${branch}`
+
+    let originUrl: string | null = null
+    if (existsSync(this.config.repoDir)) {
+      const originRes = await runGitQuiet(['-C', this.config.repoDir, 'remote', 'get-url', 'origin'], {
+        timeoutMs: 5_000,
+      })
+      if (originRes.ok && originRes.stdout && !originRes.stdout.startsWith('-')) {
+        const raw = originRes.stdout
+        if (
+          !/^[a-zA-Z][a-zA-Z0-9+.\-]*:\/\//.test(raw) &&
+          !/^[^/]+@[^:]+:/.test(raw) &&
+          !isAbsolute(raw)
+        ) {
+          originUrl = resolve(this.config.repoDir, raw)
+        } else {
+          originUrl = raw
+        }
+      }
+    }
+
+    // 1. Fetch live refs/heads/<branch> from origin into refs/remotes/origin/<branch> in workspace.gitDir.
+    let fetched = false
+    if (originUrl) {
+      const fetchOrigin = await runGitQuiet(
+        [...targetGitArgs, 'fetch', '--no-tags', '--quiet', '--', originUrl, `+refs/heads/${branch}:${remoteRef}`],
+        { cwd: targetCwd, env: remoteGitEnv, timeoutMs: 20_000 },
+      )
+      fetched = fetchOrigin.ok
+    }
+
+    // 2. Graceful offline/local fallback: fast-forward refs/remotes/origin/<branch> from local repoDir.
+    if (!fetched && existsSync(this.config.repoDir)) {
+      const tryLocalRemote = await runGitQuiet(
+        [...targetGitArgs, 'fetch', '--no-tags', '--quiet', '--', this.config.repoDir, `${remoteRef}:${remoteRef}`],
+        { cwd: targetCwd, timeoutMs: 10_000 },
+      )
+      if (tryLocalRemote.ok) {
+        fetched = true
+      } else {
+        const tryLocalHead = await runGitQuiet(
+          [
+            ...targetGitArgs,
+            'fetch',
+            '--no-tags',
+            '--quiet',
+            '--',
+            this.config.repoDir,
+            `refs/heads/${branch}:${remoteRef}`,
+          ],
+          { cwd: targetCwd, timeoutMs: 10_000 },
+        )
+        fetched = tryLocalHead.ok
+      }
+    }
+
+    // 3. Resolve live ref inside workspace.gitDir; fall back to frozen baseCommit ONLY if unreachable/unresolvable.
+    const remoteCheck = await runGitQuiet(
+      [...targetGitArgs, 'rev-parse', '--verify', '--quiet', `${remoteRef}^{commit}`],
+      { cwd: targetCwd, timeoutMs: 5_000 },
+    )
+    if (remoteCheck.ok && /^[a-f0-9]{40}$/i.test(remoteCheck.stdout)) {
+      return remoteRef
+    }
+    const localCheck = await runGitQuiet(
+      [...targetGitArgs, 'rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`],
+      { cwd: targetCwd, timeoutMs: 5_000 },
+    )
+    if (localCheck.ok && /^[a-f0-9]{40}$/i.test(localCheck.stdout)) {
+      return `refs/heads/${branch}`
+    }
+    return fallback
   }
   private async assertDerivedTicketVerified(ticketId: string): Promise<void> {
     const vctx = this.resolveDerivedTicketVerificationContext(ticketId)
@@ -969,7 +1126,12 @@ export class Host {
     })
     const bundleSha256 =
       vctx?.bundleSha256 ?? createHash('sha256').update(`standalone:${ticketId}`).digest('hex')
-    const targetBaseRef = vctx?.targetBaseRef ?? workspace.baseCommit ?? workspace.baseBranch ?? 'HEAD~1'
+    const targetBaseBranch =
+      vctx?.targetBaseBranch ??
+      workspace.baseBranch ??
+      (this.config.prepare?.kind === 'git' ? this.config.prepare.baseBranch : undefined) ??
+      null
+    const targetBaseRef = await this.resolveLiveTargetBaseRef(workspace, targetBaseBranch)
     const idempotencyKey = options.idempotencyKey?.trim() || null
 
     if (idempotencyKey) {
@@ -1277,6 +1439,7 @@ export class Host {
         roundTimeoutMs: req.timeoutMs,
         artifactDir: reviewsDir,
         docker: this.dockerBin,
+        gitPath: this.gitPath,
         secrets,
       })
     } catch (err) {
@@ -1339,13 +1502,27 @@ export class Host {
           }
         },
         onEvent: (e) => {
-          if (e.type === 'usage') {
+          if (e.type === 'started') {
+            this.traces.bindTurnRun(
+              e.assignmentId,
+              req.ticketId,
+              e.threadId,
+              e.turnId,
+              actualModel ?? modelChoice ?? null,
+            )
+          } else if (e.type === 'usage') {
             this.supervision.recordUsage({
               role: 'verifier-test',
               ticketId: req.ticketId,
               threadId: e.threadId,
               turnId: e.turnId,
               total: e.totalTokens,
+            })
+            this.traces.recordTurnUsage(req.ticketId, e.turnId, {
+              threadId: e.threadId,
+              totalTokens: e.totalTokens,
+              totalUsage: e.totalUsage,
+              lastUsage: e.lastUsage,
             })
           }
         },
@@ -1531,12 +1708,26 @@ export class Host {
             }
           },
           onEvent: (e) => {
-            if (e.type === 'usage') {
+            if (e.type === 'started') {
+              this.traces.bindTurnRun(
+                e.assignmentId,
+                ticketId,
+                e.threadId,
+                e.turnId,
+                actualModel ?? modelChoice ?? null,
+              )
+            } else if (e.type === 'usage') {
               this.supervision.recordUsage({
                 role: 'verifier-check',
                 threadId: e.threadId,
                 turnId: e.turnId,
                 total: e.totalTokens,
+              })
+              this.traces.recordTurnUsage(ticketId, e.turnId, {
+                threadId: e.threadId,
+                totalTokens: e.totalTokens,
+                totalUsage: e.totalUsage,
+                lastUsage: e.lastUsage,
               })
             }
           },
@@ -1560,6 +1751,7 @@ export class Host {
         }
         this.activeVerifierChecks.set(assignmentId, runState)
         const spanId = `verifier-check:${runId}`
+        let activeSpanId = spanId
         this.traces.startSpan({
           id: spanId,
           owner: ticketId,
@@ -1582,6 +1774,27 @@ export class Host {
           model: actualModel,
           runTurn: async (prompt, attempt, signal) => {
             runState.submitted = undefined
+            if (attempt === 'format_repair') {
+              this.traces.finishSpan(activeSpanId, { status: 'completed', model: actualModel })
+              activeSpanId = `${spanId}:repair`
+              this.traces.startSpan({
+                id: activeSpanId,
+                owner: ticketId,
+                role: 'verifier-check',
+                component: 'Verifier-Check',
+                kind: 'turn',
+                name: 'verifier.check',
+                initiativeId: packet.initiativeId,
+                ticketId,
+                assignmentId,
+                sessionRef: opened.threadId,
+                provider: cfg.provider,
+                model: actualModel,
+                requestedModel: modelChoice ?? null,
+                status: 'running',
+                request: { runId, ticketId, verifiedCommit: packet.verifiedCommit, attempt },
+              })
+            }
             const onAbort = () => {
               void session.interrupt().catch(() => {})
             }
@@ -1599,7 +1812,7 @@ export class Host {
             }
           },
           close: async () => {
-            this.traces.finishSpan(spanId, {
+            this.traces.finishSpan(activeSpanId, {
               status: runState.submitted ? 'completed' : 'failed',
               model: actualModel,
               ...(runState.submitted ? { response: { verdict: runState.submitted.verdict } } : {}),
@@ -1613,7 +1826,7 @@ export class Host {
   }
   private createResearcherContainerProvider(): ResearchContainerProvider {
     return {
-      open: async ({ runId, repoDir, maxCopyBytes, maxCopyFiles, timeoutMs }) => {
+      open: async ({ runId, repoDir, maxCopyBytes, maxCopyFiles, timeoutMs, signal }) => {
         try {
           const container = await openResearchContainer({
             repoDir,
@@ -1623,6 +1836,7 @@ export class Host {
             maxCopyBytes,
             maxCopyFiles,
             lifetimeMs: timeoutMs,
+            sessionSignal: signal,
             docker: this.dockerBin,
             gitPath: this.gitPath,
             secrets: this.secretsList(),
@@ -1709,12 +1923,26 @@ export class Host {
             }
           },
           onEvent: (e) => {
-            if (e.type === 'usage') {
+            if (e.type === 'started') {
+              this.traces.bindTurnRun(
+                e.assignmentId,
+                owner,
+                e.threadId,
+                e.turnId,
+                actualModel ?? modelChoice ?? null,
+              )
+            } else if (e.type === 'usage') {
               this.supervision.recordUsage({
                 role: 'researcher',
                 threadId: e.threadId,
                 turnId: e.turnId,
                 total: e.totalTokens,
+              })
+              this.traces.recordTurnUsage(owner, e.turnId, {
+                threadId: e.threadId,
+                totalTokens: e.totalTokens,
+                totalUsage: e.totalUsage,
+                lastUsage: e.lastUsage,
               })
             }
           },
@@ -1737,6 +1965,7 @@ export class Host {
           execReadonly,
         })
         const spanId = `researcher:${runId}`
+        let activeSpanId = spanId
         this.traces.startSpan({
           id: spanId,
           owner,
@@ -1758,6 +1987,26 @@ export class Host {
           model: actualModel,
           runTurn: async (prompt, attempt, signal) => {
             lastMessageText = ''
+            if (attempt === 'format_repair') {
+              this.traces.finishSpan(activeSpanId, { status: 'completed', model: actualModel })
+              activeSpanId = `${spanId}:repair`
+              this.traces.startSpan({
+                id: activeSpanId,
+                owner,
+                role: 'researcher',
+                component: 'Researcher',
+                kind: 'turn',
+                name: 'researcher.inspect',
+                initiativeId,
+                assignmentId,
+                sessionRef: opened.threadId,
+                provider: cfg.provider,
+                model: actualModel,
+                requestedModel: modelChoice ?? null,
+                status: 'running',
+                request: { runId, mode, attempt },
+              })
+            }
             const onAbort = () => {
               void session.interrupt().catch(() => {})
             }
@@ -1775,7 +2024,7 @@ export class Host {
             }
           },
           close: async () => {
-            this.traces.finishSpan(spanId, { status: 'completed', model: actualModel })
+            this.traces.finishSpan(activeSpanId, { status: 'completed', model: actualModel })
             this.activeResearchers.delete(assignmentId)
             await session.close().catch(() => {})
           },
@@ -2015,7 +2264,9 @@ export class Host {
           }
         },
         onEvent: (e) => {
-          if (e.type === 'usage') {
+          if (e.type === 'started') {
+            this.traces.bindTurnRun(e.assignmentId, owner, e.threadId, e.turnId, actualModel ?? evalModel ?? null)
+          } else if (e.type === 'usage') {
             this.supervision.recordUsage({
               role: 'evaluator',
               threadId: e.threadId,

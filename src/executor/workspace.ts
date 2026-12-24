@@ -175,6 +175,19 @@ async function prepare(o: PrepareOptions, root: string): Promise<Workspace> {
       await git(['init', '--bare', '--quiet', privateRepo])
       await git(['--git-dir', privateRepo, 'fetch', '--no-tags', '--', remote, `refs/heads/${source}`])
       const commit = await git(['--git-dir', privateRepo, 'rev-parse', 'FETCH_HEAD^{commit}'])
+      if (source === base) {
+        await git(['--git-dir', privateRepo, 'update-ref', `refs/remotes/origin/${base}`, commit])
+      } else {
+        await git([
+          '--git-dir',
+          privateRepo,
+          'fetch',
+          '--no-tags',
+          '--',
+          remote,
+          `+refs/heads/${base}:refs/remotes/origin/${base}`,
+        ]).catch(() => {})
+      }
       const branch = 'ticket/' + ticketKey(o.ticketId).slice(0, 24)
       await git(['--git-dir', privateRepo, 'worktree', 'add', '--quiet', '-b', branch, dir, commit])
       const gitDir = await git(['rev-parse', '--absolute-git-dir'], dir)

@@ -11,7 +11,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs'
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { authority } from './container/proxy.mjs'
@@ -22,9 +22,36 @@ import { ticketKey } from './workspace.ts'
 export const DEFAULT_VERIFICATION_ROUND_TIMEOUT_MS = 20 * 60 * 1000 // 20 minutes
 export const MAX_VERIFICATION_ROUND_TIMEOUT_MS = 20 * 60 * 1000
 export const VERIFICATION_LABEL_KIND = 'local.codex-orchestration.kind=verification'
+export const VERIFICATION_STATE_LABEL_KEY = 'local.codex-orchestration.state'
 export const VERIFIER_STAGE1_PATCH_FILE = 'verifier-stage1.patch'
 export const VERIFIER_STAGE1_LOG_FILE = 'verifier-stage1.log'
 export const VERIFIER_STAGE1_AUDIT_FILE = 'verifier-stage1-audit.json'
+
+function canonicalStateDir(stateDir: string): string {
+  const resolved = resolve(stateDir)
+  try {
+    return realpathSync(resolved)
+  } catch {
+    const tail: string[] = []
+    let cur = resolved
+    while (true) {
+      const parent = dirname(cur)
+      if (parent === cur) return resolved
+      tail.unshift(basename(cur))
+      cur = parent
+      try {
+        return join(realpathSync(cur), ...tail)
+      } catch {
+        continue
+      }
+    }
+  }
+}
+
+export function verificationStateLabel(stateDir: string): string {
+  const hash = createHash('sha256').update(canonicalStateDir(stateDir)).digest('hex').slice(0, 24)
+  return `${VERIFICATION_STATE_LABEL_KEY}=${hash}`
+}
 
 const serviceUid = '61000'
 const gatewayUid = '61001'
@@ -1106,9 +1133,11 @@ export async function openVerificationRuntime(
   const realWorkDir = realpathSync(workDir)
 
   const runId = options.runId ?? randomUUID()
-  const ticketTag = ticketKey(realpathSync(stateDir) + '\0' + options.ticketId).slice(0, 24)
+  const canonicalDir = canonicalStateDir(stateDir)
+  const stateLabel = verificationStateLabel(stateDir)
+  const ticketTag = ticketKey(canonicalDir + '\0' + options.ticketId).slice(0, 24)
   const runTag = createHash('sha256')
-    .update(`${realpathSync(stateDir)}\0${options.ticketId}\0${runId}`)
+    .update(`${canonicalDir}\0${options.ticketId}\0${runId}`)
     .digest('hex')
     .slice(0, 24)
   const containerName = `orch-verify-${runTag}`
@@ -1170,6 +1199,8 @@ export async function openVerificationRuntime(
     '--label',
     VERIFICATION_LABEL_KIND,
     '--label',
+    stateLabel,
+    '--label',
     verifyLabel,
     '--label',
     ticketLabel,
@@ -1190,6 +1221,8 @@ export async function openVerificationRuntime(
       'create',
       '--label',
       VERIFICATION_LABEL_KIND,
+      '--label',
+      stateLabel,
       '--label',
       verifyLabel,
       '--label',
@@ -1576,8 +1609,9 @@ export async function openVerificationRuntime(
 }
 
 /**
- * Startup/orphan cleanup hook: removes any leftover containers/volumes labeled as verification
- * runtimes and deletes stale `verify-*` cloned worktrees under `<stateDir>/verification-tmp`.
+ * Startup/orphan cleanup hook: removes leftover containers/volumes labeled as verification
+ * runtimes (scoped to `stateDir` whenever provided) and deletes stale `verify-*` cloned
+ * worktrees under `<stateDir>/verification-tmp`.
  */
 export async function reapVerificationRuntimes(
   options: { stateDir?: string; tempBaseDir?: string; docker?: string } = {},
@@ -1588,9 +1622,14 @@ export async function reapVerificationRuntimes(
   let volumesRemoved = 0
   let tempDirsRemoved = 0
 
+  const filters = ['--filter', `label=${VERIFICATION_LABEL_KIND}`]
+  if (options.stateDir) {
+    filters.push('--filter', `label=${verificationStateLabel(options.stateDir)}`)
+  }
+
   const listedContainers = await run(
     bin,
-    ['ps', '-aq', '--filter', `label=${VERIFICATION_LABEL_KIND}`],
+    ['ps', '-aq', ...filters],
     { env, timeoutMs: 10_000 },
   ).catch(() => null)
   if (listedContainers && listedContainers.code === 0 && listedContainers.output.trim()) {
@@ -1602,7 +1641,7 @@ export async function reapVerificationRuntimes(
 
   const listedVolumes = await run(
     bin,
-    ['volume', 'ls', '-q', '--filter', `label=${VERIFICATION_LABEL_KIND}`],
+    ['volume', 'ls', '-q', ...filters],
     { env, timeoutMs: 10_000 },
   ).catch(() => null)
   if (listedVolumes && listedVolumes.code === 0 && listedVolumes.output.trim()) {

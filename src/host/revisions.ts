@@ -1521,8 +1521,6 @@ export class RevisionManager {
 
       if (input.planGraph) {
         const gateIdSet = new Set(input.planGraph.gates.map((g) => g.id))
-        const prevGates = this.initiatives.listGates(init.id, { revisionId: prevApproved.revisionId })
-        const approvedGateIds = new Set(prevGates.filter((g) => g.status === 'approved').map((g) => g.gateId))
 
         for (const gate of input.planGraph.gates) {
           this.initiatives.upsertGate({
@@ -1536,6 +1534,11 @@ export class RevisionManager {
             status: 'pending',
           })
         }
+
+        // Compute gate readiness strictly against the new revision's own gates (which start pending),
+        // never carrying over rev-(n-1) approvals into rev-n initialStatus.
+        const newRevGates = this.initiatives.listGates(init.id, { revisionId: draft.revisionId })
+        const approvedGateIds = new Set(newRevGates.filter((g) => g.status === 'approved').map((g) => g.gateId))
 
         for (const delNode of input.planGraph.deliverables) {
           const running = runningByDelId.get(delNode.id)
