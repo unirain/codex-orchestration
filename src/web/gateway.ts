@@ -132,6 +132,18 @@ function safeDecode(segment: string): string {
   }
 }
 
+function isSameOriginReferer(req: IncomingMessage, boundPort: number): boolean {
+  const referer = req.headers.referer
+  if (typeof referer !== 'string' || !referer.trim()) return true
+  try {
+    const parsed = new URL(referer.trim())
+    const origin = parsed.origin.toLowerCase()
+    return origin === `http://127.0.0.1:${boundPort}` || origin === `http://localhost:${boundPort}`
+  } catch {
+    return false
+  }
+}
+
 function serveStatic(distDir: string, pathname: string, rawPath: string, res: ServerResponse) {
   let decoded: string
   try {
@@ -268,7 +280,7 @@ export async function createWebGateway(options: WebGatewayOptions = {}): Promise
       const pathname = urlObj.pathname
 
       if (req.method === 'POST' || pathname === '/api/v1/stream' || pathname === '/api/v1/session') {
-        if (!isSameOriginRequest(req, boundPort)) {
+        if (!isSameOriginRequest(req, boundPort) || !isSameOriginReferer(req, boundPort)) {
           sendError(res, 403, 'FORBIDDEN_ORIGIN', 'Cross-origin request rejected')
           return
         }
@@ -554,6 +566,33 @@ export async function createWebGateway(options: WebGatewayOptions = {}): Promise
           return
         }
 
+        const initPlanPreviewMatch = /^initiatives\/([^/]+)\/plan-preview$/.exec(rest)
+        if (req.method === 'GET' && initPlanPreviewMatch) {
+          const initiative = safeDecode(initPlanPreviewMatch[1])
+          const entry = pool.requireEntry(repoKey)
+          const result = await pool.command(repoKey, 'initiative-plan-preview', {
+            repo: entry.repository,
+            initiative,
+          })
+          sendJson(res, 200, result)
+          return
+        }
+
+        const initEvalReadMatch = /^initiatives\/([^/]+)\/eval$/.exec(rest)
+        if (req.method === 'GET' && initEvalReadMatch) {
+          const initiative = safeDecode(initEvalReadMatch[1])
+          const entry = pool.requireEntry(repoKey)
+          const docPath = urlObj.searchParams.get('docPath')?.trim() || undefined
+          const result = await pool.command(repoKey, 'initiative-eval', {
+            repo: entry.repository,
+            initiative,
+            ...(docPath ? { docPath } : {}),
+            mode: 'read',
+          })
+          sendJson(res, 200, result)
+          return
+        }
+
         const initShowMatch = /^initiatives\/([^/]+)$/.exec(rest)
         if (req.method === 'GET' && initShowMatch) {
           const initiative = safeDecode(initShowMatch[1])
@@ -680,7 +719,10 @@ export async function createWebGateway(options: WebGatewayOptions = {}): Promise
             return
           }
 
-          const initActionMatch = /^initiatives\/([^/]+)\/(message|approve|spawn|archive)$/.exec(rest)
+          const initActionMatch =
+            /^initiatives\/([^/]+)\/(message|approve|spawn|archive|waive|eval|gate-approve|deliverable-recover)$/.exec(
+              rest,
+            )
           if (initActionMatch) {
             const initiative = safeDecode(initActionMatch[1])
             const op = initActionMatch[2]
@@ -693,6 +735,86 @@ export async function createWebGateway(options: WebGatewayOptions = {}): Promise
                   id: body.id,
                   initiative,
                   text: body.text,
+                },
+                { notifyAfter: true, autoStart: true },
+              )
+              sendJson(res, 200, result)
+              return
+            }
+            if (op === 'waive') {
+              const result = await pool.command(
+                repoKey,
+                'initiative-waive',
+                {
+                  repo: entry.repository,
+                  id: body.id,
+                  initiative,
+                  kind: body.kind,
+                  target: body.target,
+                  ...(body.targetSha256 !== undefined ? { targetSha256: body.targetSha256 } : {}),
+                  reason: body.reason,
+                  ...(body.waivedBy !== undefined ? { waivedBy: body.waivedBy } : {}),
+                  ...(body.waiverId !== undefined ? { waiverId: body.waiverId } : {}),
+                },
+                { notifyAfter: true, autoStart: true },
+              )
+              sendJson(res, 200, result)
+              return
+            }
+            if (op === 'eval') {
+              req.setTimeout(130_000)
+              const result = await pool.command(
+                repoKey,
+                'initiative-eval',
+                {
+                  repo: entry.repository,
+                  id: body.id,
+                  initiative,
+                  docPath: body.docPath,
+                  ...(body.workType !== undefined ? { workType: body.workType } : {}),
+                  ...(body.autoRevise !== undefined ? { autoRevise: body.autoRevise } : {}),
+                  mode: 'run',
+                },
+                { notifyAfter: true, autoStart: true },
+              )
+              sendJson(res, 200, result)
+              return
+            }
+            if (op === 'gate-approve') {
+              const result = await pool.command(
+                repoKey,
+                'initiative-gate-approve',
+                {
+                  repo: entry.repository,
+                  id: body.id,
+                  initiative,
+                  gateId: body.gateId,
+                  ...(body.revisionId !== undefined ? { revisionId: body.revisionId } : {}),
+                  ...(body.planBundleSha256 !== undefined ? { planBundleSha256: body.planBundleSha256 } : {}),
+                  ...(body.note !== undefined ? { note: body.note } : {}),
+                  ...(body.approver !== undefined ? { approver: body.approver } : {}),
+                },
+                { notifyAfter: true, autoStart: true },
+              )
+              sendJson(res, 200, result)
+              return
+            }
+            if (op === 'deliverable-recover') {
+              const result = await pool.command(
+                repoKey,
+                'initiative-deliverable-recover',
+                {
+                  repo: entry.repository,
+                  id: body.id,
+                  initiative,
+                  deliverableId: body.deliverableId,
+                  action: body.action,
+                  ...(body.upstreamDeliverableId !== undefined
+                    ? { upstreamDeliverableId: body.upstreamDeliverableId }
+                    : {}),
+                  ...(body.reason !== undefined ? { reason: body.reason } : {}),
+                  ...(body.actor !== undefined ? { actor: body.actor } : {}),
+                  ...(body.revisionId !== undefined ? { revisionId: body.revisionId } : {}),
                 },
                 { notifyAfter: true, autoStart: true },
               )
@@ -724,7 +846,9 @@ export async function createWebGateway(options: WebGatewayOptions = {}): Promise
                   id: body.id,
                   initiative,
                   approvalId: body.approvalId,
-                  tasks: body.tasks,
+                  ...(body.deliverables !== undefined ? { deliverables: body.deliverables } : {}),
+                  ...(body.tasks !== undefined ? { tasks: body.tasks } : {}),
+                  ...(body.skipGates !== undefined ? { skipGates: body.skipGates } : {}),
                 },
                 { notifyAfter: true, autoStart: true },
               )
