@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "id": "20261224T063811Z-0dc51d",
+  "ticket": "design-to-impl-pipeline",
+  "type": "task",
+  "at": "2026-12-24T06:38:11Z",
+  "seq": 1798094291018587000,
+  "branch": "work/design-to-impl-mvp1-gateway",
+  "data": {
+    "task": "TASK-007",
+    "status": "Done",
+    "commit": "",
+    "note": "Implemented MVP-1 Web Gateway routes, §3 error mapping, 7-role/GATE/behindBase SSE propagation, and legacy degradation"
+  }
+}
