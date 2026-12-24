@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 
 export const INITIATIVE_STAGES = [
@@ -98,6 +98,260 @@ export const PLAN_BUNDLE_DOC_PATH = '__plan_bundle__'
 /** Pre-MVP-0 single-file plan approvals. They are fail-closed and must be re-approved once as a bundle. */
 export const LEGACY_PLAN_DOC_PATH = 'plan.md'
 export const INVALID_PLAN_APPROVAL_TARGET = 'INVALID_PLAN_APPROVAL_TARGET'
+export const IDEMPOTENCY_CONFLICT = 'IDEMPOTENCY_CONFLICT'
+export const STALE_GATE_PLAN_BUNDLE = 'STALE_GATE_PLAN_BUNDLE'
+export const DEFAULT_REVISION_ID = 'rev-1'
+
+export const WAIVER_KINDS = [
+  'stage',
+  'structure',
+  'eval',
+  'verifier',
+  'dependency',
+  'base_drift',
+] as const
+
+export type InitiativeWaiverKind = (typeof WAIVER_KINDS)[number]
+
+export interface InitiativeWaiver {
+  id: string
+  initiativeId: string
+  kind: InitiativeWaiverKind
+  target: string
+  targetSha256: string | null
+  reason: string
+  waivedBy: string
+  waiverHash: string
+  idempotencyKey: string | null
+  payloadHash: string | null
+  createdAt: number
+}
+
+export interface RecordWaiverInput {
+  id?: string
+  initiativeId: string
+  kind: InitiativeWaiverKind
+  target: string
+  targetSha256?: string | null
+  reason: string
+  waivedBy: string
+  waiverHash?: string
+  idempotencyKey?: string | null
+  payloadHash?: string | null
+}
+
+export const EVAL_VERDICTS = ['READY', 'NOT READY', 'infra_error'] as const
+export type InitiativeEvalVerdict = (typeof EVAL_VERDICTS)[number]
+
+export const EVAL_BLOCKER_CLASSES = [
+  'none',
+  'doc_omission',
+  'human_decision',
+  'contradiction',
+] as const
+export type InitiativeEvalBlockerClass = (typeof EVAL_BLOCKER_CLASSES)[number]
+
+export interface InitiativeEvalRecord {
+  id: string
+  initiativeId: string
+  docPath: string
+  targetSha256: string
+  verdict: InitiativeEvalVerdict
+  score: number | null
+  dimensionScores: Record<string, unknown>
+  findings: unknown[]
+  needsHumanDecision: boolean
+  blockerClass: InitiativeEvalBlockerClass
+  round: number
+  whatWasNotChecked: string
+  reportPath: string | null
+  report: string
+  threadId: string | null
+  model: string | null
+  idempotencyKey: string | null
+  payloadHash: string | null
+  createdAt: number
+}
+
+export interface RecordEvalInput {
+  id?: string
+  initiativeId: string
+  docPath: string
+  targetSha256: string
+  verdict: InitiativeEvalVerdict
+  score?: number | null
+  dimensionScores?: Record<string, unknown>
+  findings?: readonly unknown[]
+  needsHumanDecision?: boolean
+  blockerClass?: InitiativeEvalBlockerClass
+  round?: number
+  whatWasNotChecked?: string
+  reportPath?: string | null
+  report?: string
+  threadId?: string | null
+  model?: string | null
+  idempotencyKey?: string | null
+  payloadHash?: string | null
+}
+
+export const DELIVERABLE_STATUSES = [
+  'pending',
+  'waiting_gate',
+  'waiting_dependency',
+  'blocked_base_drift',
+  'blocked_upstream',
+  'spawned',
+  'merged',
+  'superseded',
+] as const
+
+export type InitiativeDeliverableStatus = (typeof DELIVERABLE_STATUSES)[number]
+
+export interface InitiativeDeliverable {
+  id: string
+  initiativeId: string
+  deliverableId: string
+  revisionId: string
+  planBundleSha256: string
+  summary: string
+  tasks: string[]
+  dependsOn: string[]
+  gateAfter: string | null
+  expectedWriteSet: string[]
+  protectedFiles: string[]
+  allowedTestPaths: string[]
+  verifyCommands: string[]
+  status: InitiativeDeliverableStatus
+  ticketId: string | null
+  behindBase: boolean
+  humanNarrowing: string | null
+  supersededByTicketId: string | null
+  blockedReason: string | null
+  createdAt: number
+  updatedAt: number
+}
+
+export interface CreateDeliverableInput {
+  id?: string
+  initiativeId: string
+  deliverableId: string
+  revisionId?: string
+  planBundleSha256: string
+  summary: string
+  tasks: readonly string[]
+  dependsOn?: readonly string[]
+  gateAfter?: string | null
+  expectedWriteSet?: readonly string[]
+  protectedFiles?: readonly string[]
+  allowedTestPaths?: readonly string[]
+  verifyCommands?: readonly string[]
+  status?: InitiativeDeliverableStatus
+  ticketId?: string | null
+  behindBase?: boolean
+  humanNarrowing?: string | null
+  supersededByTicketId?: string | null
+  blockedReason?: string | null
+}
+
+export type UpsertDeliverableInput = CreateDeliverableInput
+
+export interface UpdateDeliverablePatch {
+  status?: InitiativeDeliverableStatus
+  ticketId?: string | null
+  behindBase?: boolean
+  humanNarrowing?: string | null
+  supersededByTicketId?: string | null
+  blockedReason?: string | null
+}
+
+export const GATE_STATUSES = ['pending', 'approved'] as const
+export type InitiativeGateStatus = (typeof GATE_STATUSES)[number]
+
+export interface InitiativeGate {
+  id: string
+  initiativeId: string
+  gateId: string
+  revisionId: string
+  planBundleSha256: string
+  dependsOn: string[]
+  evidence: string
+  unlocks: string[]
+  status: InitiativeGateStatus
+  approvedBy: string | null
+  approvedAt: number | null
+  approvalNote: string | null
+  idempotencyKey: string | null
+  payloadHash: string | null
+  createdAt: number
+  updatedAt: number
+}
+
+export interface CreateGateInput {
+  id?: string
+  initiativeId: string
+  gateId: string
+  revisionId?: string
+  planBundleSha256: string
+  dependsOn?: readonly string[]
+  evidence?: string
+  unlocks?: readonly string[]
+  status?: InitiativeGateStatus
+  approvedBy?: string | null
+  approvedAt?: number | null
+  approvalNote?: string | null
+  idempotencyKey?: string | null
+  payloadHash?: string | null
+}
+
+export type UpsertGateInput = CreateGateInput
+
+export interface ApproveGateInput {
+  id?: string
+  initiativeId?: string
+  gateId?: string
+  revisionId?: string
+  approvedBy: string
+  approvalNote?: string | null
+  expectedPlanBundleSha256?: string | null
+  idempotencyKey?: string | null
+  payloadHash?: string | null
+}
+
+export type ExecutionTestEntry =
+  | string
+  | {
+      command: string
+      status?: string
+      summary?: string
+      [key: string]: unknown
+    }
+
+export interface InitiativeExecutionReport {
+  id: string
+  initiativeId: string
+  deliverableId: string
+  ticketId: string
+  revisionId: string
+  summary: string
+  filesChanged: string[]
+  testsRun: ExecutionTestEntry[]
+  followups: string[]
+  reportMarkdown: string
+  createdAt: number
+}
+
+export interface RecordReportInput {
+  id?: string
+  initiativeId: string
+  deliverableId: string
+  ticketId: string
+  revisionId?: string
+  summary: string
+  filesChanged?: readonly string[]
+  testsRun?: readonly ExecutionTestEntry[]
+  followups?: readonly string[]
+  reportMarkdown?: string
+}
 
 /**
  * True for documents that belong to the plan bundle and therefore can only be approved through
@@ -379,9 +633,170 @@ export function isValidStage(stage: string): stage is InitiativeStage {
   return (INITIATIVE_STAGES as readonly string[]).includes(stage)
 }
 
+export function isValidWaiverKind(kind: string): kind is InitiativeWaiverKind {
+  return (WAIVER_KINDS as readonly string[]).includes(kind)
+}
+
+export function isValidEvalVerdict(verdict: string): verdict is InitiativeEvalVerdict {
+  return (EVAL_VERDICTS as readonly string[]).includes(verdict)
+}
+
+export function isValidEvalBlockerClass(blockerClass: string): blockerClass is InitiativeEvalBlockerClass {
+  return (EVAL_BLOCKER_CLASSES as readonly string[]).includes(blockerClass)
+}
+
+export function isValidDeliverableStatus(status: string): status is InitiativeDeliverableStatus {
+  return (DELIVERABLE_STATUSES as readonly string[]).includes(status)
+}
+
+export function isValidGateStatus(status: string): status is InitiativeGateStatus {
+  return (GATE_STATUSES as readonly string[]).includes(status)
+}
+
+const DELIVERABLE_TRANSITIONS: Record<InitiativeDeliverableStatus, ReadonlySet<InitiativeDeliverableStatus>> = {
+  pending: new Set([
+    'pending',
+    'waiting_gate',
+    'waiting_dependency',
+    'blocked_base_drift',
+    'blocked_upstream',
+    'spawned',
+    'superseded',
+  ]),
+  waiting_dependency: new Set([
+    'waiting_dependency',
+    'pending',
+    'waiting_gate',
+    'blocked_base_drift',
+    'blocked_upstream',
+    'spawned',
+    'superseded',
+  ]),
+  waiting_gate: new Set([
+    'waiting_gate',
+    'pending',
+    'waiting_dependency',
+    'blocked_base_drift',
+    'blocked_upstream',
+    'spawned',
+    'superseded',
+  ]),
+  blocked_upstream: new Set([
+    'blocked_upstream',
+    'pending',
+    'waiting_dependency',
+    'waiting_gate',
+    'blocked_base_drift',
+    'spawned',
+    'superseded',
+  ]),
+  blocked_base_drift: new Set([
+    'blocked_base_drift',
+    'pending',
+    'waiting_dependency',
+    'waiting_gate',
+    'spawned',
+    'superseded',
+  ]),
+  spawned: new Set(['spawned', 'merged', 'superseded']),
+  merged: new Set(['merged']),
+  superseded: new Set(['superseded']),
+}
+
+const IMMUTABLE_DELIVERABLE_STATUSES = new Set<InitiativeDeliverableStatus>(['spawned', 'merged', 'superseded'])
+
+export function canTransitionDeliverableStatus(
+  from: InitiativeDeliverableStatus,
+  to: InitiativeDeliverableStatus,
+): boolean {
+  if (!isValidDeliverableStatus(from) || !isValidDeliverableStatus(to)) return false
+  return DELIVERABLE_TRANSITIONS[from].has(to)
+}
+
+export function assertDeliverableStatusTransition(
+  from: InitiativeDeliverableStatus,
+  to: InitiativeDeliverableStatus,
+): void {
+  if (!isValidDeliverableStatus(to)) throw new Error('Unknown deliverable status: ' + String(to))
+  if (!canTransitionDeliverableStatus(from, to)) {
+    throw new Error(`Illegal deliverable status transition: ${from} -> ${to}`)
+  }
+}
+
+function canonicalStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value)
+  if (Array.isArray(value)) return '[' + value.map(canonicalStringify).join(',') + ']'
+  const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b))
+  return '{' + entries.map(([k, v]) => JSON.stringify(k) + ':' + canonicalStringify(v)).join(',') + '}'
+}
+
+function sha256Of(value: unknown): string {
+  return createHash('sha256').update(canonicalStringify(value)).digest('hex')
+}
+
+function requireNonEmpty(value: unknown, label: string): string {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new Error(`${label} is required`)
+  }
+  return value.trim()
+}
+
+function requireSha256(value: unknown, label: string): string {
+  const normalized = typeof value === 'string' ? value.trim().toLowerCase() : ''
+  if (!normalized || !SHA256_RE.test(normalized)) {
+    throw new Error(`${label} requires a valid SHA-256 hex digest`)
+  }
+  return normalized
+}
+
+function optionalSha256(value: string | null | undefined, label: string): string | null {
+  if (value === undefined || value === null) return null
+  return requireSha256(value, label)
+}
+
+function normalizeStringList(values: readonly string[] | undefined, label: string): string[] {
+  if (values === undefined) return []
+  if (!Array.isArray(values)) throw new Error(`${label} must be an array of strings`)
+  const out: string[] = []
+  for (const item of values) {
+    if (typeof item !== 'string' || !item.trim()) {
+      throw new Error(`${label} entries must be non-empty strings`)
+    }
+    out.push(item.trim())
+  }
+  return out
+}
+
+function normalizeTestsRun(values: readonly ExecutionTestEntry[] | undefined): ExecutionTestEntry[] {
+  if (values === undefined) return []
+  if (!Array.isArray(values)) throw new Error('testsRun must be an array')
+  const out: ExecutionTestEntry[] = []
+  for (const item of values) {
+    if (typeof item === 'string') {
+      if (!item.trim()) throw new Error('testsRun string entries must be non-empty')
+      out.push(item.trim())
+    } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+      const rec = item as Record<string, unknown>
+      if (typeof rec.command !== 'string' || !rec.command.trim()) {
+        throw new Error('testsRun object entries require a non-empty command')
+      }
+      out.push({ ...rec, command: rec.command.trim() })
+    } else {
+      throw new Error('testsRun entries must be strings or command objects')
+    }
+  }
+  return out
+}
+
+function normalizeRevisionId(revisionId?: string): string {
+  if (revisionId === undefined) return DEFAULT_REVISION_ID
+  return requireNonEmpty(revisionId, 'revisionId')
+}
+
 export class InitiativeStore {
   private readonly db: DatabaseSync
   private readonly now: () => number
+  private savepointSeq = 0
 
   constructor(db: DatabaseSync, options: { now?: () => number } = {}) {
     this.db = db
@@ -446,7 +861,137 @@ export class InitiativeStore {
         receipt TEXT NOT NULL,
         createdAt INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS host_initiative_waivers(
+        id TEXT PRIMARY KEY,
+        initiativeId TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        target TEXT NOT NULL,
+        targetSha256 TEXT,
+        reason TEXT NOT NULL,
+        waivedBy TEXT NOT NULL,
+        waiverHash TEXT NOT NULL,
+        idempotencyKey TEXT,
+        payloadHash TEXT,
+        createdAt INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS host_initiative_waivers_init_idx
+        ON host_initiative_waivers(initiativeId, kind, target, createdAt DESC);
+      CREATE UNIQUE INDEX IF NOT EXISTS host_initiative_waivers_idem_idx
+        ON host_initiative_waivers(initiativeId, idempotencyKey)
+        WHERE idempotencyKey IS NOT NULL;
+      CREATE TABLE IF NOT EXISTS host_initiative_evals(
+        id TEXT PRIMARY KEY,
+        initiativeId TEXT NOT NULL,
+        docPath TEXT NOT NULL,
+        targetSha256 TEXT NOT NULL,
+        verdict TEXT NOT NULL,
+        score INTEGER,
+        dimensionScoresJson TEXT NOT NULL,
+        findingsJson TEXT NOT NULL,
+        needsHumanDecision INTEGER NOT NULL DEFAULT 0,
+        blockerClass TEXT NOT NULL,
+        round INTEGER NOT NULL,
+        whatWasNotChecked TEXT NOT NULL,
+        reportPath TEXT,
+        report TEXT NOT NULL,
+        threadId TEXT,
+        model TEXT,
+        idempotencyKey TEXT,
+        payloadHash TEXT,
+        createdAt INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS host_initiative_evals_lookup_idx
+        ON host_initiative_evals(initiativeId, docPath, createdAt DESC);
+      CREATE INDEX IF NOT EXISTS host_initiative_evals_hash_idx
+        ON host_initiative_evals(initiativeId, docPath, targetSha256, createdAt DESC);
+      CREATE UNIQUE INDEX IF NOT EXISTS host_initiative_evals_idem_idx
+        ON host_initiative_evals(initiativeId, idempotencyKey)
+        WHERE idempotencyKey IS NOT NULL;
+      CREATE TABLE IF NOT EXISTS host_initiative_deliverables(
+        id TEXT PRIMARY KEY,
+        initiativeId TEXT NOT NULL,
+        deliverableId TEXT NOT NULL,
+        revisionId TEXT NOT NULL DEFAULT 'rev-1',
+        planBundleSha256 TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        tasksJson TEXT NOT NULL,
+        dependsOnJson TEXT NOT NULL,
+        gateAfter TEXT,
+        expectedWriteSetJson TEXT NOT NULL,
+        protectedFilesJson TEXT NOT NULL,
+        allowedTestPathsJson TEXT NOT NULL,
+        verifyCommandsJson TEXT NOT NULL,
+        status TEXT NOT NULL,
+        ticketId TEXT,
+        behindBase INTEGER NOT NULL DEFAULT 0,
+        humanNarrowing TEXT,
+        supersededByTicketId TEXT,
+        blockedReason TEXT,
+        createdAt INTEGER NOT NULL,
+        updatedAt INTEGER NOT NULL,
+        UNIQUE(initiativeId, revisionId, deliverableId)
+      );
+      CREATE INDEX IF NOT EXISTS host_initiative_deliverables_init_idx
+        ON host_initiative_deliverables(initiativeId, revisionId, status);
+      CREATE UNIQUE INDEX IF NOT EXISTS host_initiative_deliverables_ticket_idx
+        ON host_initiative_deliverables(ticketId)
+        WHERE ticketId IS NOT NULL;
+      CREATE TABLE IF NOT EXISTS host_initiative_gates(
+        id TEXT PRIMARY KEY,
+        initiativeId TEXT NOT NULL,
+        gateId TEXT NOT NULL,
+        revisionId TEXT NOT NULL DEFAULT 'rev-1',
+        planBundleSha256 TEXT NOT NULL,
+        dependsOnJson TEXT NOT NULL,
+        evidence TEXT NOT NULL,
+        unlocksJson TEXT NOT NULL,
+        status TEXT NOT NULL,
+        approvedBy TEXT,
+        approvedAt INTEGER,
+        approvalNote TEXT,
+        idempotencyKey TEXT,
+        payloadHash TEXT,
+        createdAt INTEGER NOT NULL,
+        updatedAt INTEGER NOT NULL,
+        UNIQUE(initiativeId, revisionId, gateId)
+      );
+      CREATE INDEX IF NOT EXISTS host_initiative_gates_init_idx
+        ON host_initiative_gates(initiativeId, revisionId, status);
+      CREATE UNIQUE INDEX IF NOT EXISTS host_initiative_gates_idem_idx
+        ON host_initiative_gates(initiativeId, idempotencyKey)
+        WHERE idempotencyKey IS NOT NULL;
+      CREATE TABLE IF NOT EXISTS host_initiative_reports(
+        id TEXT PRIMARY KEY,
+        initiativeId TEXT NOT NULL,
+        deliverableId TEXT NOT NULL,
+        ticketId TEXT NOT NULL,
+        revisionId TEXT NOT NULL DEFAULT 'rev-1',
+        summary TEXT NOT NULL,
+        filesChangedJson TEXT NOT NULL,
+        testsRunJson TEXT NOT NULL,
+        followupsJson TEXT NOT NULL,
+        reportMarkdown TEXT NOT NULL,
+        createdAt INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS host_initiative_reports_init_idx
+        ON host_initiative_reports(initiativeId, deliverableId, createdAt DESC);
+      CREATE INDEX IF NOT EXISTS host_initiative_reports_ticket_idx
+        ON host_initiative_reports(ticketId, createdAt DESC);
     `)
+  }
+
+  private withSavepoint<T>(fn: () => T): T {
+    const name = 'sp_init_' + ++this.savepointSeq
+    this.db.exec('SAVEPOINT ' + name)
+    try {
+      const result = fn()
+      this.db.exec('RELEASE SAVEPOINT ' + name)
+      return result
+    } catch (error) {
+      this.db.exec('ROLLBACK TO SAVEPOINT ' + name)
+      this.db.exec('RELEASE SAVEPOINT ' + name)
+      throw error
+    }
   }
 
   private mapInitiative(row: Record<string, unknown> | undefined): InitiativeRecord | undefined {
@@ -897,5 +1442,1175 @@ export class InitiativeStore {
         'INSERT INTO host_initiative_messages(id, initiativeId, payloadHash, receipt, createdAt) VALUES(?, ?, ?, ?, ?)',
       )
       .run(input.id, input.initiativeId, input.payloadHash, JSON.stringify(input.receipt), this.now())
+  }
+
+  private mapWaiver(row: Record<string, unknown> | undefined): InitiativeWaiver | undefined {
+    if (!row) return undefined
+    return {
+      id: String(row.id),
+      initiativeId: String(row.initiativeId),
+      kind: String(row.kind) as InitiativeWaiverKind,
+      target: String(row.target),
+      targetSha256: row.targetSha256 === null || row.targetSha256 === undefined ? null : String(row.targetSha256),
+      reason: String(row.reason),
+      waivedBy: String(row.waivedBy),
+      waiverHash: String(row.waiverHash),
+      idempotencyKey:
+        row.idempotencyKey === null || row.idempotencyKey === undefined ? null : String(row.idempotencyKey),
+      payloadHash: row.payloadHash === null || row.payloadHash === undefined ? null : String(row.payloadHash),
+      createdAt: Number(row.createdAt),
+    }
+  }
+
+  private mapEval(row: Record<string, unknown> | undefined): InitiativeEvalRecord | undefined {
+    if (!row) return undefined
+    return {
+      id: String(row.id),
+      initiativeId: String(row.initiativeId),
+      docPath: String(row.docPath),
+      targetSha256: String(row.targetSha256),
+      verdict: String(row.verdict) as InitiativeEvalVerdict,
+      score: row.score === null || row.score === undefined ? null : Number(row.score),
+      dimensionScores: JSON.parse(String(row.dimensionScoresJson)) as Record<string, unknown>,
+      findings: JSON.parse(String(row.findingsJson)) as unknown[],
+      needsHumanDecision: Number(row.needsHumanDecision) !== 0,
+      blockerClass: String(row.blockerClass) as InitiativeEvalBlockerClass,
+      round: Number(row.round),
+      whatWasNotChecked: String(row.whatWasNotChecked),
+      reportPath: row.reportPath === null || row.reportPath === undefined ? null : String(row.reportPath),
+      report: String(row.report),
+      threadId: row.threadId === null || row.threadId === undefined ? null : String(row.threadId),
+      model: row.model === null || row.model === undefined ? null : String(row.model),
+      idempotencyKey:
+        row.idempotencyKey === null || row.idempotencyKey === undefined ? null : String(row.idempotencyKey),
+      payloadHash: row.payloadHash === null || row.payloadHash === undefined ? null : String(row.payloadHash),
+      createdAt: Number(row.createdAt),
+    }
+  }
+
+  private mapDeliverable(row: Record<string, unknown> | undefined): InitiativeDeliverable | undefined {
+    if (!row) return undefined
+    return {
+      id: String(row.id),
+      initiativeId: String(row.initiativeId),
+      deliverableId: String(row.deliverableId),
+      revisionId: String(row.revisionId),
+      planBundleSha256: String(row.planBundleSha256),
+      summary: String(row.summary),
+      tasks: JSON.parse(String(row.tasksJson)) as string[],
+      dependsOn: JSON.parse(String(row.dependsOnJson)) as string[],
+      gateAfter: row.gateAfter === null || row.gateAfter === undefined ? null : String(row.gateAfter),
+      expectedWriteSet: JSON.parse(String(row.expectedWriteSetJson)) as string[],
+      protectedFiles: JSON.parse(String(row.protectedFilesJson)) as string[],
+      allowedTestPaths: JSON.parse(String(row.allowedTestPathsJson)) as string[],
+      verifyCommands: JSON.parse(String(row.verifyCommandsJson)) as string[],
+      status: String(row.status) as InitiativeDeliverableStatus,
+      ticketId: row.ticketId === null || row.ticketId === undefined ? null : String(row.ticketId),
+      behindBase: Number(row.behindBase) !== 0,
+      humanNarrowing:
+        row.humanNarrowing === null || row.humanNarrowing === undefined ? null : String(row.humanNarrowing),
+      supersededByTicketId:
+        row.supersededByTicketId === null || row.supersededByTicketId === undefined
+          ? null
+          : String(row.supersededByTicketId),
+      blockedReason:
+        row.blockedReason === null || row.blockedReason === undefined ? null : String(row.blockedReason),
+      createdAt: Number(row.createdAt),
+      updatedAt: Number(row.updatedAt),
+    }
+  }
+
+  private mapGate(row: Record<string, unknown> | undefined): InitiativeGate | undefined {
+    if (!row) return undefined
+    return {
+      id: String(row.id),
+      initiativeId: String(row.initiativeId),
+      gateId: String(row.gateId),
+      revisionId: String(row.revisionId),
+      planBundleSha256: String(row.planBundleSha256),
+      dependsOn: JSON.parse(String(row.dependsOnJson)) as string[],
+      evidence: String(row.evidence),
+      unlocks: JSON.parse(String(row.unlocksJson)) as string[],
+      status: String(row.status) as InitiativeGateStatus,
+      approvedBy: row.approvedBy === null || row.approvedBy === undefined ? null : String(row.approvedBy),
+      approvedAt: row.approvedAt === null || row.approvedAt === undefined ? null : Number(row.approvedAt),
+      approvalNote: row.approvalNote === null || row.approvalNote === undefined ? null : String(row.approvalNote),
+      idempotencyKey:
+        row.idempotencyKey === null || row.idempotencyKey === undefined ? null : String(row.idempotencyKey),
+      payloadHash: row.payloadHash === null || row.payloadHash === undefined ? null : String(row.payloadHash),
+      createdAt: Number(row.createdAt),
+      updatedAt: Number(row.updatedAt),
+    }
+  }
+
+  private mapReport(row: Record<string, unknown> | undefined): InitiativeExecutionReport | undefined {
+    if (!row) return undefined
+    return {
+      id: String(row.id),
+      initiativeId: String(row.initiativeId),
+      deliverableId: String(row.deliverableId),
+      ticketId: String(row.ticketId),
+      revisionId: String(row.revisionId),
+      summary: String(row.summary),
+      filesChanged: JSON.parse(String(row.filesChangedJson)) as string[],
+      testsRun: JSON.parse(String(row.testsRunJson)) as ExecutionTestEntry[],
+      followups: JSON.parse(String(row.followupsJson)) as string[],
+      reportMarkdown: String(row.reportMarkdown),
+      createdAt: Number(row.createdAt),
+    }
+  }
+
+  // ---- v5: host_initiative_waivers -----------------------------------------
+
+  recordWaiver(input: RecordWaiverInput): InitiativeWaiver {
+    const current = this.get(input.initiativeId)
+    if (!current) throw new Error('Unknown initiative: ' + input.initiativeId)
+    if (current.stage === 'archived') throw new Error('Cannot record waivers for an archived initiative')
+    if (!isValidWaiverKind(input.kind)) throw new Error('Unknown waiver kind: ' + String(input.kind))
+    const target = requireNonEmpty(input.target, 'Waiver target')
+    const targetSha256 = optionalSha256(input.targetSha256, 'Waiver targetSha256')
+    const reason = requireNonEmpty(input.reason, 'Waiver reason')
+    const waivedBy = requireNonEmpty(input.waivedBy, 'Waiver actor')
+    const idempotencyKey =
+      input.idempotencyKey === undefined || input.idempotencyKey === null
+        ? null
+        : requireNonEmpty(input.idempotencyKey, 'Waiver idempotencyKey')
+    const payloadHash =
+      input.payloadHash !== undefined && input.payloadHash !== null
+        ? requireNonEmpty(input.payloadHash, 'Waiver payloadHash')
+        : sha256Of({ kind: input.kind, target, targetSha256, reason, waivedBy })
+
+    if (idempotencyKey !== null) {
+      const existing = this.getWaiverByIdempotencyKey(input.initiativeId, idempotencyKey)
+      if (existing) {
+        if (existing.payloadHash !== payloadHash) {
+          throw new Error(`${IDEMPOTENCY_CONFLICT}: waiver idempotencyKey reused with different payload`)
+        }
+        return existing
+      }
+    }
+
+    const id = input.id?.trim() || randomUUID()
+    if (this.getWaiver(id)) throw new Error(`Waiver ID already exists: ${id}`)
+    const waiverHash =
+      input.waiverHash !== undefined
+        ? requireSha256(input.waiverHash, 'Waiver hash')
+        : sha256Of({ id, initiativeId: input.initiativeId, kind: input.kind, target, targetSha256, reason, waivedBy })
+
+    return this.withSavepoint(() => {
+      const ts = this.now()
+      this.db
+        .prepare(
+          `INSERT INTO host_initiative_waivers(
+            id, initiativeId, kind, target, targetSha256, reason, waivedBy, waiverHash, idempotencyKey, payloadHash, createdAt
+          ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          id,
+          input.initiativeId,
+          input.kind,
+          target,
+          targetSha256,
+          reason,
+          waivedBy,
+          waiverHash,
+          idempotencyKey,
+          payloadHash,
+          ts,
+        )
+      this.db.prepare('UPDATE host_initiatives SET updatedAt=? WHERE id=?').run(ts, input.initiativeId)
+      return this.getWaiver(id)!
+    })
+  }
+
+  getWaiver(id: string): InitiativeWaiver | undefined {
+    const row = this.db.prepare('SELECT * FROM host_initiative_waivers WHERE id=?').get(id) as
+      | Record<string, unknown>
+      | undefined
+    return this.mapWaiver(row)
+  }
+
+  getWaiverByIdempotencyKey(initiativeId: string, idempotencyKey: string): InitiativeWaiver | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM host_initiative_waivers WHERE initiativeId=? AND idempotencyKey=?')
+      .get(initiativeId, idempotencyKey) as Record<string, unknown> | undefined
+    return this.mapWaiver(row)
+  }
+
+  listWaivers(
+    initiativeId: string,
+    filter: { kind?: InitiativeWaiverKind; target?: string } = {},
+  ): InitiativeWaiver[] {
+    const clauses = ['initiativeId=?']
+    const params: unknown[] = [initiativeId]
+    if (filter.kind !== undefined) {
+      clauses.push('kind=?')
+      params.push(filter.kind)
+    }
+    if (filter.target !== undefined) {
+      clauses.push('target=?')
+      params.push(filter.target)
+    }
+    const rows = this.db
+      .prepare(`SELECT * FROM host_initiative_waivers WHERE ${clauses.join(' AND ')} ORDER BY createdAt DESC, rowid DESC`)
+      .all(...(params as string[])) as Record<string, unknown>[]
+    return rows.map((r) => this.mapWaiver(r)!)
+  }
+
+  /**
+   * Look up the newest waiver for `(initiativeId, kind, target)`. When `targetSha256` is provided,
+   * only waivers bound to that exact digest match (fail-closed if the underlying document changed).
+   */
+  findActiveWaiver(
+    initiativeId: string,
+    kind: InitiativeWaiverKind,
+    target: string,
+    targetSha256?: string | null,
+  ): InitiativeWaiver | undefined {
+    if (targetSha256 !== undefined && targetSha256 !== null) {
+      const sha = requireSha256(targetSha256, 'targetSha256')
+      const row = this.db
+        .prepare(
+          `SELECT * FROM host_initiative_waivers
+           WHERE initiativeId=? AND kind=? AND target=? AND LOWER(targetSha256)=?
+           ORDER BY createdAt DESC, rowid DESC LIMIT 1`,
+        )
+        .get(initiativeId, kind, target, sha) as Record<string, unknown> | undefined
+      return this.mapWaiver(row)
+    }
+    const row = this.db
+      .prepare(
+        `SELECT * FROM host_initiative_waivers
+         WHERE initiativeId=? AND kind=? AND target=?
+         ORDER BY createdAt DESC, rowid DESC LIMIT 1`,
+      )
+      .get(initiativeId, kind, target) as Record<string, unknown> | undefined
+    return this.mapWaiver(row)
+  }
+
+  /**
+   * Anti-forgery check for deterministic waiver headers in spec.md / plan.md (FR-008 / BR-009).
+   * Returns the persisted waiver only when id, initiativeId, optional kind/target, and optional
+   * hash prefix all match a genuine persisted row.
+   */
+  verifyWaiverHeader(
+    initiativeId: string,
+    waiverId: string,
+    options: { kind?: InitiativeWaiverKind; target?: string; hashPrefix?: string } = {},
+  ): InitiativeWaiver | null {
+    const waiver = this.getWaiver(waiverId)
+    if (!waiver || waiver.initiativeId !== initiativeId) return null
+    if (options.kind !== undefined && waiver.kind !== options.kind) return null
+    if (options.target !== undefined && waiver.target !== options.target) return null
+    if (options.hashPrefix !== undefined) {
+      const prefix = options.hashPrefix.trim().toLowerCase()
+      if (!prefix || !waiver.waiverHash.toLowerCase().startsWith(prefix)) return null
+    }
+    return waiver
+  }
+
+  // ---- v5: host_initiative_evals -------------------------------------------
+
+  recordEval(input: RecordEvalInput): InitiativeEvalRecord {
+    const current = this.get(input.initiativeId)
+    if (!current) throw new Error('Unknown initiative: ' + input.initiativeId)
+    if (current.stage === 'archived') throw new Error('Cannot record evaluations for an archived initiative')
+    const docPath = requireNonEmpty(input.docPath, 'Evaluation docPath')
+    const targetSha256 = requireSha256(input.targetSha256, 'Evaluation targetSha256')
+    if (!isValidEvalVerdict(input.verdict)) throw new Error('Unknown eval verdict: ' + String(input.verdict))
+    const blockerClass: InitiativeEvalBlockerClass = input.blockerClass ?? 'none'
+    if (!isValidEvalBlockerClass(blockerClass)) {
+      throw new Error('Unknown eval blockerClass: ' + String(blockerClass))
+    }
+
+    let score: number | null
+    if (input.verdict === 'infra_error') {
+      if (input.score === undefined || input.score === null) {
+        score = null
+      } else {
+        if (!Number.isSafeInteger(input.score) || input.score < 0 || input.score > 100) {
+          throw new Error('Evaluation score must be an integer between 0 and 100')
+        }
+        score = input.score
+      }
+    } else {
+      if (typeof input.score !== 'number' || !Number.isSafeInteger(input.score) || input.score < 0 || input.score > 100) {
+        throw new Error('Evaluation score must be an integer between 0 and 100')
+      }
+      score = input.score
+    }
+
+    const round = input.round ?? (input.verdict === 'infra_error' ? 0 : 1)
+    if (!Number.isSafeInteger(round) || round < 0) {
+      throw new Error('Evaluation round must be a non-negative integer')
+    }
+    const dimensionScores = input.dimensionScores ?? {}
+    if (!dimensionScores || typeof dimensionScores !== 'object' || Array.isArray(dimensionScores)) {
+      throw new Error('Evaluation dimensionScores must be a plain object')
+    }
+    const findings = input.findings ?? []
+    if (!Array.isArray(findings)) {
+      throw new Error('Evaluation findings must be an array')
+    }
+    const needsHumanDecision = input.needsHumanDecision === true
+    const whatWasNotChecked = typeof input.whatWasNotChecked === 'string' ? input.whatWasNotChecked : ''
+    const reportPath =
+      input.reportPath === undefined || input.reportPath === null ? null : requireNonEmpty(input.reportPath, 'reportPath')
+    const report = typeof input.report === 'string' ? input.report : ''
+    const threadId =
+      input.threadId === undefined || input.threadId === null ? null : requireNonEmpty(input.threadId, 'threadId')
+    const model = input.model === undefined || input.model === null ? null : requireNonEmpty(input.model, 'model')
+    const idempotencyKey =
+      input.idempotencyKey === undefined || input.idempotencyKey === null
+        ? null
+        : requireNonEmpty(input.idempotencyKey, 'Evaluation idempotencyKey')
+    const payloadHash =
+      input.payloadHash !== undefined && input.payloadHash !== null
+        ? requireNonEmpty(input.payloadHash, 'Evaluation payloadHash')
+        : sha256Of({
+            docPath,
+            targetSha256,
+            verdict: input.verdict,
+            score,
+            dimensionScores,
+            findings,
+            needsHumanDecision,
+            blockerClass,
+            round,
+            whatWasNotChecked,
+            reportPath,
+            report,
+          })
+
+    if (idempotencyKey !== null) {
+      const existing = this.getEvalByIdempotencyKey(input.initiativeId, idempotencyKey)
+      if (existing) {
+        if (existing.payloadHash !== payloadHash) {
+          throw new Error(`${IDEMPOTENCY_CONFLICT}: eval idempotencyKey reused with different payload`)
+        }
+        return existing
+      }
+    }
+
+    const id = input.id?.trim() || randomUUID()
+    if (this.getEval(id)) throw new Error(`Eval ID already exists: ${id}`)
+
+    return this.withSavepoint(() => {
+      const ts = this.now()
+      this.db
+        .prepare(
+          `INSERT INTO host_initiative_evals(
+            id, initiativeId, docPath, targetSha256, verdict, score,
+            dimensionScoresJson, findingsJson, needsHumanDecision, blockerClass,
+            round, whatWasNotChecked, reportPath, report, threadId, model,
+            idempotencyKey, payloadHash, createdAt
+          ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          id,
+          input.initiativeId,
+          docPath,
+          targetSha256,
+          input.verdict,
+          score,
+          JSON.stringify(dimensionScores),
+          JSON.stringify(findings),
+          needsHumanDecision ? 1 : 0,
+          blockerClass,
+          round,
+          whatWasNotChecked,
+          reportPath,
+          report,
+          threadId,
+          model,
+          idempotencyKey,
+          payloadHash,
+          ts,
+        )
+      this.db.prepare('UPDATE host_initiatives SET updatedAt=? WHERE id=?').run(ts, input.initiativeId)
+      return this.getEval(id)!
+    })
+  }
+
+  getEval(id: string): InitiativeEvalRecord | undefined {
+    const row = this.db.prepare('SELECT * FROM host_initiative_evals WHERE id=?').get(id) as
+      | Record<string, unknown>
+      | undefined
+    return this.mapEval(row)
+  }
+
+  getEvalByIdempotencyKey(initiativeId: string, idempotencyKey: string): InitiativeEvalRecord | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM host_initiative_evals WHERE initiativeId=? AND idempotencyKey=?')
+      .get(initiativeId, idempotencyKey) as Record<string, unknown> | undefined
+    return this.mapEval(row)
+  }
+
+  latestEval(
+    initiativeId: string,
+    docPath: string,
+    targetSha256?: string,
+  ): InitiativeEvalRecord | undefined {
+    if (targetSha256 !== undefined) {
+      const sha = requireSha256(targetSha256, 'targetSha256')
+      const row = this.db
+        .prepare(
+          `SELECT * FROM host_initiative_evals
+           WHERE initiativeId=? AND docPath=? AND LOWER(targetSha256)=?
+           ORDER BY createdAt DESC, rowid DESC LIMIT 1`,
+        )
+        .get(initiativeId, docPath, sha) as Record<string, unknown> | undefined
+      return this.mapEval(row)
+    }
+    const row = this.db
+      .prepare(
+        `SELECT * FROM host_initiative_evals
+         WHERE initiativeId=? AND docPath=?
+         ORDER BY createdAt DESC, rowid DESC LIMIT 1`,
+      )
+      .get(initiativeId, docPath) as Record<string, unknown> | undefined
+    return this.mapEval(row)
+  }
+
+  listEvals(
+    initiativeId: string,
+    filter: { docPath?: string; targetSha256?: string; verdict?: InitiativeEvalVerdict } = {},
+  ): InitiativeEvalRecord[] {
+    const clauses = ['initiativeId=?']
+    const params: string[] = [initiativeId]
+    if (filter.docPath !== undefined) {
+      clauses.push('docPath=?')
+      params.push(filter.docPath)
+    }
+    if (filter.targetSha256 !== undefined) {
+      clauses.push('LOWER(targetSha256)=?')
+      params.push(requireSha256(filter.targetSha256, 'targetSha256'))
+    }
+    if (filter.verdict !== undefined) {
+      clauses.push('verdict=?')
+      params.push(filter.verdict)
+    }
+    const rows = this.db
+      .prepare(`SELECT * FROM host_initiative_evals WHERE ${clauses.join(' AND ')} ORDER BY createdAt DESC, rowid DESC`)
+      .all(...params) as Record<string, unknown>[]
+    return rows.map((r) => this.mapEval(r)!)
+  }
+
+  /** Counts evaluation rounds for a docPath; excludes `infra_error` attempts by default. */
+  countEvalRounds(
+    initiativeId: string,
+    docPath: string,
+    options: { verdict?: InitiativeEvalVerdict; excludeInfraErrors?: boolean } = {},
+  ): number {
+    const clauses = ['initiativeId=?', 'docPath=?']
+    const params: string[] = [initiativeId, docPath]
+    if (options.verdict !== undefined) {
+      clauses.push('verdict=?')
+      params.push(options.verdict)
+    } else if (options.excludeInfraErrors !== false) {
+      clauses.push("verdict <> 'infra_error'")
+    }
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS n FROM host_initiative_evals WHERE ${clauses.join(' AND ')}`)
+      .get(...params) as { n: number }
+    return Number(row.n)
+  }
+
+  // ---- v5: host_initiative_deliverables ------------------------------------
+
+  private validateDeliverableInput(input: CreateDeliverableInput) {
+    const current = this.get(input.initiativeId)
+    if (!current) throw new Error('Unknown initiative: ' + input.initiativeId)
+    if (current.stage === 'archived') throw new Error('Cannot modify deliverables for an archived initiative')
+    const deliverableId = requireNonEmpty(input.deliverableId, 'deliverableId')
+    const revisionId = normalizeRevisionId(input.revisionId)
+    const planBundleSha256 = requireSha256(input.planBundleSha256, 'planBundleSha256')
+    const summary = requireNonEmpty(input.summary, 'Deliverable summary')
+    const tasks = normalizeStringList(input.tasks, 'tasks')
+    const dependsOn = normalizeStringList(input.dependsOn, 'dependsOn')
+    const gateAfter =
+      input.gateAfter === undefined || input.gateAfter === null ? null : requireNonEmpty(input.gateAfter, 'gateAfter')
+    const expectedWriteSet = normalizeStringList(input.expectedWriteSet, 'expectedWriteSet')
+    const protectedFiles = normalizeStringList(input.protectedFiles, 'protectedFiles')
+    const allowedTestPaths = normalizeStringList(input.allowedTestPaths, 'allowedTestPaths')
+    const verifyCommands = normalizeStringList(input.verifyCommands, 'verifyCommands')
+    const status: InitiativeDeliverableStatus = input.status ?? 'pending'
+    if (!isValidDeliverableStatus(status)) throw new Error('Unknown deliverable status: ' + String(status))
+    const ticketId =
+      input.ticketId === undefined || input.ticketId === null ? null : requireNonEmpty(input.ticketId, 'ticketId')
+    if (status === 'spawned' && !ticketId) {
+      throw new Error('Spawned deliverable requires a ticketId')
+    }
+    const behindBase = input.behindBase === true
+    const humanNarrowing =
+      input.humanNarrowing === undefined || input.humanNarrowing === null
+        ? null
+        : requireNonEmpty(input.humanNarrowing, 'humanNarrowing')
+    const supersededByTicketId =
+      input.supersededByTicketId === undefined || input.supersededByTicketId === null
+        ? null
+        : requireNonEmpty(input.supersededByTicketId, 'supersededByTicketId')
+    const blockedReason =
+      input.blockedReason === undefined || input.blockedReason === null
+        ? null
+        : requireNonEmpty(input.blockedReason, 'blockedReason')
+    return {
+      deliverableId,
+      revisionId,
+      planBundleSha256,
+      summary,
+      tasks,
+      dependsOn,
+      gateAfter,
+      expectedWriteSet,
+      protectedFiles,
+      allowedTestPaths,
+      verifyCommands,
+      status,
+      ticketId,
+      behindBase,
+      humanNarrowing,
+      supersededByTicketId,
+      blockedReason,
+    }
+  }
+
+  createDeliverable(input: CreateDeliverableInput): InitiativeDeliverable {
+    const v = this.validateDeliverableInput(input)
+    const id = input.id?.trim() || randomUUID()
+    return this.withSavepoint(() => {
+      const ts = this.now()
+      this.db
+        .prepare(
+          `INSERT INTO host_initiative_deliverables(
+            id, initiativeId, deliverableId, revisionId, planBundleSha256, summary,
+            tasksJson, dependsOnJson, gateAfter, expectedWriteSetJson, protectedFilesJson,
+            allowedTestPathsJson, verifyCommandsJson, status, ticketId, behindBase,
+            humanNarrowing, supersededByTicketId, blockedReason, createdAt, updatedAt
+          ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          id,
+          input.initiativeId,
+          v.deliverableId,
+          v.revisionId,
+          v.planBundleSha256,
+          v.summary,
+          JSON.stringify(v.tasks),
+          JSON.stringify(v.dependsOn),
+          v.gateAfter,
+          JSON.stringify(v.expectedWriteSet),
+          JSON.stringify(v.protectedFiles),
+          JSON.stringify(v.allowedTestPaths),
+          JSON.stringify(v.verifyCommands),
+          v.status,
+          v.ticketId,
+          v.behindBase ? 1 : 0,
+          v.humanNarrowing,
+          v.supersededByTicketId,
+          v.blockedReason,
+          ts,
+          ts,
+        )
+      this.db.prepare('UPDATE host_initiatives SET updatedAt=? WHERE id=?').run(ts, input.initiativeId)
+      return this.getDeliverable(id)!
+    })
+  }
+
+  upsertDeliverable(input: UpsertDeliverableInput): InitiativeDeliverable {
+    const v = this.validateDeliverableInput(input)
+    const existing = this.getDeliverableByKey(input.initiativeId, v.deliverableId, v.revisionId)
+    if (!existing) return this.createDeliverable(input)
+    if (IMMUTABLE_DELIVERABLE_STATUSES.has(existing.status)) {
+      throw new Error(
+        `Cannot overwrite deliverable ${v.deliverableId} in immutable status ${existing.status}`,
+      )
+    }
+    return this.withSavepoint(() => {
+      const ts = this.now()
+      this.db
+        .prepare(
+          `UPDATE host_initiative_deliverables
+           SET planBundleSha256=?, summary=?, tasksJson=?, dependsOnJson=?, gateAfter=?,
+               expectedWriteSetJson=?, protectedFilesJson=?, allowedTestPathsJson=?, verifyCommandsJson=?,
+               status=?, ticketId=?, behindBase=?, humanNarrowing=?, supersededByTicketId=?, blockedReason=?, updatedAt=?
+           WHERE id=?`,
+        )
+        .run(
+          v.planBundleSha256,
+          v.summary,
+          JSON.stringify(v.tasks),
+          JSON.stringify(v.dependsOn),
+          v.gateAfter,
+          JSON.stringify(v.expectedWriteSet),
+          JSON.stringify(v.protectedFiles),
+          JSON.stringify(v.allowedTestPaths),
+          JSON.stringify(v.verifyCommands),
+          v.status,
+          v.ticketId,
+          v.behindBase ? 1 : 0,
+          v.humanNarrowing,
+          v.supersededByTicketId,
+          v.blockedReason,
+          ts,
+          existing.id,
+        )
+      this.db.prepare('UPDATE host_initiatives SET updatedAt=? WHERE id=?').run(ts, input.initiativeId)
+      return this.getDeliverable(existing.id)!
+    })
+  }
+
+  getDeliverable(id: string): InitiativeDeliverable | undefined {
+    const row = this.db.prepare('SELECT * FROM host_initiative_deliverables WHERE id=?').get(id) as
+      | Record<string, unknown>
+      | undefined
+    return this.mapDeliverable(row)
+  }
+
+  getDeliverableByKey(
+    initiativeId: string,
+    deliverableId: string,
+    revisionId = DEFAULT_REVISION_ID,
+  ): InitiativeDeliverable | undefined {
+    const row = this.db
+      .prepare(
+        'SELECT * FROM host_initiative_deliverables WHERE initiativeId=? AND revisionId=? AND deliverableId=?',
+      )
+      .get(initiativeId, revisionId, deliverableId) as Record<string, unknown> | undefined
+    return this.mapDeliverable(row)
+  }
+
+  getDeliverableByTicket(ticketId: string): InitiativeDeliverable | undefined {
+    const row = this.db.prepare('SELECT * FROM host_initiative_deliverables WHERE ticketId=?').get(ticketId) as
+      | Record<string, unknown>
+      | undefined
+    return this.mapDeliverable(row)
+  }
+
+  listDeliverables(
+    initiativeId: string,
+    filter: {
+      revisionId?: string
+      status?: InitiativeDeliverableStatus | readonly InitiativeDeliverableStatus[]
+    } = {},
+  ): InitiativeDeliverable[] {
+    const clauses = ['initiativeId=?']
+    const params: string[] = [initiativeId]
+    if (filter.revisionId !== undefined) {
+      clauses.push('revisionId=?')
+      params.push(filter.revisionId)
+    }
+    if (filter.status !== undefined) {
+      const statuses = Array.isArray(filter.status) ? filter.status : [filter.status]
+      if (statuses.length > 0) {
+        clauses.push(`status IN (${statuses.map(() => '?').join(',')})`)
+        params.push(...statuses)
+      }
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM host_initiative_deliverables WHERE ${clauses.join(' AND ')} ORDER BY deliverableId ASC, rowid ASC`,
+      )
+      .all(...params) as Record<string, unknown>[]
+    return rows.map((r) => this.mapDeliverable(r)!)
+  }
+
+  updateDeliverable(id: string, patch: UpdateDeliverablePatch): InitiativeDeliverable {
+    const existing = this.getDeliverable(id)
+    if (!existing) throw new Error('Unknown deliverable: ' + id)
+    const nextStatus = patch.status ?? existing.status
+    assertDeliverableStatusTransition(existing.status, nextStatus)
+
+    const nextTicketId =
+      patch.ticketId === undefined
+        ? existing.ticketId
+        : patch.ticketId === null
+          ? null
+          : requireNonEmpty(patch.ticketId, 'ticketId')
+    if (existing.ticketId !== null && nextTicketId !== existing.ticketId) {
+      throw new Error(`Cannot rebind ticketId on deliverable ${existing.deliverableId}`)
+    }
+    if (nextStatus === 'spawned' && !nextTicketId) {
+      throw new Error(`Deliverable ${existing.deliverableId} requires ticketId when transitioning to spawned`)
+    }
+
+    const nextBehindBase = patch.behindBase !== undefined ? patch.behindBase : existing.behindBase
+    const nextHumanNarrowing =
+      patch.humanNarrowing === undefined
+        ? existing.humanNarrowing
+        : patch.humanNarrowing === null
+          ? null
+          : requireNonEmpty(patch.humanNarrowing, 'humanNarrowing')
+    if (
+      patch.humanNarrowing !== undefined &&
+      patch.humanNarrowing !== existing.humanNarrowing &&
+      (existing.status === 'merged' || existing.status === 'superseded')
+    ) {
+      throw new Error(`Cannot modify humanNarrowing on terminal deliverable ${existing.deliverableId}`)
+    }
+    const nextSupersededByTicketId =
+      patch.supersededByTicketId === undefined
+        ? existing.supersededByTicketId
+        : patch.supersededByTicketId === null
+          ? null
+          : requireNonEmpty(patch.supersededByTicketId, 'supersededByTicketId')
+    const nextBlockedReason =
+      patch.blockedReason === undefined
+        ? existing.blockedReason
+        : patch.blockedReason === null
+          ? null
+          : requireNonEmpty(patch.blockedReason, 'blockedReason')
+
+    return this.withSavepoint(() => {
+      const ts = this.now()
+      this.db
+        .prepare(
+          `UPDATE host_initiative_deliverables
+           SET status=?, ticketId=?, behindBase=?, humanNarrowing=?, supersededByTicketId=?, blockedReason=?, updatedAt=?
+           WHERE id=?`,
+        )
+        .run(
+          nextStatus,
+          nextTicketId,
+          nextBehindBase ? 1 : 0,
+          nextHumanNarrowing,
+          nextSupersededByTicketId,
+          nextBlockedReason,
+          ts,
+          id,
+        )
+      this.db.prepare('UPDATE host_initiatives SET updatedAt=? WHERE id=?').run(ts, existing.initiativeId)
+      return this.getDeliverable(id)!
+    })
+  }
+
+  /**
+   * Mark open sibling deliverables (`status = 'spawned'`) in the same initiative/revision as
+   * `behindBase = true` after another sibling PR merges into the target base branch (FR-010).
+   */
+  markSiblingDeliverablesBehindBase(
+    initiativeId: string,
+    mergedDeliverableId: string,
+    revisionId = DEFAULT_REVISION_ID,
+  ): number {
+    return this.withSavepoint(() => {
+      const ts = this.now()
+      const res = this.db
+        .prepare(
+          `UPDATE host_initiative_deliverables
+           SET behindBase=1, updatedAt=?
+           WHERE initiativeId=? AND revisionId=? AND deliverableId<>? AND status='spawned' AND behindBase=0`,
+        )
+        .run(ts, initiativeId, revisionId, mergedDeliverableId)
+      if (Number(res.changes) > 0) {
+        this.db.prepare('UPDATE host_initiatives SET updatedAt=? WHERE id=?').run(ts, initiativeId)
+      }
+      return Number(res.changes)
+    })
+  }
+
+  // ---- v5: host_initiative_gates -------------------------------------------
+
+  private validateGateInput(input: CreateGateInput) {
+    const current = this.get(input.initiativeId)
+    if (!current) throw new Error('Unknown initiative: ' + input.initiativeId)
+    if (current.stage === 'archived') throw new Error('Cannot modify gates for an archived initiative')
+    const gateId = requireNonEmpty(input.gateId, 'gateId')
+    const revisionId = normalizeRevisionId(input.revisionId)
+    const planBundleSha256 = requireSha256(input.planBundleSha256, 'planBundleSha256')
+    const dependsOn = normalizeStringList(input.dependsOn, 'dependsOn')
+    const evidence = typeof input.evidence === 'string' ? input.evidence.trim() : ''
+    const unlocks = normalizeStringList(input.unlocks, 'unlocks')
+    const status: InitiativeGateStatus = input.status ?? 'pending'
+    if (!isValidGateStatus(status)) throw new Error('Unknown gate status: ' + String(status))
+    const approvedBy =
+      input.approvedBy === undefined || input.approvedBy === null
+        ? null
+        : requireNonEmpty(input.approvedBy, 'approvedBy')
+    if (status === 'approved' && !approvedBy) {
+      throw new Error('Approved gate requires approvedBy')
+    }
+    const approvedAt = status === 'approved' ? (input.approvedAt ?? this.now()) : null
+    const approvalNote =
+      input.approvalNote === undefined || input.approvalNote === null
+        ? null
+        : requireNonEmpty(input.approvalNote, 'approvalNote')
+    const idempotencyKey =
+      input.idempotencyKey === undefined || input.idempotencyKey === null
+        ? null
+        : requireNonEmpty(input.idempotencyKey, 'idempotencyKey')
+    const payloadHash =
+      input.payloadHash === undefined || input.payloadHash === null
+        ? null
+        : requireNonEmpty(input.payloadHash, 'payloadHash')
+    return {
+      gateId,
+      revisionId,
+      planBundleSha256,
+      dependsOn,
+      evidence,
+      unlocks,
+      status,
+      approvedBy,
+      approvedAt,
+      approvalNote,
+      idempotencyKey,
+      payloadHash,
+    }
+  }
+
+  createGate(input: CreateGateInput): InitiativeGate {
+    const v = this.validateGateInput(input)
+    const id = input.id?.trim() || randomUUID()
+    return this.withSavepoint(() => {
+      const ts = this.now()
+      this.db
+        .prepare(
+          `INSERT INTO host_initiative_gates(
+            id, initiativeId, gateId, revisionId, planBundleSha256, dependsOnJson, evidence, unlocksJson,
+            status, approvedBy, approvedAt, approvalNote, idempotencyKey, payloadHash, createdAt, updatedAt
+          ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          id,
+          input.initiativeId,
+          v.gateId,
+          v.revisionId,
+          v.planBundleSha256,
+          JSON.stringify(v.dependsOn),
+          v.evidence,
+          JSON.stringify(v.unlocks),
+          v.status,
+          v.approvedBy,
+          v.approvedAt,
+          v.approvalNote,
+          v.idempotencyKey,
+          v.payloadHash,
+          ts,
+          ts,
+        )
+      this.db.prepare('UPDATE host_initiatives SET updatedAt=? WHERE id=?').run(ts, input.initiativeId)
+      return this.getGate(id)!
+    })
+  }
+
+  upsertGate(input: UpsertGateInput): InitiativeGate {
+    const v = this.validateGateInput(input)
+    const existing = this.getGateByKey(input.initiativeId, v.gateId, v.revisionId)
+    if (!existing) return this.createGate(input)
+    if (existing.status === 'approved') {
+      throw new Error(`Cannot overwrite already-approved gate ${v.gateId}`)
+    }
+    return this.withSavepoint(() => {
+      const ts = this.now()
+      this.db
+        .prepare(
+          `UPDATE host_initiative_gates
+           SET planBundleSha256=?, dependsOnJson=?, evidence=?, unlocksJson=?, status=?,
+               approvedBy=?, approvedAt=?, approvalNote=?, idempotencyKey=?, payloadHash=?, updatedAt=?
+           WHERE id=?`,
+        )
+        .run(
+          v.planBundleSha256,
+          JSON.stringify(v.dependsOn),
+          v.evidence,
+          JSON.stringify(v.unlocks),
+          v.status,
+          v.approvedBy,
+          v.approvedAt,
+          v.approvalNote,
+          v.idempotencyKey,
+          v.payloadHash,
+          ts,
+          existing.id,
+        )
+      this.db.prepare('UPDATE host_initiatives SET updatedAt=? WHERE id=?').run(ts, input.initiativeId)
+      return this.getGate(existing.id)!
+    })
+  }
+
+  getGate(id: string): InitiativeGate | undefined {
+    const row = this.db.prepare('SELECT * FROM host_initiative_gates WHERE id=?').get(id) as
+      | Record<string, unknown>
+      | undefined
+    return this.mapGate(row)
+  }
+
+  getGateByKey(
+    initiativeId: string,
+    gateId: string,
+    revisionId = DEFAULT_REVISION_ID,
+  ): InitiativeGate | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM host_initiative_gates WHERE initiativeId=? AND revisionId=? AND gateId=?')
+      .get(initiativeId, revisionId, gateId) as Record<string, unknown> | undefined
+    return this.mapGate(row)
+  }
+
+  getGateByIdempotencyKey(initiativeId: string, idempotencyKey: string): InitiativeGate | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM host_initiative_gates WHERE initiativeId=? AND idempotencyKey=?')
+      .get(initiativeId, idempotencyKey) as Record<string, unknown> | undefined
+    return this.mapGate(row)
+  }
+
+  listGates(
+    initiativeId: string,
+    filter: { revisionId?: string; status?: InitiativeGateStatus } = {},
+  ): InitiativeGate[] {
+    const clauses = ['initiativeId=?']
+    const params: string[] = [initiativeId]
+    if (filter.revisionId !== undefined) {
+      clauses.push('revisionId=?')
+      params.push(filter.revisionId)
+    }
+    if (filter.status !== undefined) {
+      clauses.push('status=?')
+      params.push(filter.status)
+    }
+    const rows = this.db
+      .prepare(`SELECT * FROM host_initiative_gates WHERE ${clauses.join(' AND ')} ORDER BY gateId ASC, rowid ASC`)
+      .all(...params) as Record<string, unknown>[]
+    return rows.map((r) => this.mapGate(r)!)
+  }
+
+  approveGate(input: ApproveGateInput): InitiativeGate {
+    const gate = input.id
+      ? this.getGate(input.id)
+      : input.initiativeId && input.gateId
+        ? this.getGateByKey(input.initiativeId, input.gateId, normalizeRevisionId(input.revisionId))
+        : undefined
+    if (!gate) throw new Error('Unknown initiative gate')
+    const init = this.get(gate.initiativeId)
+    if (!init) throw new Error('Unknown initiative: ' + gate.initiativeId)
+    if (init.stage === 'archived') throw new Error('Cannot approve gates for an archived initiative')
+
+    const approvedBy = requireNonEmpty(input.approvedBy, 'approvedBy')
+    const approvalNote =
+      input.approvalNote === undefined || input.approvalNote === null
+        ? null
+        : requireNonEmpty(input.approvalNote, 'approvalNote')
+    const expectedSha = optionalSha256(input.expectedPlanBundleSha256, 'expectedPlanBundleSha256')
+    const idempotencyKey =
+      input.idempotencyKey === undefined || input.idempotencyKey === null
+        ? null
+        : requireNonEmpty(input.idempotencyKey, 'Gate approval idempotencyKey')
+    const payloadHash =
+      input.payloadHash !== undefined && input.payloadHash !== null
+        ? requireNonEmpty(input.payloadHash, 'Gate approval payloadHash')
+        : sha256Of({
+            gateId: gate.gateId,
+            revisionId: gate.revisionId,
+            approvedBy,
+            approvalNote,
+            expectedPlanBundleSha256: expectedSha ?? gate.planBundleSha256,
+          })
+
+    if (idempotencyKey !== null) {
+      const existingByKey = this.getGateByIdempotencyKey(gate.initiativeId, idempotencyKey)
+      if (existingByKey) {
+        if (existingByKey.id !== gate.id || existingByKey.payloadHash !== payloadHash) {
+          throw new Error(`${IDEMPOTENCY_CONFLICT}: gate approval idempotencyKey reused with different payload`)
+        }
+        return existingByKey
+      }
+    }
+
+    if (expectedSha !== null && gate.planBundleSha256.toLowerCase() !== expectedSha) {
+      throw new Error(`${STALE_GATE_PLAN_BUNDLE}: gate ${gate.gateId} is bound to an older plan bundle`)
+    }
+    if (gate.status === 'approved') {
+      return gate
+    }
+
+    return this.withSavepoint(() => {
+      const ts = this.now()
+      this.db
+        .prepare(
+          `UPDATE host_initiative_gates
+           SET status='approved', approvedBy=?, approvedAt=?, approvalNote=?, idempotencyKey=?, payloadHash=?, updatedAt=?
+           WHERE id=?`,
+        )
+        .run(approvedBy, ts, approvalNote, idempotencyKey, payloadHash, ts, gate.id)
+      this.db.prepare('UPDATE host_initiatives SET updatedAt=? WHERE id=?').run(ts, gate.initiativeId)
+      return this.getGate(gate.id)!
+    })
+  }
+
+  /**
+   * Prune unspawned deliverables and unapproved gates not present in the latest parsed plan
+   * bundle for a given revision. Never deletes spawned/merged/superseded deliverables or approved gates.
+   */
+  prunePendingPlanGraph(
+    initiativeId: string,
+    revisionId: string,
+    keepDeliverableIds: readonly string[],
+    keepGateIds: readonly string[],
+  ): { deliverablesDeleted: number; gatesDeleted: number } {
+    const rev = normalizeRevisionId(revisionId)
+    return this.withSavepoint(() => {
+      let deliverablesDeleted = 0
+      let gatesDeleted = 0
+      if (keepDeliverableIds.length > 0) {
+        const placeholders = keepDeliverableIds.map(() => '?').join(',')
+        deliverablesDeleted = Number(
+          this.db
+            .prepare(
+              `DELETE FROM host_initiative_deliverables
+               WHERE initiativeId=? AND revisionId=?
+                 AND status NOT IN ('spawned', 'merged', 'superseded')
+                 AND deliverableId NOT IN (${placeholders})`,
+            )
+            .run(initiativeId, rev, ...keepDeliverableIds).changes,
+        )
+      } else {
+        deliverablesDeleted = Number(
+          this.db
+            .prepare(
+              `DELETE FROM host_initiative_deliverables
+               WHERE initiativeId=? AND revisionId=?
+                 AND status NOT IN ('spawned', 'merged', 'superseded')`,
+            )
+            .run(initiativeId, rev).changes,
+        )
+      }
+      if (keepGateIds.length > 0) {
+        const placeholders = keepGateIds.map(() => '?').join(',')
+        gatesDeleted = Number(
+          this.db
+            .prepare(
+              `DELETE FROM host_initiative_gates
+               WHERE initiativeId=? AND revisionId=?
+                 AND status <> 'approved'
+                 AND gateId NOT IN (${placeholders})`,
+            )
+            .run(initiativeId, rev, ...keepGateIds).changes,
+        )
+      } else {
+        gatesDeleted = Number(
+          this.db
+            .prepare(
+              `DELETE FROM host_initiative_gates
+               WHERE initiativeId=? AND revisionId=?
+                 AND status <> 'approved'`,
+            )
+            .run(initiativeId, rev).changes,
+        )
+      }
+      if (deliverablesDeleted > 0 || gatesDeleted > 0) {
+        this.db.prepare('UPDATE host_initiatives SET updatedAt=? WHERE id=?').run(this.now(), initiativeId)
+      }
+      return { deliverablesDeleted, gatesDeleted }
+    })
+  }
+
+  // ---- v5: host_initiative_reports -----------------------------------------
+
+  recordReport(input: RecordReportInput): InitiativeExecutionReport {
+    const current = this.get(input.initiativeId)
+    if (!current) throw new Error('Unknown initiative: ' + input.initiativeId)
+    const deliverableId = requireNonEmpty(input.deliverableId, 'Report deliverableId')
+    const ticketId = requireNonEmpty(input.ticketId, 'Report ticketId')
+    const revisionId = normalizeRevisionId(input.revisionId)
+    const summary = requireNonEmpty(input.summary, 'Report summary')
+    const filesChanged = normalizeStringList(input.filesChanged, 'filesChanged')
+    const testsRun = normalizeTestsRun(input.testsRun)
+    const followups = normalizeStringList(input.followups, 'followups')
+    const reportMarkdown = typeof input.reportMarkdown === 'string' ? input.reportMarkdown : ''
+    const id = input.id?.trim() || randomUUID()
+    if (this.getReport(id)) throw new Error(`Execution report ID already exists: ${id}`)
+
+    return this.withSavepoint(() => {
+      const ts = this.now()
+      this.db
+        .prepare(
+          `INSERT INTO host_initiative_reports(
+            id, initiativeId, deliverableId, ticketId, revisionId,
+            summary, filesChangedJson, testsRunJson, followupsJson, reportMarkdown, createdAt
+          ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          id,
+          input.initiativeId,
+          deliverableId,
+          ticketId,
+          revisionId,
+          summary,
+          JSON.stringify(filesChanged),
+          JSON.stringify(testsRun),
+          JSON.stringify(followups),
+          reportMarkdown,
+          ts,
+        )
+      this.db.prepare('UPDATE host_initiatives SET updatedAt=? WHERE id=?').run(ts, input.initiativeId)
+      return this.getReport(id)!
+    })
+  }
+
+  getReport(id: string): InitiativeExecutionReport | undefined {
+    const row = this.db.prepare('SELECT * FROM host_initiative_reports WHERE id=?').get(id) as
+      | Record<string, unknown>
+      | undefined
+    return this.mapReport(row)
+  }
+
+  latestReport(
+    initiativeId: string,
+    deliverableId: string,
+    revisionId?: string,
+  ): InitiativeExecutionReport | undefined {
+    if (revisionId !== undefined) {
+      const row = this.db
+        .prepare(
+          `SELECT * FROM host_initiative_reports
+           WHERE initiativeId=? AND deliverableId=? AND revisionId=?
+           ORDER BY createdAt DESC, rowid DESC LIMIT 1`,
+        )
+        .get(initiativeId, deliverableId, revisionId) as Record<string, unknown> | undefined
+      return this.mapReport(row)
+    }
+    const row = this.db
+      .prepare(
+        `SELECT * FROM host_initiative_reports
+         WHERE initiativeId=? AND deliverableId=?
+         ORDER BY createdAt DESC, rowid DESC LIMIT 1`,
+      )
+      .get(initiativeId, deliverableId) as Record<string, unknown> | undefined
+    return this.mapReport(row)
+  }
+
+  latestReportByTicket(ticketId: string): InitiativeExecutionReport | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM host_initiative_reports
+         WHERE ticketId=?
+         ORDER BY createdAt DESC, rowid DESC LIMIT 1`,
+      )
+      .get(ticketId) as Record<string, unknown> | undefined
+    return this.mapReport(row)
+  }
+
+  listReports(
+    initiativeId: string,
+    filter: { deliverableId?: string; ticketId?: string; revisionId?: string } = {},
+  ): InitiativeExecutionReport[] {
+    const clauses = ['initiativeId=?']
+    const params: string[] = [initiativeId]
+    if (filter.deliverableId !== undefined) {
+      clauses.push('deliverableId=?')
+      params.push(filter.deliverableId)
+    }
+    if (filter.ticketId !== undefined) {
+      clauses.push('ticketId=?')
+      params.push(filter.ticketId)
+    }
+    if (filter.revisionId !== undefined) {
+      clauses.push('revisionId=?')
+      params.push(filter.revisionId)
+    }
+    const rows = this.db
+      .prepare(`SELECT * FROM host_initiative_reports WHERE ${clauses.join(' AND ')} ORDER BY createdAt DESC, rowid DESC`)
+      .all(...params) as Record<string, unknown>[]
+    return rows.map((r) => this.mapReport(r)!)
   }
 }

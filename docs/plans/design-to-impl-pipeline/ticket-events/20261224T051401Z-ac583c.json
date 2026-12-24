@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "id": "20261224T051401Z-ac583c",
+  "ticket": "design-to-impl-pipeline",
+  "type": "task",
+  "at": "2026-12-24T05:14:01Z",
+  "seq": 1798089241200370000,
+  "branch": "work/design-to-impl-mvp1-storage",
+  "data": {
+    "task": "TASK-005",
+    "status": "Done",
+    "commit": "",
+    "note": "SQLite v4->v5 (5 host tables, 0600 backup, zero domain_* edits) and 7-role CodexSession/Supervision with MVP-1 wired tools"
+  }
+}
