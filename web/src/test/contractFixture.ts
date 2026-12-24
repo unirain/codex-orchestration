@@ -1888,7 +1888,12 @@ export function createContractHarness(state: ContractFixtureState = createDefaul
       const explicit =
         state.planPreviews?.[`${repoKey}::${detail.initiative.id}`] ??
         state.planPreviews?.[`${repoKey}::${detail.initiative.slug}`]
-      if (explicit) return jsonResponse(200, explicit)
+      if (explicit) {
+        return jsonResponse(200, {
+          ...explicit,
+          waivers: detail.waivers ?? explicit.waivers,
+        })
+      }
       syncInitiativeChain(detail)
       return jsonResponse(200, {
         ok: Boolean(detail.planGraph?.ok ?? true),
@@ -2295,10 +2300,26 @@ export function createContractHarness(state: ContractFixtureState = createDefaul
         })
       }
       if (state.spawnBaseDriftConflict) {
-        return jsonResponse(409, {
-          code: 'BASE_DRIFT_CONFLICT',
-          error: 'Remote baseCommit touched expectedWriteSet (src/schema/index.ts)',
+        const preview =
+          state.planPreviews?.[`${repoKey}::${detail.initiative.id}`] ??
+          state.planPreviews?.[`${repoKey}::${detail.initiative.slug}`]
+        const wave1Ids = preview?.wave1DeliverableIds ?? ['D-001']
+        const allWaived = wave1Ids.every((did) => {
+          const drift = preview?.preflight?.baseDriftByDeliverable?.[did]
+          if (!drift || drift.state !== 'conflicting_drift') return true
+          const exactTarget = drift.actualBaseCommit ? `${did}:${drift.actualBaseCommit}` : null
+          return (detail.waivers ?? []).some(
+            (w) =>
+              w.kind === 'base_drift' &&
+              (w.target === did || (exactTarget !== null && w.target === exactTarget)),
+          )
         })
+        if (!allWaived) {
+          return jsonResponse(409, {
+            code: 'BASE_DRIFT_CONFLICT',
+            error: 'Remote baseCommit touched expectedWriteSet (src/schema/index.ts)',
+          })
+        }
       }
       if (Array.isArray(parsedBody?.skipGates) && parsedBody.skipGates.length > 0) {
         return jsonResponse(400, {

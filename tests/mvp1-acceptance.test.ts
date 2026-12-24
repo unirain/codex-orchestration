@@ -2451,8 +2451,15 @@ test(
     assert.equal(waiveDrift.json.waiver.target, `D-002:${conflictAlphaSha}`)
     assert.equal(waiveDrift.json.deliverable.status, 'spawned')
 
-    // 7. Conflicting remote push touching `protectedFiles` (`src/protected.ts`) hard-blocks fresh spawn with 409 BASE_DRIFT_CONFLICT
-    pushRemoteCommit(root, originDir, 'src/protected.ts', 'export const immutableCore = false\n', 'remote protected drift')
+    // 7. Conflicting remote push touching `protectedFiles` (`src/protected.ts`) hard-blocks fresh spawn with 409 BASE_DRIFT_CONFLICT,
+    //    and pre-spawn resolution via POST /waive (kind='base_drift', target='D-001:<sha>') -> plan-preview refresh -> POST /spawn succeeds!
+    const protDriftSha = pushRemoteCommit(
+      root,
+      originDir,
+      'src/protected.ts',
+      'export const immutableCore = false\n',
+      'remote protected drift',
+    )
     const protInit = store.create({ title: 'Protected Drift', slug: 'prot-drift-ac007', stage: 'plan' })
     const protDocs = writeFourDeliverableDocs(repoDir, protInit.slug, baseCommit)
     const protAppr = await approveChainThroughGateway(
@@ -2472,6 +2479,64 @@ test(
     })
     assert.equal(protBlock.status, 409)
     assert.equal(protBlock.json.code, 'BASE_DRIFT_CONFLICT')
+
+    // Confirm pre-spawn GET /plan-preview exposes conflicting_drift + actualBaseCommit
+    const protPreviewBefore = await gwGet(
+      gw.url,
+      `/api/v1/repos/org__mvp1-ac007/initiatives/${protInit.id}/plan-preview`,
+      auth,
+    )
+    assert.equal(protPreviewBefore.status, 200)
+    assert.equal(protPreviewBefore.json.preflight.baseDriftByDeliverable['D-001'].state, 'conflicting_drift')
+    assert.equal(protPreviewBefore.json.preflight.baseDriftByDeliverable['D-001'].actualBaseCommit, protDriftSha)
+
+    // Resolve pre-spawn BASE_DRIFT_CONFLICT via POST /waive (kind='base_drift') — NO deliverable rows exist yet
+    const preSpawnWaive = await gwPost(gw.url, `/api/v1/repos/org__mvp1-ac007/initiatives/${protInit.id}/waive`, auth, {
+      repository: 'org/mvp1-ac007',
+      id: 'ac007-prespawn-waive-d1',
+      kind: 'base_drift',
+      target: `D-001:${protDriftSha}`,
+      reason: 'Operator reviewed protected.ts change and explicitly accepts pre-spawn drift risk',
+    })
+    assert.equal(preSpawnWaive.status, 200, preSpawnWaive.text)
+    assert.equal(preSpawnWaive.json.waiver.kind, 'base_drift')
+    assert.equal(preSpawnWaive.json.waiver.target, `D-001:${protDriftSha}`)
+
+    // Refreshed plan-preview includes persisted base_drift waiver
+    const protPreviewAfter = await gwGet(
+      gw.url,
+      `/api/v1/repos/org__mvp1-ac007/initiatives/${protInit.id}/plan-preview`,
+      auth,
+    )
+    assert.equal(protPreviewAfter.status, 200)
+    assert.ok(
+      protPreviewAfter.json.waivers.some(
+        (w: any) => w.kind === 'base_drift' && w.target === `D-001:${protDriftSha}`,
+      ),
+    )
+
+    // Subsequent POST /spawn succeeds and freezes base_drift waiver receipt into rev-1/manifest.json!
+    const protSpawnAfterWaive = await gwPost(
+      gw.url,
+      `/api/v1/repos/org__mvp1-ac007/initiatives/${protInit.id}/spawn`,
+      auth,
+      {
+        repository: 'org/mvp1-ac007',
+        id: 'ac007-prot-spawn-after-waive',
+        approvalId: protAppr.approval.id,
+        deliverables: [{ deliverableId: 'D-001', selected: true }],
+      },
+    )
+    assert.equal(protSpawnAfterWaive.status, 200, protSpawnAfterWaive.text)
+    assert.equal(protSpawnAfterWaive.json.tickets.length, 1)
+    assert.equal(protSpawnAfterWaive.json.tickets[0].deliverableId, 'D-001')
+    const protManifest = readHandoffManifest(
+      resolveHandoffDir(hostState, { initiativeId: protInit.id, revisionId: 'rev-1' }),
+    )
+    assert.ok(
+      protManifest.waivers.some((w) => w.kind === 'base_drift' && w.target === `D-001:${protDriftSha}`),
+      'Pre-spawn base_drift waiver must be frozen in rev-1 handoff manifest',
+    )
   },
 )
 

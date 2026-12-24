@@ -631,12 +631,21 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
         onConfirm={(submission) => void store.confirmSpawnTickets(submission)}
         onRefreshPreview={() => void store.refreshSpawnPreview()}
         onResolveBaseDrift={(deliverable, baseDrift) => {
+          const spawnReturnContext = {
+            initiativeTitle: store.spawnModal.initiativeTitle,
+            approvalId: store.spawnModal.approvalId,
+            docSha256: store.spawnModal.docSha256,
+          }
+          const initiativeId = store.spawnModal.initiativeId
+          const slug = store.spawnModal.slug
           store.closeSpawnModal()
           store.openRecoveryModal({
-            initiativeId: store.spawnModal.initiativeId,
-            slug: store.spawnModal.slug,
+            initiativeId,
+            slug,
             deliverable,
             baseDrift,
+            preSpawn: true,
+            spawnReturnContext,
           })
         }}
       />

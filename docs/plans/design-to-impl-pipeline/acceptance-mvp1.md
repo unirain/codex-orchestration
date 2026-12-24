@@ -34,14 +34,21 @@ All commands were executed inside `.worktrees/d2i-mvp1` on `work/design-to-impl-
 
 | Command | Result | Counts / Details | Exit Code |
 |---|---|---|---|
-| `node --test tests/mvp1-acceptance.test.ts` | PASS | 5 tests, **5 passed, 0 failed, 0 skipped** (`9.34 s`) | `0` |
+| `node --test tests/mvp1-acceptance.test.ts` | PASS | 5 tests, **5 passed, 0 failed, 0 skipped** (`20.99 s`) | `0` |
 | `python3 <main-repo>/.agents/plugins/sdlc-tickets/skills/continuous-evals/scripts/run_evals.py evals/design-to-impl-mvp1.json --validate-only` | PASS | **Validation PASS**: `1 eval case(s), 0 rubric file(s)` | `0` |
-| `python3 <main-repo>/.agents/plugins/sdlc-tickets/skills/continuous-evals/scripts/run_evals.py evals/design-to-impl-mvp1.json --mode deterministic --min-pass-rate 1.0 --verbose` | PASS | **PASS `design-to-impl-mvp1` (10/10 checks, `12.45 s`)**, Case pass rate **`100%` (1/1, skipped=0)** | `0` |
-| `npm test -- --test-concurrency=2` (`node --test tests/*.test.ts`, 59 files) | PASS | 229 tests, **212 passed, 0 failed**, 17 skipped\* (`36.28 s`) | `0` |
-| `npm --prefix web run test` (`vitest run`, 5 files) | PASS | 43 tests, **43 passed, 0 failed** (`2.20 s`) | `0` |
-| `npm --prefix web run build` (`tsc --noEmit && vite build`) | PASS | `dist/index.html` + CSS (`44.78 kB`) + JS (`566.53 kB`) built (`862 ms`) | `0` |
+| `python3 <main-repo>/.agents/plugins/sdlc-tickets/skills/continuous-evals/scripts/run_evals.py evals/design-to-impl-mvp1.json --mode deterministic --min-pass-rate 1.0 --verbose` | PASS | **PASS `design-to-impl-mvp1` (10/10 checks, `19.78 s`)**, Case pass rate **`100%` (1/1, skipped=0)** | `0` |
+| `node --test --test-concurrency=1 tests/*.test.ts` (59 files) | PASS | 233 tests, **216 passed, 0 failed**, 17 skipped\* (`146.16 s`) | `0` |
+| `npm --prefix web run test` (`vitest run`, 5 files) | PASS | 44 tests, **44 passed, 0 failed** (`3.30 s`) | `0` |
+| `npm --prefix web run build` (`tsc --noEmit && vite build`) | PASS | `dist/index.html` + CSS (`44.78 kB`) + JS (`571.37 kB`) built (`978 ms`) | `0` |
 
-\* The 17 skipped tests in `npm test` are the pre-existing opt-in live-API / external-service tests unchanged from the pre-feature baseline (`164` tests: `147` pass, `0` fail, `17` skipped). MVP-1 added `+34` passing backend tests over MVP-0 (`178 → 212` pass across 59 test files) and `+6` passing frontend tests (`37 → 43` pass across 5 test files).
+\* The 17 skipped tests in `npm test` are the pre-existing opt-in live-API / external-service tests unchanged from the pre-feature baseline (`164` tests: `147` pass, `0` fail, `17` skipped). Including the post-audit rework regression tests, MVP-1 added `+38` passing backend tests over MVP-0 (`178 → 216` pass across 59 test files) and `+7` passing frontend tests (`37 → 44` pass across 5 test files).
+
+### Post-Audit Rework Summary (Addressing `design-to-impl-pipeline-mvp1-check-8f0e26d`)
+- **`[BLOCKER]` #1 (Pre-spawn Wave-1 `BASE_DRIFT_CONFLICT` UI Resolution)**: Pre-spawn `DeliverableRecoveryModal` now routes `waive_base_drift` to `POST /api/v1/repos/{repo}/initiatives/{id}/waive` (`kind: 'base_drift'`, `target: '${deliverableId}:${actualBaseCommit}'`), refreshes `GET /plan-preview`, reopens `SpawnTicketsModal` with a waived status banner, and handles pre-spawn `retry_unlock` / `reopen_design` cleanly without invoking `/deliverable-recover` on unpersisted deliverables. Verified by both `web/src/Mvp1.test.tsx` and real Gateway+Host `AC-007` in `tests/mvp1-acceptance.test.ts`.
+- **`[BLOCKER]` #2 (Long-Running `initiative-eval` Timeouts & Non-Poisoning `RepoPool`)**: `src/host/server.ts` `invoke()` now supports per-command `timeoutMs` via `node:http` (eliminating both the `120s` cap and undici's `300s` `headersTimeout`); `RepoPool` and Gateway `POST /eval` default to `1_200_000 ms` (configurable) covering 2 × 5m cold evaluator rounds + repair + auto-revision; and `RepoPool.handleInvokeFailure` probes `/health` on timeout, returning `504 HOST_TIMEOUT` while keeping healthy hosts `connected` (never poisoning into `state='error'`). Documented in `api-contract-mvp1.md` and verified in `tests/web-gateway-mvp1.test.ts`.
+- **`[IMPORTANT]` #3 (`verifyDocApprovalGates` & `freezeHandoffSnapshot` with Persisted `stage: intent` Waiver)**: Valid DB-verified human `stage: intent` waiver header in `spec.md` now permits `__plan_bundle__` approval and spawn even when an unapproved draft `intent.md` exists on disk, while `stale` `intent.md` and unwaived drafts still fail closed. Verified in `tests/mvp1-host-orchestration.test.ts`.
+- **`[IMPORTANT]` #4 (Sequential Upstream Merged PR Provenance in `checkBaseDrift`)**: `reconcileInitiative` / `checkBaseDrift` now attributes first-parent commits matching verified merged transitive upstream Deliverables (by commit SHA, PR number, ticket ID, or Deliverable ID) strictly within the upstream's `expectedWriteSet ∪ allowedTestPaths`, preventing false `blocked_base_drift` on sequential shared-file Deliverables while continuing to block external commits, out-of-scope edits, and any `protectedFiles` touch. Verified in `tests/mvp1-host-orchestration.test.ts`.
+- **`[IMPORTANT]` #5 & `[NIT]` #6 Cleanups**: Fixed `tests/main-reply-and-initiative.test.ts:1181` `waitUntil` race (`host_turns` active check); reset cold-eval round numbering per document SHA-256 cycle after manual edits while preserving the strict 2-round auto-revision cap (`src/host/runtime.ts`); moved `afterDocWrite` (`spawnSync` Python structural check) outside `store.atomic(...)` (`src/host/tools.ts`); and ensured `reopen_design` pins `blocked_base_drift` until `retry_unlock`.
 
 ---
 
@@ -119,5 +126,5 @@ Per `plan.md` and `TASK-008`, the upgraded MVP-1 Web SPA (`DocumentsPanel`, `Mod
 2. **Pure read-only `implementation-check`** against approved `intent.md`, `spec.md` v0.3, `plan.md` v0.2, `api-contract-mvp1.md`, and `DEC-001`～`DEC-002`.
 3. **Human critical-path security & migration review** of `src/host/config.ts`, `src/host/sdlc-adapter.ts`, `src/host/plan-graph.ts`, `src/host/storage.ts`, `src/host/deliverable-orchestrator.ts`, and `src/web/gateway.ts` / `src/web/pool.ts`.
 4. **Known Non-Blocking Observations**:
-   - Under heavy parallel CPU load (default max concurrency), pre-existing `tests/mvp0-acceptance.test.ts` 20,001-file `rg` `<1000 ms` benchmark can experience slight CPU contention jitter; passes reliably at `--test-concurrency=2` (`212/212` pass, `0` failed) and standalone (`5/5` pass).
-   - `web/dist/assets/index-*.js` (`566.53 kB`) emits Vite's pre-existing `>500 kB` chunk size notice (non-blocking).
+   - Under concurrent disk/CPU contention (Note: `npm test -- --test-concurrency=2` places the flag after `tests/*.test.ts` in Node's CLI), pre-existing `tests/mvp0-acceptance.test.ts` 20,001-file `rg` `<1000 ms` benchmark can experience slight macOS APFS stat jitter; passes deterministically with `node --test --test-concurrency=1 tests/*.test.ts` (`216/216` pass, `0` failed) and standalone (`5/5` pass, `rg_search=806.2ms`).
+   - `web/dist/assets/index-*.js` (`571.37 kB`) emits Vite's pre-existing `>500 kB` chunk size notice (non-blocking).

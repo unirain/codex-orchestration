@@ -375,7 +375,15 @@ const SpawnTicketsModalBody: React.FC<SpawnTicketsModalProps> = ({
   const conflictingDeliverables = useMemo(
     () =>
       effectiveDeliverables.filter(
-        (d) => d.selected && d.baseDrift?.state === 'conflicting_drift',
+        (d) => d.selected && d.baseDrift?.state === 'conflicting_drift' && !d.baseDriftWaived,
+      ),
+    [effectiveDeliverables],
+  )
+
+  const waivedConflictDrifts = useMemo(
+    () =>
+      effectiveDeliverables.filter(
+        (d) => d.selected && d.baseDrift?.state === 'conflicting_drift' && d.baseDriftWaived,
       ),
     [effectiveDeliverables],
   )
@@ -578,6 +586,24 @@ const SpawnTicketsModalBody: React.FC<SpawnTicketsModalProps> = ({
                   )}
                 </div>
               ))}
+            </div>
+          )}
+
+          {waivedConflictDrifts.length > 0 && (
+            <div
+              className="doc-banner"
+              style={{ background: 'var(--green-bg)', color: 'var(--green)' }}
+              data-testid="spawn-base-drift-waived-info"
+            >
+              <div>
+                ✓ 已记录人工基线冲突豁免（<code className="mono">base_drift</code>），可继续派生工单：
+                {waivedConflictDrifts
+                  .map(
+                    (d) =>
+                      `${d.deliverableId}${d.baseDrift?.actualBaseCommit ? ` @ ${d.baseDrift.actualBaseCommit.slice(0, 7)}` : ''}`,
+                  )
+                  .join('、')}
+              </div>
             </div>
           )}
 
@@ -1196,17 +1222,23 @@ const DeliverableRecoveryModalBody: React.FC<DeliverableRecoveryModalProps> = ({
         {
           value: 'waive_base_drift',
           label: '显式确认带基线冲突风险继续启动',
-          desc: '写入 base_drift 审计豁免并按当前最新远端基线解锁启动该交付单元。',
+          desc: modal.preSpawn
+            ? '写入 base_drift 审计豁免并刷新派单预检，随后可继续确认派生 Wave-1 工单。'
+            : '写入 base_drift 审计豁免并按当前最新远端基线解锁启动该交付单元。',
         },
         {
           value: 'reopen_design',
           label: '回退 Design 重新评估基线',
-          desc: '暂不启动编码工单，回到探索设计阶段对齐最新基线变更。',
+          desc: modal.preSpawn
+            ? '暂不派单，关闭弹窗并聚焦主题 Design 输入框以重新对齐最新基线变更。'
+            : '暂不启动编码工单，回到探索设计阶段对齐最新基线变更。',
         },
         {
           value: 'retry_unlock',
-          label: '重新校验并尝试解锁',
-          desc: '当你已手动同步或解决基线冲突后，重新执行前置校验并解锁。',
+          label: modal.preSpawn ? '重新预检并检测基线冲突' : '重新校验并尝试解锁',
+          desc: modal.preSpawn
+            ? '当你已手动同步远端基线或调整分支后，重新执行计划预检确认冲突状态。'
+            : '当你已手动同步或解决基线冲突后，重新执行前置校验并解锁。',
         },
       ]
     : [

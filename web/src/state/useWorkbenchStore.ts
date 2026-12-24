@@ -117,6 +117,7 @@ export interface SpawnDeliverableDraft {
   verifyCommands: string[]
   alreadySatisfied?: boolean
   baseDrift?: BaseDriftResult | null
+  baseDriftWaived?: boolean
 }
 
 export interface SpawnModalState {
@@ -171,6 +172,12 @@ export interface RecoveryModalState {
   upstreamOptions: string[]
   idempotencyId: string
   error: string | null
+  preSpawn: boolean
+  spawnReturnContext?: {
+    initiativeTitle: string
+    approvalId: string
+    docSha256: string
+  } | null
 }
 
 export interface DocGateAlert {
@@ -436,6 +443,19 @@ export function validateSpawnSubmissionGuardrails(
   return null
 }
 
+function hasMatchingBaseDriftWaiver(
+  waivers: ReadonlyArray<{ kind: string; target: string }>,
+  deliverableId: string,
+  actualBaseCommit?: string | null,
+): boolean {
+  const exactTarget = actualBaseCommit ? `${deliverableId}:${actualBaseCommit}` : null
+  return waivers.some(
+    (w) =>
+      w.kind === 'base_drift' &&
+      (w.target === deliverableId || (exactTarget !== null && w.target === exactTarget)),
+  )
+}
+
 function buildSpawnDrafts(opts: {
   detail?: InitiativeDetailResponse | null
   preview?: InitiativePlanPreviewResponse | null
@@ -460,6 +480,7 @@ function buildSpawnDrafts(opts: {
       .map((d) => d.deliverableId),
   )
   const driftMap = preview?.preflight?.baseDriftByDeliverable ?? {}
+  const allWaivers = [...(preview?.waivers ?? []), ...(detail?.waivers ?? [])]
 
   const graphDeliverables =
     preview?.graph?.deliverables ??
@@ -495,6 +516,10 @@ function buildSpawnDrafts(opts: {
       verifyCommands: d.verifyCommands ?? [],
       alreadySatisfied: satisfiedIds.has(d.id),
       baseDrift: driftMap[d.id] ?? null,
+      baseDriftWaived:
+        driftMap[d.id]?.state === 'conflicting_drift'
+          ? hasMatchingBaseDriftWaiver(allWaivers, d.id, driftMap[d.id]?.actualBaseCommit)
+          : false,
     }))
     const wave1 =
       preview?.wave1DeliverableIds && preview.wave1DeliverableIds.length > 0
@@ -540,6 +565,10 @@ function buildSpawnDrafts(opts: {
         verifyCommands: t.verifyCommands ?? [],
         alreadySatisfied: satisfiedIds.has(did),
         baseDrift: driftMap[did] ?? null,
+        baseDriftWaived:
+          driftMap[did]?.state === 'conflicting_drift'
+            ? hasMatchingBaseDriftWaiver(allWaivers, did, driftMap[did]?.actualBaseCommit)
+            : false,
       }
     })
     return {
@@ -757,6 +786,8 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
     upstreamOptions: [],
     idempotencyId: '',
     error: null,
+    preSpawn: false,
+    spawnReturnContext: null,
   })
   const [evalBusyByKey, setEvalBusyByKey] = useState<Record<string, boolean>>({})
   const [gateBusyByKey, setGateBusyByKey] = useState<Record<string, boolean>>({})
@@ -2428,11 +2459,28 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
       deliverable: InitiativeDeliverable
       baseDrift?: BaseDriftResult | null
       upstreamOptions?: string[]
+      preSpawn?: boolean
+      spawnReturnContext?: {
+        initiativeTitle: string
+        approvalId: string
+        docSha256: string
+      } | null
     }) => {
       if (!activeRepo || !canUseMvp1) {
         pushToast('当前宿主不支持 MVP-1 交付恢复命令')
         return
       }
+      const detail = repoData[activeRepo.repoKey]?.initiativeDetails[opts.initiativeId]
+      const isPersisted = Boolean(
+        detail?.deliverables?.some(
+          (d) =>
+            d.deliverableId === opts.deliverable.deliverableId &&
+            (!opts.deliverable.revisionId || d.revisionId === opts.deliverable.revisionId) &&
+            (!opts.deliverable.planBundleSha256 ||
+              d.planBundleSha256 === opts.deliverable.planBundleSha256),
+        ),
+      )
+      const isPreSpawn = opts.preSpawn !== undefined ? opts.preSpawn && !isPersisted : !isPersisted
       setRecoveryModal({
         open: true,
         submitting: false,
@@ -2443,11 +2491,13 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
         deliverable: opts.deliverable,
         baseDrift: opts.baseDrift ?? null,
         upstreamOptions: opts.upstreamOptions ?? opts.deliverable.dependsOn ?? [],
-        idempotencyId: createStableId('rec'),
+        idempotencyId: createStableId(isPreSpawn ? 'waive' : 'rec'),
         error: null,
+        preSpawn: isPreSpawn,
+        spawnReturnContext: isPreSpawn ? (opts.spawnReturnContext ?? null) : null,
       })
     },
-    [activeRepo, canUseMvp1, pushToast],
+    [activeRepo, canUseMvp1, pushToast, repoData],
   )
 
   const closeRecoveryModal = useCallback(() => {
@@ -2470,6 +2520,144 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
         }))
         return
       }
+
+      const reopenSpawnAfterPreSpawn = (
+        detail: InitiativeDetailResponse | null,
+        preview: InitiativePlanPreviewResponse | null,
+      ) => {
+        const ctx = recoveryModal.spawnReturnContext
+        if (!ctx) return
+        const built = buildSpawnDrafts({ detail, preview })
+        setSpawnModal({
+          open: true,
+          loadingPreview: false,
+          submitting: false,
+          repoKey: recoveryModal.repoKey,
+          repository: recoveryModal.repository,
+          initiativeId: recoveryModal.initiativeId,
+          initiativeTitle: ctx.initiativeTitle,
+          slug: recoveryModal.slug,
+          approvalId: ctx.approvalId,
+          docSha256: ctx.docSha256,
+          idempotencyId: createStableId('spawn'),
+          isDeliverableMode: built.isDeliverableMode,
+          deliverables: built.deliverables,
+          gates: built.gates,
+          wave1DeliverableIds: built.wave1DeliverableIds,
+          worktreePreflight: built.worktreePreflight,
+          plannedBaseCommit: built.plannedBaseCommit,
+          planGraphIssues: built.planGraphIssues,
+          tasks: built.tasks,
+          error: null,
+          errorCode: null,
+        })
+      }
+
+      // Pre-spawn preview conflict (not yet persisted in host_initiative_deliverables):
+      // never call /deliverable-recover on a synthetic deliverable!
+      if (recoveryModal.preSpawn) {
+        const delId = recoveryModal.deliverable.deliverableId
+        if (input.action === 'reopen_design') {
+          setRecoveryModal((prev) => ({
+            ...prev,
+            open: false,
+            submitting: false,
+            error: null,
+            preSpawn: false,
+            spawnReturnContext: null,
+          }))
+          setActiveTab('doc')
+          setInspectorOpen(true)
+          if (typeof window !== 'undefined') {
+            window.setTimeout(() => {
+              const el = document.querySelector<HTMLTextAreaElement>(
+                '[data-testid="initiative-followup-input"]',
+              )
+              el?.focus()
+            }, 0)
+          }
+          pushToast(
+            `已返回探索设计面板，请在主题消息框说明基线变更交由 Design 重新评估 (${delId})`,
+          )
+          return
+        }
+
+        if (input.action === 'retry_unlock') {
+          setRecoveryModal((prev) => ({ ...prev, submitting: true, error: null }))
+          try {
+            const [updatedDetail, refreshedPreview] = await Promise.all([
+              fetchInitiativeDetail(recoveryModal.repoKey, recoveryModal.initiativeId),
+              previewInitiativePlan(recoveryModal.repoKey, recoveryModal.initiativeId),
+            ])
+            setRecoveryModal((prev) => ({
+              ...prev,
+              open: false,
+              submitting: false,
+              error: null,
+              preSpawn: false,
+              spawnReturnContext: null,
+            }))
+            reopenSpawnAfterPreSpawn(updatedDetail, refreshedPreview)
+            pushToast(`已重新执行计划预检与远端基线检测 (${delId})`)
+          } catch (err) {
+            const msg =
+              err instanceof ApiError
+                ? `${err.code}: ${err.message}`
+                : err instanceof Error
+                  ? err.message
+                  : '重新预检失败'
+            setRecoveryModal((prev) => ({ ...prev, submitting: false, error: msg }))
+          }
+          return
+        }
+
+        if (input.action === 'waive_base_drift') {
+          setRecoveryModal((prev) => ({ ...prev, submitting: true, error: null }))
+          try {
+            const actualBaseCommit = recoveryModal.baseDrift?.actualBaseCommit?.trim() || ''
+            const waiverTarget = actualBaseCommit ? `${delId}:${actualBaseCommit}` : delId
+            await api.waiveInitiative(recoveryModal.repoKey, recoveryModal.initiativeId, {
+              repository: recoveryModal.repository,
+              id: recoveryModal.idempotencyId,
+              kind: 'base_drift',
+              target: waiverTarget,
+              reason: trimmedReason,
+            })
+            const [updatedDetail, refreshedPreview] = await Promise.all([
+              fetchInitiativeDetail(recoveryModal.repoKey, recoveryModal.initiativeId),
+              previewInitiativePlan(recoveryModal.repoKey, recoveryModal.initiativeId),
+            ])
+            const targetRepo = reposRef.current.find((r) => r.repoKey === recoveryModal.repoKey)
+            if (targetRepo) await loadRepoData(targetRepo)
+            setRecoveryModal((prev) => ({
+              ...prev,
+              open: false,
+              submitting: false,
+              error: null,
+              preSpawn: false,
+              spawnReturnContext: null,
+            }))
+            reopenSpawnAfterPreSpawn(updatedDetail, refreshedPreview)
+            pushToast(`已记录基线冲突豁免 (${waiverTarget})，已刷新预检，可继续派单`)
+          } catch (err) {
+            const msg =
+              err instanceof ApiError
+                ? `${err.code}: ${err.message}`
+                : err instanceof Error
+                  ? err.message
+                  : '记录基线冲突豁免失败'
+            setRecoveryModal((prev) => ({ ...prev, submitting: false, error: msg }))
+          }
+          return
+        }
+
+        setRecoveryModal((prev) => ({
+          ...prev,
+          error: `首次派单前不支持 ${input.action} 恢复动作，请先完成基线豁免、重新预检或回退 Design。`,
+        }))
+        return
+      }
+
       setRecoveryModal((prev) => ({ ...prev, submitting: true, error: null }))
       try {
         const res = await api.recoverDeliverable(
@@ -2489,7 +2677,14 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
               : {}),
           },
         )
-        setRecoveryModal((prev) => ({ ...prev, open: false, submitting: false, error: null }))
+        setRecoveryModal((prev) => ({
+          ...prev,
+          open: false,
+          submitting: false,
+          error: null,
+          preSpawn: false,
+          spawnReturnContext: null,
+        }))
         pushToast(
           res.note ||
             `已执行恢复操作 ${input.action} (${recoveryModal.deliverable.deliverableId})`,
@@ -2507,7 +2702,7 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
         setRecoveryModal((prev) => ({ ...prev, submitting: false, error: msg }))
       }
     },
-    [api, fetchInitiativeDetail, loadRepoData, pushToast, recoveryModal],
+    [api, fetchInitiativeDetail, loadRepoData, previewInitiativePlan, pushToast, recoveryModal],
   )
 
   const archiveInitiative = useCallback(

@@ -553,4 +553,141 @@ describe('Local Web Workbench MVP-1 SPA (TASK-008)', () => {
       expect(screen.getByTestId(`role-model-input-${extRole}`)).toBeDisabled()
     }
   })
+
+  it('resolves pre-spawn Wave-1 BASE_DRIFT_CONFLICT via POST /waive (not /deliverable-recover), refreshes plan-preview, and completes spawn cleanly', async () => {
+    const state = createMvp1FixtureState()
+    const init1 = state.initiatives!.org__demo[0]
+    init1.planBundle!.approvalStatus = 'valid'
+    init1.planBundle!.latestApproval = {
+      id: 'appr-plan-valid',
+      initiativeId: 'init-1',
+      docPath: PLAN_BUNDLE_DOC_PATH,
+      sha256: '5'.repeat(64),
+      approver: 'me',
+      approvedAt: 1797582000000,
+    }
+    // Pre-spawn state: NO host_initiative_deliverables rows exist yet!
+    init1.deliverables = []
+    init1.gates = []
+    state.spawnBaseDriftConflict = true
+
+    const actualBaseCommit = 'ab12cd34ef567890ab12cd34ef567890ab12cd34'
+    const preview = state.planPreviews!['org__demo::init-1']
+    preview.preflight.worktree = {
+      isGitRepo: true,
+      clean: true,
+      code: 'OK',
+      dirtyFiles: [],
+      ignoredInitiativeFiles: [],
+      unpushedCommits: 0,
+      upstreamRef: 'origin/master',
+      message: null,
+    }
+    preview.preflight.baseDriftByDeliverable['D-001'] = {
+      state: 'conflicting_drift',
+      plannedBaseCommit: '1111111111111111111111111111111111111111',
+      actualBaseCommit,
+      baseBranch: 'master',
+      changedFiles: ['src/schema/index.ts'],
+      conflictingFiles: ['src/schema/index.ts'],
+      summary: 'Remote base touched src/schema/index.ts',
+    }
+
+    const harness = createContractHarness(state)
+    render(
+      <App
+        storeOptions={{
+          apiClient: harness.apiClient,
+          eventSourceFactory: harness.eventSourceFactory,
+        }}
+      />,
+    )
+
+    fireEvent.click(await screen.findByTestId('initiative-nav-init-1'))
+    fireEvent.click(await screen.findByTestId('open-spawn-btn'))
+    await screen.findByTestId('spawn-modal')
+
+    // 1. Pre-spawn conflict banner appears for Wave-1 D-001
+    expect(await screen.findByTestId('spawn-base-drift-alert')).toHaveTextContent('src/schema/index.ts')
+
+    // 2. Test pre-spawn retry_unlock: refreshes GET /plan-preview and NEVER calls /deliverable-recover
+    const previewCountBeforeRetry = harness.calls.filter(
+      (c) => c.method === 'GET' && c.url.endsWith('/plan-preview'),
+    ).length
+    fireEvent.click(screen.getByTestId('spawn-resolve-drift-D-001'))
+    await screen.findByTestId('recovery-modal')
+    fireEvent.click(screen.getByTestId('recovery-option-retry_unlock').querySelector('input')!)
+    fireEvent.click(screen.getByTestId('recovery-confirm-btn'))
+    await waitFor(() => {
+      const previewCalls = harness.calls.filter(
+        (c) => c.method === 'GET' && c.url.endsWith('/plan-preview'),
+      )
+      expect(previewCalls.length).toBeGreaterThan(previewCountBeforeRetry)
+    })
+    expect(harness.calls.some((c) => c.url.endsWith('/deliverable-recover'))).toBe(false)
+    await screen.findByTestId('spawn-modal')
+
+    // 3. Test pre-spawn reopen_design: closes modal, focuses Design composer, NEVER calls /deliverable-recover
+    fireEvent.click(screen.getByTestId('spawn-resolve-drift-D-001'))
+    await screen.findByTestId('recovery-modal')
+    fireEvent.click(screen.getByTestId('recovery-option-reopen_design').querySelector('input')!)
+    fireEvent.click(screen.getByTestId('recovery-confirm-btn'))
+    await waitFor(() => {
+      expect(screen.queryByTestId('recovery-modal')).toBeNull()
+      expect(screen.queryByTestId('spawn-modal')).toBeNull()
+    })
+    await waitFor(() => {
+      expect(document.activeElement).toBe(screen.getByTestId('initiative-followup-input'))
+    })
+    expect(harness.calls.some((c) => c.url.endsWith('/deliverable-recover'))).toBe(false)
+
+    // 4. Re-open spawn modal, submit waive_base_drift -> MUST call POST /waive (kind='base_drift', target='D-001:<sha>'),
+    //    refresh plan-preview, reopen spawn modal with waived banner, and allow POST /spawn to succeed!
+    fireEvent.click(screen.getByTestId('open-spawn-btn'))
+    await screen.findByTestId('spawn-base-drift-alert')
+    fireEvent.click(screen.getByTestId('spawn-resolve-drift-D-001'))
+    await screen.findByTestId('recovery-modal')
+
+    const previewCountBeforeWaive = harness.calls.filter(
+      (c) => c.method === 'GET' && c.url.endsWith('/plan-preview'),
+    ).length
+    fireEvent.change(screen.getByTestId('recovery-reason-input'), {
+      target: { value: '发起人确认远端 schema 改动兼容，显式豁免后派单' },
+    })
+    fireEvent.click(screen.getByTestId('recovery-confirm-btn'))
+
+    await waitFor(() => {
+      const waiveCall = harness.calls.find(
+        (c) => c.method === 'POST' && c.url.endsWith('/initiatives/init-1/waive'),
+      )
+      expect(waiveCall).toBeDefined()
+      expect(waiveCall?.body?.kind).toBe('base_drift')
+      expect(waiveCall?.body?.target).toBe(`D-001:${actualBaseCommit}`)
+      expect(waiveCall?.body?.reason).toBe('发起人确认远端 schema 改动兼容，显式豁免后派单')
+    })
+
+    // Strictly ZERO calls to /deliverable-recover for unpersisted pre-spawn deliverable
+    expect(harness.calls.some((c) => c.url.endsWith('/deliverable-recover'))).toBe(false)
+
+    // plan-preview refreshed & spawn modal reopened showing waived info instead of blocking conflict alert
+    await waitFor(() => {
+      const previewCalls = harness.calls.filter(
+        (c) => c.method === 'GET' && c.url.endsWith('/plan-preview'),
+      )
+      expect(previewCalls.length).toBeGreaterThan(previewCountBeforeWaive)
+    })
+    await screen.findByTestId('spawn-modal')
+    expect(await screen.findByTestId('spawn-base-drift-waived-info')).toHaveTextContent('D-001')
+    expect(screen.queryByTestId('spawn-base-drift-alert')).toBeNull()
+
+    // Proceed to spawn -> succeeds cleanly!
+    fireEvent.click(screen.getByTestId('spawn-confirm-btn'))
+    await waitFor(() => {
+      const spawnCall = harness.calls.find(
+        (c) => c.method === 'POST' && c.url.endsWith('/initiatives/init-1/spawn'),
+      )
+      expect(spawnCall).toBeDefined()
+      expect(screen.queryByTestId('spawn-modal')).toBeNull()
+    })
+  })
 })
