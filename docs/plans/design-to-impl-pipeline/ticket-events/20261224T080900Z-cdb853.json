@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "id": "20261224T080900Z-cdb853",
+  "ticket": "design-to-impl-pipeline",
+  "type": "task",
+  "at": "2026-12-24T08:09:00Z",
+  "seq": 1798099740980548000,
+  "branch": "work/design-to-impl-mvp2-executor",
+  "data": {
+    "task": "TASK-010",
+    "status": "Done",
+    "commit": "",
+    "note": "Implemented sourceBranch, GitHub.createBranch, zero-net sanitized research container, and isolated clone verification runtime with full offline+Docker tests"
+  }
+}
