@@ -2618,11 +2618,11 @@ test(
     assert.deepEqual(backupRead.prepare('SELECT * FROM domain_ticket ORDER BY id').all(), domainTicketsBefore)
     backupRead.close()
 
-    // Boot Host #1 on upgraded v5 store
+    // Boot Host #1 on upgraded v6 store
     let host1 = new Host(cfg, hostState, { vendorRoot: VENDOR_SDLC_ROOT })
     await host1.initialize()
-    assert.equal(formatVersion, 5)
-    assert.equal(host1.domain.db.prepare('PRAGMA user_version').get()!.user_version, 5)
+    assert.equal(formatVersion, 6)
+    assert.equal(host1.domain.db.prepare('PRAGMA user_version').get()!.user_version, 6)
     assert.deepEqual(
       host1.domain.db
         .prepare("SELECT name, sql FROM sqlite_master WHERE type='table' AND name LIKE 'domain_%' ORDER BY name")

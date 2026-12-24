@@ -1206,14 +1206,14 @@ test(
 )
 
 // ---------------------------------------------------------------------------
-// NFR-003 / DR-002 / AC-012: SQLite formatVersion tracks MVP-1 v5 (zero v6 tables)
+// NFR-003 / DR-002 / AC-012: SQLite formatVersion tracks MVP-2 v6
 // and plan-wide Protected files/surfaces remain untouched.
 // ---------------------------------------------------------------------------
 
-test('NFR-003 / DR-002: SQLite formatVersion is 5 with zero v6 schema tables and Protected files/surfaces untouched', async (t) => {
-  assert.equal(formatVersion, 5)
+test('NFR-003 / DR-002: SQLite formatVersion is 6 with all v5/v6 host schema tables and Protected files/surfaces untouched', async (t) => {
+  assert.equal(formatVersion, 6)
 
-  const root = mkdtempSync(join(tmpdir(), 'orch-mvp0-sqlite-v5-'))
+  const root = mkdtempSync(join(tmpdir(), 'orch-mvp0-sqlite-v6-'))
   const repoDir = join(root, 'repo')
   const stateDir = join(root, 'state')
   mkdirSync(repoDir, { recursive: true })
@@ -1223,7 +1223,7 @@ test('NFR-003 / DR-002: SQLite formatVersion is 5 with zero v6 schema tables and
   const host = new Host(
     {
       actor: 'me',
-      repository: 'org/mvp0-v5',
+      repository: 'org/mvp0-v6',
       repoDir,
       provider: 'openai',
       codex: '/unused',
@@ -1232,10 +1232,10 @@ test('NFR-003 / DR-002: SQLite formatVersion is 5 with zero v6 schema tables and
     },
     stateDir,
   )
-  const dbPath = join(stateDir, 'state.sqlite')
+  const dbPath = join(stateDir, 'store.sqlite')
   try {
     const uv = Number(host.domain.db.prepare('PRAGMA user_version').get()!.user_version)
-    assert.equal(uv, 5)
+    assert.equal(uv, 6)
 
     const tables = (
       host.domain.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>
@@ -1247,19 +1247,13 @@ test('NFR-003 / DR-002: SQLite formatVersion is 5 with zero v6 schema tables and
       'host_initiative_gates',
       'host_initiative_reports',
     ]) {
-      assert.ok(tables.includes(expectedV5Table), `MVP-1 v5 must include ${expectedV5Table}`)
-    }
-    for (const forbiddenFutureTable of [
-      'host_initiative_revisions',
-      'host_ticket_verifications',
-    ]) {
-      assert.ok(!tables.includes(forbiddenFutureTable), `MVP-1 must not create v6 table ${forbiddenFutureTable}`)
+      assert.ok(tables.includes(expectedV5Table), `v6 must retain ${expectedV5Table}`)
     }
   } finally {
     await host.close()
   }
 
-  // Opening an existing v5 DB via prepareStore triggers zero migration/backup
+  // Opening an existing v6 DB via prepareStore triggers zero migration/backup
   assert.equal(prepareStore(dbPath), undefined)
 
   // Verify plan-wide Protected files/surfaces have zero diff since approved ticket base commit (096457a)
