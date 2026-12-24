@@ -1,14 +1,20 @@
 import React, { useMemo, useState } from 'react'
-import type {
-  ActivityDetailEntry,
-  ActivitySummary,
-  RepoSummary,
-  TicketStage,
-  TraceResponse,
-  WorkbenchTicket,
-  WorkbenchView,
+import {
+  ALL_ROLES,
+  MVP1_EXTENDED_ROLES,
+  type ActivityDetailEntry,
+  type ActivitySummary,
+  type DebugTraceDetail,
+  type DebugTraceSummary,
+  type RepoSummary,
+  type Role,
+  type TicketStage,
+  type TraceResponse,
+  type WorkbenchTicket,
+  type WorkbenchView,
 } from '../types.ts'
 import { formatClockTime } from '../utils/id.ts'
+import { formatMs, formatTokens } from '../utils/traceFormat.ts'
 
 export interface ControlPanelProps {
   activeRepo: RepoSummary | null
@@ -16,22 +22,38 @@ export interface ControlPanelProps {
   ticket: WorkbenchTicket | null
   activities: ActivitySummary[]
   activityDetails: Record<number, ActivityDetailEntry>
+  debugTraces?: DebugTraceSummary[]
+  debugTraceDetails?: Record<string, DebugTraceDetail>
+  usageByRole?: Partial<Record<Role, number>>
   canUseInitiatives?: boolean
+  canUseMvp1?: boolean
   traceByKey?: Record<string, TraceResponse>
   onPause: (ticketId: string) => void
   onResume: (ticketId: string) => void
   onRetry: (ticketId: string) => void
   onClearExcerpts: (ticketId: string) => void
   onTrackPr: (ticketId: string, pr: number) => void
-  onSetRoleModel: (role: 'main' | 'worker' | 'design', model: string) => void
+  onSetRoleModel: (role: Role, model: string) => void
   onLoadActivityDetail: (seq: number) => Promise<ActivityDetailEntry | null>
   onStartDirected: (ticketId: string) => void
   onOpenInitiative?: (initiativeIdOrSlug: string) => void
-  onLoadTrace?: (query: { ticket: string }) => Promise<TraceResponse | null>
+  onLoadTrace?: (query: { ticket?: string; initiative?: string }) => Promise<TraceResponse | null>
   repoActionBusy?: boolean
   onRestartRepo?: (repoKey: string) => void
   onStopRepo?: (repoKey: string) => void
 }
+
+const ROLE_LABELS: Record<Role, string> = {
+  main: 'main',
+  design: 'design',
+  worker: 'worker',
+  evaluator: 'evaluator',
+  researcher: 'researcher',
+  'verifier-test': 'verifier-test',
+  'verifier-check': 'verifier-check',
+}
+
+const EXTENDED_ROLE_SET = new Set<Role>(MVP1_EXTENDED_ROLES)
 
 function formatStage(stage?: TicketStage): string {
   if (!stage) return '未知'
@@ -66,6 +88,9 @@ export const ControlPanel: React.FC<ControlPanelProps> = React.memo(function Con
   ticket,
   activities,
   activityDetails,
+  debugTraces = [],
+  debugTraceDetails = {},
+  usageByRole = {},
   onPause,
   onResume,
   onRetry,
@@ -75,6 +100,7 @@ export const ControlPanel: React.FC<ControlPanelProps> = React.memo(function Con
   onLoadActivityDetail,
   onStartDirected,
   canUseInitiatives = false,
+  canUseMvp1 = false,
   traceByKey = {},
   onOpenInitiative,
   onLoadTrace,
@@ -86,11 +112,43 @@ export const ControlPanel: React.FC<ControlPanelProps> = React.memo(function Con
   const [loadingSeq, setLoadingSeq] = useState<number | null>(null)
   const [loadingTrace, setLoadingTrace] = useState(false)
   const [prInput, setPrInput] = useState('')
-  const [modelDrafts, setModelDrafts] = useState<{
-    main?: string
-    worker?: string
-    design?: string
-  }>({})
+  const [modelDrafts, setModelDrafts] = useState<Partial<Record<Role, string>>>({})
+
+  const roleLatencyMs = useMemo(() => {
+    const totals: Partial<Record<Role, { ms: number; count: number }>> = {}
+    const seenTurnIds = new Set<string>()
+    for (const det of Object.values(debugTraceDetails)) {
+      for (const turn of det.turns ?? []) {
+        if (seenTurnIds.has(turn.id)) continue
+        seenTurnIds.add(turn.id)
+        const r = turn.role as Role
+        if (!ALL_ROLES.includes(r) || typeof turn.durationMs !== 'number') continue
+        const cur = totals[r] ?? { ms: 0, count: 0 }
+        cur.ms += turn.durationMs
+        cur.count += 1
+        totals[r] = cur
+      }
+    }
+    if (seenTurnIds.size === 0) {
+      // Fallback approximate latency attribution from trace summaries when details haven't been opened yet
+      for (const tr of debugTraces) {
+        if (typeof tr.durationMs !== 'number') continue
+        const roles = new Set<Role>()
+        for (const m of tr.models) {
+          const r = m.role as Role
+          if (ALL_ROLES.includes(r)) roles.add(r)
+        }
+        if (roles.size === 1) {
+          const [only] = [...roles]
+          const cur = totals[only] ?? { ms: 0, count: 0 }
+          cur.ms += tr.durationMs
+          cur.count += 1
+          totals[only] = cur
+        }
+      }
+    }
+    return totals
+  }, [debugTraceDetails, debugTraces])
 
   const ticketActivities = useMemo(() => {
     if (!ticket) return activities.slice(-20)
@@ -109,8 +167,28 @@ export const ControlPanel: React.FC<ControlPanelProps> = React.memo(function Con
   const isLegacy = Boolean(activeRepo.legacy || workbench?.legacy)
   const slots = workbench?.slots
   const tokens = workbench?.tokens
-  const totalTokens = tokens ? tokens.main + tokens.worker + tokens.design : 0
+  const effectiveUsageByRole: Record<Role, number> = {
+    main: workbench?.usageByRole?.main ?? usageByRole.main ?? tokens?.main ?? 0,
+    design: workbench?.usageByRole?.design ?? usageByRole.design ?? tokens?.design ?? 0,
+    worker: workbench?.usageByRole?.worker ?? usageByRole.worker ?? tokens?.worker ?? 0,
+    evaluator: workbench?.usageByRole?.evaluator ?? usageByRole.evaluator ?? tokens?.evaluator ?? 0,
+    researcher: workbench?.usageByRole?.researcher ?? usageByRole.researcher ?? tokens?.researcher ?? 0,
+    'verifier-test':
+      workbench?.usageByRole?.['verifier-test'] ??
+      usageByRole['verifier-test'] ??
+      tokens?.['verifier-test'] ??
+      0,
+    'verifier-check':
+      workbench?.usageByRole?.['verifier-check'] ??
+      usageByRole['verifier-check'] ??
+      tokens?.['verifier-check'] ??
+      0,
+  }
+  const totalTokens = ALL_ROLES.reduce((sum, r) => sum + effectiveUsageByRole[r], 0)
   const models = workbench?.models
+  const sdlcSource = workbench?.sdlcSource
+  const pendingGateCount = workbench?.pendingGateCount ?? activeRepo.pendingGateCount ?? 0
+  const behindBaseCount = workbench?.behindBaseCount ?? activeRepo.behindBaseCount ?? 0
 
   const toggleDetail = async (seq: number) => {
     const nextOpen = !expandedSeqs[seq]
@@ -200,57 +278,136 @@ export const ControlPanel: React.FC<ControlPanelProps> = React.memo(function Con
           <div className="kv-k">并发槽位</div>
           <div className="mono" data-testid="slots-summary">
             {slots
-              ? `编码 ${slots.worker.occupied}/${slots.worker.limit} (常规 ${slots.worker.standardLimit}) · 探索 ${slots.design.active}/${slots.design.limit}`
+              ? `编码 ${slots.worker.occupied}/${slots.worker.limit} (常规 ${slots.worker.standardLimit}) · 探索 ${slots.design.active}/${slots.design.limit}${
+                  slots.evaluator ? ` · 评测 ${slots.evaluator.active}/${slots.evaluator.limit}` : ''
+                }${
+                  slots.researcher ? ` · 调研 ${slots.researcher.active}/${slots.researcher.limit}` : ''
+                }${
+                  slots.verifier ? ` · 验证 ${slots.verifier.active}/${slots.verifier.limit}` : ''
+                }`
               : '兼容模式未上报槽位'}
           </div>
+
+          {sdlcSource && (
+            <>
+              <div className="kv-k">SDLC 规范源</div>
+              <div
+                style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}
+                data-testid="sdlc-source-summary"
+              >
+                <span className={`count-pill ${sdlcSource.available ? 'green' : 'red'}`}>
+                  {sdlcSource.available ? '可用' : '不可用'}
+                </span>
+                <span className="mono" style={{ fontSize: 12 }}>
+                  {sdlcSource.source ?? '未配置'}
+                  {sdlcSource.revision ? ` @ ${sdlcSource.revision.slice(0, 7)}` : ''}
+                </span>
+                {sdlcSource.error && (
+                  <span style={{ fontSize: 11.5, color: 'var(--red)' }}>{sdlcSource.error}</span>
+                )}
+              </div>
+            </>
+          )}
+
+          {(canUseMvp1 || pendingGateCount > 0 || behindBaseCount > 0) && (
+            <>
+              <div className="kv-k">编排门禁</div>
+              <div
+                style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}
+                data-testid="control-mvp1-counters"
+              >
+                <span
+                  className={`count-pill ${pendingGateCount > 0 ? 'amber' : ''}`}
+                  data-testid="control-pending-gates"
+                >
+                  待批 GATE: {pendingGateCount}
+                </span>
+                <span
+                  className={`count-pill ${behindBaseCount > 0 ? 'amber' : ''}`}
+                  data-testid="control-behind-base"
+                >
+                  基线落后: {behindBaseCount}
+                </span>
+              </div>
+            </>
+          )}
+
           <div className="kv-k">累计用量</div>
-          <div className="mono" data-testid="tokens-summary">
-            {tokens
-              ? `${totalTokens.toLocaleString()} tokens (main ${tokens.main} · worker ${tokens.worker} · design ${tokens.design})`
+          <div className="mono" data-testid="tokens-summary" style={{ fontSize: 12 }}>
+            {tokens || workbench?.usageByRole
+              ? `${totalTokens.toLocaleString()} tokens (main ${formatTokens(effectiveUsageByRole.main, true)} · design ${formatTokens(effectiveUsageByRole.design, true)} · worker ${formatTokens(effectiveUsageByRole.worker, true)} · eval ${formatTokens(effectiveUsageByRole.evaluator, true)} · research ${formatTokens(effectiveUsageByRole.researcher, true)} · v-test ${formatTokens(effectiveUsageByRole['verifier-test'], true)} · v-check ${formatTokens(effectiveUsageByRole['verifier-check'], true)})`
               : '兼容模式未上报'}
           </div>
-          <div className="kv-k">角色模型</div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-            {(['main', 'worker', 'design'] as const).map((role) => {
+          <div className="kv-k">角色模型 (7)</div>
+          <div className="role-model-list" data-testid="role-model-list">
+            {ALL_ROLES.map((role) => {
               const current = models?.[role] ?? ''
               const val = modelDrafts[role] ?? current
-              const disabled = role === 'design' && isLegacy
+              const isExtended = EXTENDED_ROLE_SET.has(role)
+              const disabled =
+                (role === 'design' && isLegacy) ||
+                (isExtended && (isLegacy || !canUseMvp1))
+              const roleTok = effectiveUsageByRole[role]
+              const lat = roleLatencyMs[role]
               return (
-                <div key={role} style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                  <span className="mono" style={{ width: 52, fontSize: 12, color: 'var(--text-3)' }}>
-                    {role}
-                  </span>
-                  <input
-                    type="text"
-                    value={val}
-                    disabled={disabled}
-                    placeholder="default"
-                    aria-label={`${role} 角色模型`}
-                    onChange={(e) =>
-                      setModelDrafts((prev) => ({ ...prev, [role]: e.target.value }))
-                    }
-                    style={{
-                      flex: 1,
-                      minWidth: 0,
-                      background: 'var(--bg)',
-                      border: '1px solid var(--line-strong)',
-                      borderRadius: 5,
-                      padding: '3px 7px',
-                      fontSize: 12,
-                    }}
-                  />
-                  <button
-                    type="button"
-                    className="flat-btn"
-                    style={{ height: 26, fontSize: 12 }}
-                    disabled={disabled}
-                    onClick={() => onSetRoleModel(role, val.trim())}
-                  >
-                    应用
-                  </button>
+                <div
+                  key={role}
+                  className={`role-model-row ${disabled ? 'disabled' : ''}`}
+                  data-testid={`role-model-row-${role}`}
+                >
+                  <div className="role-model-head">
+                    <span className="mono role-model-name">{ROLE_LABELS[role]}</span>
+                    <span className="mono role-model-stats" data-testid={`role-tokens-${role}`}>
+                      {formatTokens(roleTok, true)} tok
+                      {lat ? ` · ${formatMs(lat.ms, true)}` : ''}
+                    </span>
+                  </div>
+                  <div className="role-model-controls">
+                    <input
+                      type="text"
+                      value={val}
+                      disabled={disabled}
+                      placeholder={disabled ? '需 MVP-1 宿主' : 'default (fallback)'}
+                      aria-label={`${role} 角色模型`}
+                      data-testid={`role-model-input-${role}`}
+                      onChange={(e) =>
+                        setModelDrafts((prev) => ({ ...prev, [role]: e.target.value }))
+                      }
+                      style={{
+                        flex: 1,
+                        minWidth: 0,
+                        background: 'var(--bg)',
+                        border: '1px solid var(--line-strong)',
+                        borderRadius: 5,
+                        padding: '3px 7px',
+                        fontSize: 12,
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="flat-btn"
+                      style={{ height: 26, fontSize: 12 }}
+                      disabled={disabled}
+                      title={disabled ? '当前宿主为 legacy 或未启用 MVP-1，无法配置该角色模型' : undefined}
+                      onClick={() => onSetRoleModel(role, val.trim())}
+                      data-testid={`role-model-apply-${role}`}
+                    >
+                      应用
+                    </button>
+                  </div>
                 </div>
               )
             })}
+            {(isLegacy || !canUseMvp1) && (
+              <div
+                style={{ fontSize: 11.5, color: 'var(--text-3)' }}
+                data-testid="role-model-degrade-hint"
+              >
+                {isLegacy
+                  ? '兼容模式 (legacy)：design 及 MVP-1 扩展角色模型选择器已禁用。'
+                  : '当前宿主未启用 MVP-1（capabilities.mvp1 = false），扩展 4 角色选择器已置灰。'}
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -267,12 +424,22 @@ export const ControlPanel: React.FC<ControlPanelProps> = React.memo(function Con
                 {ticket.id}
               </div>
               <div className="kv-k">状态</div>
-              <div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                 <span className="mono">{ticket.status}</span>
-                {' · '}
+                <span>·</span>
                 <span>{formatStage(ticket.stage)}</span>
+                {ticket.deliverableId && (
+                  <span className="count-pill accent mono" data-testid="ticket-deliverable-badge">
+                    {ticket.deliverableId}
+                  </span>
+                )}
+                {ticket.behindBase && (
+                  <span className="count-pill amber" data-testid="ticket-behind-base-badge">
+                    ⚠ 基线落后 (behindBase)
+                  </span>
+                )}
                 {ticket.pauseCause && (
-                  <span className="count-pill amber" style={{ marginLeft: 6 }}>
+                  <span className="count-pill amber">
                     暂停原因: {ticket.pauseCause}
                   </span>
                 )}
@@ -333,6 +500,14 @@ export const ControlPanel: React.FC<ControlPanelProps> = React.memo(function Con
                     {traceByKey[`ticket:${ticket.id}`]?.tickets?.[0]?.initiative && (
                       <div className="detail-pre mono" data-testid="ticket-trace-info">
                         {`doc=${traceByKey[`ticket:${ticket.id}`]!.tickets![0]!.initiative!.docPath} · sha=${traceByKey[`ticket:${ticket.id}`]!.tickets![0]!.initiative!.docSha256}`}
+                      </div>
+                    )}
+                    {traceByKey[`ticket:${ticket.id}`]?.tickets?.[0]?.deliverable && (
+                      <div className="detail-pre mono" data-testid="ticket-deliverable-trace">
+                        {(() => {
+                          const d = traceByKey[`ticket:${ticket.id}`]!.tickets![0]!.deliverable!
+                          return `deliverable=${d.deliverableId} (${d.revisionId}) · status=${d.status}${d.behindBase ? ' · behindBase=true' : ''}${d.blockedReason ? ` · blocked=${d.blockedReason}` : ''}`
+                        })()}
                       </div>
                     )}
                   </div>

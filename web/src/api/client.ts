@@ -10,11 +10,21 @@ import type {
   GrantCheckResponse,
   InitiativeApproveResponse,
   InitiativeArchiveResponse,
+  InitiativeDeliverableRecoverPayload,
+  InitiativeDeliverableRecoverResponse,
   InitiativeDetailResponse,
+  InitiativeEvalPayload,
+  InitiativeEvalResponse,
+  InitiativeGateApprovePayload,
+  InitiativeGateApproveResponse,
   InitiativeMessageResponse,
+  InitiativePlanPreviewResponse,
+  InitiativeSpawnDeliverableInput,
   InitiativeSpawnResponse,
   InitiativeSpawnTaskInput,
   InitiativesListResponse,
+  InitiativeWaivePayload,
+  InitiativeWaiveResponse,
   PickDirectoryResult,
   ProjectProbeResponse,
   RemoveRepoResponse,
@@ -25,6 +35,7 @@ import type {
   ReviewConflict,
   ReviewReceipt,
   ReviewStrategy,
+  Role,
   TicketChangesResponse,
   TraceResponse,
   WorkbenchView,
@@ -372,9 +383,9 @@ export class WorkbenchApiClient {
   async setRoleModel(
     repoKey: string,
     repository: string,
-    role: 'main' | 'worker' | 'design',
+    role: Role,
     model: string,
-  ): Promise<{ role: string; newSessionModel: string }> {
+  ): Promise<{ role: Role; newSessionModel: string }> {
     return this.post(`/api/v1/repos/${encodeURIComponent(repoKey)}/role-model`, {
       repository,
       role,
@@ -457,6 +468,59 @@ export class WorkbenchApiClient {
     )
   }
 
+  async getInitiativePlanPreview(
+    repoKey: string,
+    initiativeId: string,
+  ): Promise<InitiativePlanPreviewResponse> {
+    return this.get<InitiativePlanPreviewResponse>(
+      `/api/v1/repos/${encodeURIComponent(repoKey)}/initiatives/${encodeURIComponent(initiativeId)}/plan-preview`,
+    )
+  }
+
+  async waiveInitiative(
+    repoKey: string,
+    initiativeId: string,
+    payload: InitiativeWaivePayload,
+  ): Promise<InitiativeWaiveResponse> {
+    return this.post<InitiativeWaiveResponse>(
+      `/api/v1/repos/${encodeURIComponent(repoKey)}/initiatives/${encodeURIComponent(initiativeId)}/waive`,
+      payload as unknown as Record<string, unknown>,
+    )
+  }
+
+  async runInitiativeEval(
+    repoKey: string,
+    initiativeId: string,
+    payload: InitiativeEvalPayload,
+  ): Promise<InitiativeEvalResponse> {
+    return this.post<InitiativeEvalResponse>(
+      `/api/v1/repos/${encodeURIComponent(repoKey)}/initiatives/${encodeURIComponent(initiativeId)}/eval`,
+      payload as unknown as Record<string, unknown>,
+    )
+  }
+
+  async approveInitiativeGate(
+    repoKey: string,
+    initiativeId: string,
+    payload: InitiativeGateApprovePayload,
+  ): Promise<InitiativeGateApproveResponse> {
+    return this.post<InitiativeGateApproveResponse>(
+      `/api/v1/repos/${encodeURIComponent(repoKey)}/initiatives/${encodeURIComponent(initiativeId)}/gate-approve`,
+      payload as unknown as Record<string, unknown>,
+    )
+  }
+
+  async recoverDeliverable(
+    repoKey: string,
+    initiativeId: string,
+    payload: InitiativeDeliverableRecoverPayload,
+  ): Promise<InitiativeDeliverableRecoverResponse> {
+    return this.post<InitiativeDeliverableRecoverResponse>(
+      `/api/v1/repos/${encodeURIComponent(repoKey)}/initiatives/${encodeURIComponent(initiativeId)}/deliverable-recover`,
+      payload as unknown as Record<string, unknown>,
+    )
+  }
+
   async sendInitiativeMessage(
     repoKey: string,
     initiativeId: string,
@@ -486,12 +550,14 @@ export class WorkbenchApiClient {
       repository: string
       id: string
       approvalId: string
-      tasks: InitiativeSpawnTaskInput[]
+      deliverables?: InitiativeSpawnDeliverableInput[]
+      tasks?: InitiativeSpawnTaskInput[]
+      skipGates?: string[]
     },
   ): Promise<InitiativeSpawnResponse> {
     return this.post<InitiativeSpawnResponse>(
       `/api/v1/repos/${encodeURIComponent(repoKey)}/initiatives/${encodeURIComponent(initiativeId)}/spawn`,
-      payload,
+      payload as unknown as Record<string, unknown>,
     )
   }
 

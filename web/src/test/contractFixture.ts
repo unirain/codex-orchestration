@@ -1,19 +1,32 @@
 import { WorkbenchApiClient } from '../api/client.ts'
 import type { EventSourceFactory, EventSourceLike } from '../api/sse.ts'
-import type {
-  ActivityDetailEntry,
-  ActivitySummary,
-  ChatEvent,
-  ConfigWarning,
-  DebugTraceDetail,
-  GrantCheckResponse,
-  InitiativeDetailResponse,
-  InitiativeListItem,
-  InitiativeSpawnTaskInput,
-  RepoSummary,
-  TicketChangesResponse,
-  TraceResponse,
-  WorkbenchView,
+import {
+  ALL_ROLES,
+  PLAN_BUNDLE_DOC_PATH,
+  type ActivityDetailEntry,
+  type ActivitySummary,
+  type BaseDriftResult,
+  type ChatEvent,
+  type ConfigWarning,
+  type DebugTraceDetail,
+  type GrantCheckResponse,
+  type InitiativeDeliverable,
+  type InitiativeDetailResponse,
+  type InitiativeEvalRecord,
+  type InitiativeGate,
+  type InitiativeListItem,
+  type InitiativePlanPreviewResponse,
+  type InitiativeSpawnDeliverableInput,
+  type InitiativeSpawnTaskInput,
+  type InitiativeWaiver,
+  type PlanDeliverableNode,
+  type PlanGateNode,
+  type RepoSummary,
+  type Role,
+  type TicketChangesResponse,
+  type TraceResponse,
+  type WorkbenchView,
+  type WorktreePreflightResult,
 } from '../types.ts'
 
 export class MockEventSource implements EventSourceLike {
@@ -76,10 +89,14 @@ export interface ContractFixtureState {
   grantCheckDelayMs?: number
   reviewConflictTrees?: Record<string, string>
   initiatives?: Record<string, InitiativeDetailResponse[]>
+  planPreviews?: Record<string, InitiativePlanPreviewResponse>
   traces?: Record<string, TraceResponse>
   debugTraces?: Record<string, DebugTraceDetail[]>
   spawnDelayMs?: number
   spawnStaleError?: boolean
+  spawnBaseDriftConflict?: boolean
+  approveErrorByDoc?: Record<string, { status: number; code: string; error: string }>
+  evalResponses?: Record<string, { status: 'ready' | 'needs_human_decision' | 'max_rounds_reached' | 'infra_error' | 'not_ready'; eval: InitiativeEvalRecord }>
   expectedToken?: string
   csrfToken: string
 }
@@ -544,10 +561,98 @@ export function createPhaseBFixtureState(): ContractFixtureState {
         unapprovedDocs: ['__plan_bundle__'],
         approvals: [],
         proposedTickets: [
-          { tempId: 'task-1', title: 'Build schema', scope: 'Create nodes and edges', selected: true },
-          { tempId: 'task-2', title: 'Sync worker', scope: 'Periodic ingestion', selected: true },
-          { tempId: 'task-3', title: 'Optional backfill', scope: 'Run dry-run backfill', selected: false },
+          {
+            tempId: 'D-001',
+            deliverableId: 'D-001',
+            title: 'D-001: Build schema',
+            scope: 'Create nodes and edges',
+            tasks: ['TASK-001'],
+            dependsOn: [],
+            gateAfter: 'GATE-001',
+            expectedWriteSet: ['src/schema/**'],
+            protectedFiles: ['src/core/*'],
+            allowedTestPaths: ['tests/**'],
+            verifyCommands: ['npm test'],
+            selected: true,
+          },
+          {
+            tempId: 'D-002',
+            deliverableId: 'D-002',
+            title: 'D-002: Sync worker',
+            scope: 'Periodic ingestion',
+            tasks: ['TASK-002'],
+            dependsOn: ['D-001'],
+            gateAfter: null,
+            expectedWriteSet: ['src/sync/**'],
+            protectedFiles: ['src/core/*'],
+            allowedTestPaths: ['tests/**'],
+            verifyCommands: ['npm test'],
+            selected: true,
+          },
+          {
+            tempId: 'D-003',
+            deliverableId: 'D-003',
+            title: 'D-003: Optional backfill',
+            scope: 'Run dry-run backfill',
+            tasks: ['TASK-003'],
+            dependsOn: ['D-002'],
+            gateAfter: null,
+            expectedWriteSet: ['src/backfill/**'],
+            protectedFiles: ['src/core/*'],
+            allowedTestPaths: ['tests/**'],
+            verifyCommands: ['npm test'],
+            selected: false,
+          },
         ],
+        planGraph: {
+          ok: true,
+          issues: [],
+          bundleSha256: '5'.repeat(64),
+          deliverables: [
+            {
+              id: 'D-001',
+              summary: 'Build schema',
+              taskIds: ['TASK-001'],
+              dependsOn: [],
+              gateAfter: 'GATE-001',
+              expectedWriteSet: ['src/schema/**'],
+              protectedFiles: ['src/core/*'],
+              allowedTestPaths: ['tests/**'],
+              verifyCommands: ['npm test'],
+            },
+            {
+              id: 'D-002',
+              summary: 'Sync worker',
+              taskIds: ['TASK-002'],
+              dependsOn: ['D-001'],
+              gateAfter: null,
+              expectedWriteSet: ['src/sync/**'],
+              protectedFiles: ['src/core/*'],
+              allowedTestPaths: ['tests/**'],
+              verifyCommands: ['npm test'],
+            },
+            {
+              id: 'D-003',
+              summary: 'Optional backfill',
+              taskIds: ['TASK-003'],
+              dependsOn: ['D-002'],
+              gateAfter: null,
+              expectedWriteSet: ['src/backfill/**'],
+              protectedFiles: ['src/core/*'],
+              allowedTestPaths: ['tests/**'],
+              verifyCommands: ['npm test'],
+            },
+          ],
+          gates: [
+            {
+              id: 'GATE-001',
+              dependsOn: ['D-001'],
+              evidence: 'Schema tests passing',
+              unlocks: ['D-002'],
+            },
+          ],
+          tasks: [],
+        },
         tickets: [
           {
             ticketId: 'ticket-1',
@@ -619,6 +724,578 @@ export function createPhaseBFixtureState(): ContractFixtureState {
         },
       ],
     },
+  }
+
+  return base
+}
+
+export function createMvp1FixtureState(): ContractFixtureState {
+  const base = createPhaseBFixtureState()
+  const demoRepo = base.repos[0]
+  demoRepo.capabilities.mvp1 = true
+  demoRepo.pendingGateCount = 1
+  demoRepo.behindBaseCount = 1
+
+  const wb = base.workbenches.org__demo
+  wb.capabilities.mvp1 = true
+  wb.sdlcSource = {
+    source: 'vendor',
+    root: 'vendor/sdlc-tickets/skills',
+    revision: '32e5f1c3fc2c39baefa91518bd6742360e9a541c',
+    available: true,
+    error: null,
+  }
+  wb.pendingGateCount = 1
+  wb.behindBaseCount = 1
+  wb.slots = {
+    worker: { occupied: 2, limit: 4, standardLimit: 3 },
+    design: { active: 1, limit: 2 },
+    evaluator: { active: 0, limit: 2 },
+    researcher: { active: 0, limit: 2 },
+    verifier: { active: 0, limit: 1 },
+  }
+  wb.tokens = {
+    main: 1200,
+    design: 3100,
+    worker: 4800,
+    evaluator: 2450,
+    researcher: 620,
+    'verifier-test': 1500,
+    'verifier-check': 880,
+  }
+  wb.usageByRole = { ...wb.tokens }
+  wb.models = {
+    main: 'gpt-5.4',
+    design: 'deepseek-reasoner',
+    worker: 'gpt-5.4',
+    evaluator: 'gpt-5.4-mini',
+    researcher: 'deepseek-chat',
+    'verifier-test': 'gpt-5.4',
+    'verifier-check': 'gpt-5.4-mini',
+  }
+  wb.tickets[0].deliverableId = 'D-003'
+  wb.tickets[0].behindBase = true
+
+  // Add a Phase B-only (non-MVP1) repo to verify graceful degradation on !capabilities.mvp1
+  base.repos.push({
+    repoKey: 'org__phaseb',
+    repository: 'org/phaseb-only',
+    state: 'connected',
+    defaultSelected: false,
+    legacy: false,
+    capabilities: {
+      workbenchView: true,
+      activity: true,
+      changes: true,
+      review: true,
+      retry: true,
+      grantCheck: true,
+      initiatives: true,
+      mvp1: false,
+    },
+    instanceId: 'inst-phaseb-1',
+    remoteWrites: false,
+    githubAccount: null,
+    runningTickets: 0,
+    activeInitiatives: 0,
+    attentionCount: 0,
+    faultCount: 0,
+  })
+  base.workbenches.org__phaseb = {
+    version: 1,
+    legacy: false,
+    capabilities: {
+      workbenchView: true,
+      activity: true,
+      changes: true,
+      review: true,
+      retry: true,
+      grantCheck: true,
+      initiatives: true,
+      mvp1: false,
+    },
+    stream: 'stream-phaseb',
+    repo: 'org/phaseb-only',
+    instanceId: 'inst-phaseb-1',
+    remoteWrites: false,
+    githubAccount: null,
+    slots: { worker: { occupied: 0, limit: 4, standardLimit: 3 }, design: { active: 0, limit: 2 } },
+    tokens: { main: 100, worker: 200, design: 50 },
+    models: { main: 'gpt-5.4', worker: 'gpt-5.4', design: 'deepseek-reasoner' },
+    tickets: [],
+    activeInitiatives: [],
+    latestActivitySeq: 0,
+    latestChatSeq: 0,
+    faults: [],
+  }
+  base.chatEvents.org__phaseb = []
+  base.initiatives!.org__phaseb = []
+
+  const planDeliverables: PlanDeliverableNode[] = [
+    {
+      id: 'D-001',
+      summary: 'Schema & storage foundation',
+      taskIds: ['TASK-001', 'TASK-002'],
+      dependsOn: [],
+      gateAfter: 'GATE-001',
+      expectedWriteSet: ['src/schema/**', 'src/storage.ts'],
+      protectedFiles: ['src/core/*', 'src/host/delivery.ts'],
+      allowedTestPaths: ['tests/**'],
+      verifyCommands: ['npm test'],
+    },
+    {
+      id: 'D-002',
+      summary: 'Gateway API transport',
+      taskIds: ['TASK-003'],
+      dependsOn: ['GATE-001'],
+      gateAfter: null,
+      expectedWriteSet: ['src/web/gateway.ts', 'src/web/pool.ts'],
+      protectedFiles: ['src/core/*', 'web/src/*'],
+      allowedTestPaths: ['tests/web-*.test.ts'],
+      verifyCommands: ['npm test'],
+    },
+    {
+      id: 'D-003',
+      summary: 'Web SPA panel & modals',
+      taskIds: ['TASK-004'],
+      dependsOn: ['GATE-001'],
+      gateAfter: null,
+      expectedWriteSet: ['web/src/**'],
+      protectedFiles: ['src/*'],
+      allowedTestPaths: ['web/src/*.test.tsx'],
+      verifyCommands: ['npm --prefix web run test'],
+    },
+    {
+      id: 'D-004',
+      summary: 'End-to-end acceptance & evals',
+      taskIds: ['TASK-005'],
+      dependsOn: ['D-002', 'D-003'],
+      gateAfter: 'GATE-002',
+      expectedWriteSet: ['tests/mvp1-acceptance.test.ts', 'evals/**'],
+      protectedFiles: ['src/core/*'],
+      allowedTestPaths: ['tests/**'],
+      verifyCommands: ['npm test'],
+    },
+  ]
+
+  const planGates: PlanGateNode[] = [
+    {
+      id: 'GATE-001',
+      dependsOn: ['D-001'],
+      evidence: 'Schema migration + contract frozen',
+      unlocks: ['D-002', 'D-003'],
+    },
+    {
+      id: 'GATE-002',
+      dependsOn: ['D-004'],
+      evidence: 'Full acceptance & continuous evals green',
+      unlocks: [],
+      isTerminal: true,
+    },
+  ]
+
+  const init1 = base.initiatives!.org__demo[0]
+  init1.sdlcSource = wb.sdlcSource
+  init1.planGraph = {
+    ok: true,
+    issues: [],
+    planType: 'feature',
+    deliverableMapHeading: 'Task Map and Dependencies',
+    bundleSha256: '5'.repeat(64),
+    deliverables: planDeliverables,
+    gates: planGates,
+    tasks: [],
+  }
+  init1.proposedTickets = planDeliverables.map((d) => ({
+    tempId: d.id,
+    deliverableId: d.id,
+    title: `${d.id}: ${d.summary}`,
+    scope: d.summary,
+    tasks: d.taskIds,
+    dependsOn: d.dependsOn,
+    gateAfter: d.gateAfter,
+    expectedWriteSet: d.expectedWriteSet,
+    protectedFiles: d.protectedFiles,
+    allowedTestPaths: d.allowedTestPaths,
+    verifyCommands: d.verifyCommands,
+    selected: true,
+  }))
+
+  const planEvalRecord: InitiativeEvalRecord = {
+    id: 'eval-plan-1',
+    initiativeId: 'init-1',
+    docPath: PLAN_BUNDLE_DOC_PATH,
+    targetSha256: '5'.repeat(64),
+    verdict: 'READY',
+    score: 91,
+    dimensionScores: { completeness: 92, safety: 95, testability: 88 },
+    findings: [
+      {
+        severity: 'NIT',
+        dimension: 'testability',
+        summary: '建议在窄屏 390px 下核对顶栏标签溢出',
+        recommendation: '补充视觉闭环截图验收',
+      },
+    ],
+    needsHumanDecision: false,
+    blockerClass: 'none',
+    round: 1,
+    whatWasNotChecked: 'Runtime Docker daemon connectivity',
+    reportPath: '.codex/tickets/reviews/init-1-plan.md',
+    report: [
+      '# Cold Readiness Evaluation (Round 1)',
+      '',
+      'Verdict: **READY FOR HUMAN REVIEW** (`91 / 100`).',
+      '',
+      '<script>window.__evalXss=true</script>',
+      '',
+      '<img src="x" onerror="window.__evalXss=true" />',
+      '',
+      '[unsafe](javascript:alert(1))',
+      '',
+      'All Deliverable boundaries and protected surfaces verified.',
+    ].join('\n'),
+    threadId: 'cold-thread-eval-001',
+    model: 'gpt-5.4-mini',
+    idempotencyKey: 'eval-init-1-r1',
+    payloadHash: 'e'.repeat(64),
+    createdAt: 1797581950000,
+  }
+
+  init1.evals = [planEvalRecord]
+  init1.latestEvals = {
+    'intent.md': null,
+    'spec.md': null,
+    __plan_bundle__: planEvalRecord,
+  }
+  init1.waivers = [
+    {
+      id: 'W-stage-001',
+      initiativeId: 'init-1',
+      kind: 'stage',
+      target: 'intent',
+      targetSha256: null,
+      reason: '发起人确认复用既有意图基线',
+      waivedBy: 'me',
+      waiverHash: 'a1b2c3d4e5f60718',
+      idempotencyKey: 'waive-seed-1',
+      payloadHash: 'w'.repeat(64),
+      createdAt: 1797581150000,
+    },
+  ]
+
+  const deliverablesRuntime: InitiativeDeliverable[] = [
+    {
+      id: 'del-row-1',
+      initiativeId: 'init-1',
+      deliverableId: 'D-001',
+      revisionId: 'rev-1',
+      planBundleSha256: '5'.repeat(64),
+      summary: 'Schema & storage foundation',
+      tasks: ['TASK-001', 'TASK-002'],
+      dependsOn: [],
+      gateAfter: 'GATE-001',
+      expectedWriteSet: ['src/schema/**', 'src/storage.ts'],
+      protectedFiles: ['src/core/*', 'src/host/delivery.ts'],
+      allowedTestPaths: ['tests/**'],
+      verifyCommands: ['npm test'],
+      status: 'merged',
+      ticketId: 'ticket-d1',
+      behindBase: false,
+      humanNarrowing: null,
+      supersededByTicketId: null,
+      blockedReason: null,
+      createdAt: 1797581500000,
+      updatedAt: 1797581700000,
+    },
+    {
+      id: 'del-row-2',
+      initiativeId: 'init-1',
+      deliverableId: 'D-002',
+      revisionId: 'rev-1',
+      planBundleSha256: '5'.repeat(64),
+      summary: 'Gateway API transport',
+      tasks: ['TASK-003'],
+      dependsOn: ['GATE-001'],
+      gateAfter: null,
+      expectedWriteSet: ['src/web/gateway.ts', 'src/web/pool.ts'],
+      protectedFiles: ['src/core/*', 'web/src/*'],
+      allowedTestPaths: ['tests/web-*.test.ts'],
+      verifyCommands: ['npm test'],
+      status: 'waiting_gate',
+      ticketId: null,
+      behindBase: false,
+      humanNarrowing: null,
+      supersededByTicketId: null,
+      blockedReason: null,
+      createdAt: 1797581500000,
+      updatedAt: 1797581700000,
+    },
+    {
+      id: 'del-row-3',
+      initiativeId: 'init-1',
+      deliverableId: 'D-003',
+      revisionId: 'rev-1',
+      planBundleSha256: '5'.repeat(64),
+      summary: 'Web SPA panel & modals',
+      tasks: ['TASK-004'],
+      dependsOn: ['GATE-001'],
+      gateAfter: null,
+      expectedWriteSet: ['web/src/**'],
+      protectedFiles: ['src/*'],
+      allowedTestPaths: ['web/src/*.test.tsx'],
+      verifyCommands: ['npm --prefix web run test'],
+      status: 'spawned',
+      ticketId: 'ticket-1',
+      behindBase: true,
+      humanNarrowing: '保持纯平低密度视觉风格',
+      supersededByTicketId: null,
+      blockedReason: null,
+      createdAt: 1797581500000,
+      updatedAt: 1797581800000,
+    },
+    {
+      id: 'del-row-4',
+      initiativeId: 'init-1',
+      deliverableId: 'D-004',
+      revisionId: 'rev-1',
+      planBundleSha256: '5'.repeat(64),
+      summary: 'End-to-end acceptance & evals',
+      tasks: ['TASK-005'],
+      dependsOn: ['D-002', 'D-003'],
+      gateAfter: 'GATE-002',
+      expectedWriteSet: ['tests/mvp1-acceptance.test.ts', 'evals/**'],
+      protectedFiles: ['src/core/*'],
+      allowedTestPaths: ['tests/**'],
+      verifyCommands: ['npm test'],
+      status: 'blocked_upstream',
+      ticketId: null,
+      behindBase: false,
+      humanNarrowing: null,
+      supersededByTicketId: null,
+      blockedReason: 'Upstream D-002 closed without merge',
+      createdAt: 1797581500000,
+      updatedAt: 1797581850000,
+    },
+  ]
+
+  const gatesRuntime: InitiativeGate[] = [
+    {
+      id: 'gate-row-1',
+      initiativeId: 'init-1',
+      gateId: 'GATE-001',
+      revisionId: 'rev-1',
+      planBundleSha256: '5'.repeat(64),
+      dependsOn: ['D-001'],
+      evidence: 'Schema migration + contract frozen',
+      unlocks: ['D-002', 'D-003'],
+      status: 'pending',
+      approvedBy: null,
+      approvedAt: null,
+      approvalNote: null,
+      idempotencyKey: null,
+      payloadHash: null,
+      createdAt: 1797581500000,
+      updatedAt: 1797581500000,
+    },
+    {
+      id: 'gate-row-2',
+      initiativeId: 'init-1',
+      gateId: 'GATE-002',
+      revisionId: 'rev-1',
+      planBundleSha256: '5'.repeat(64),
+      dependsOn: ['D-004'],
+      evidence: 'Full acceptance & continuous evals green',
+      unlocks: [],
+      status: 'pending',
+      approvedBy: null,
+      approvedAt: null,
+      approvalNote: null,
+      idempotencyKey: null,
+      payloadHash: null,
+      createdAt: 1797581500000,
+      updatedAt: 1797581500000,
+    },
+  ]
+
+  init1.deliverables = deliverablesRuntime
+  init1.gates = gatesRuntime
+  init1.pendingGateCount = 2
+  init1.behindBaseCount = 1
+  init1.blockedDeliverableCount = 1
+  init1.reports = [
+    {
+      id: 'rep-d1',
+      initiativeId: 'init-1',
+      deliverableId: 'D-001',
+      ticketId: 'ticket-d1',
+      revisionId: 'rev-1',
+      summary: 'Completed schema migration v4 -> v5 with automatic 0600 backup.',
+      filesChanged: ['src/storage.ts'],
+      testsRun: [{ command: 'npm test', status: 'passed' }],
+      followups: [],
+      reportMarkdown: '### D-001 Report\n<script>window.__repXss=true</script>\nAll migration tests passed.',
+      createdAt: 1797581700000,
+    },
+  ]
+  init1.tickets[0].deliverableId = 'D-003'
+  init1.tickets[0].behindBase = true
+
+  base.planPreviews = {
+    'org__demo::init-1': {
+      ok: true,
+      repo: 'org/demo',
+      initiativeId: 'init-1',
+      slug: 'creator-kg',
+      planBundleSha256: '5'.repeat(64),
+      issues: [],
+      graph: {
+        planType: 'feature',
+        deliverableMapHeading: 'Task Map and Dependencies',
+        bundleSha256: '5'.repeat(64),
+        deliverables: planDeliverables,
+        gates: planGates,
+        tasks: [],
+      },
+      wave1DeliverableIds: ['D-001'],
+      preflight: {
+        worktree: {
+          isGitRepo: true,
+          clean: true,
+          code: 'OK',
+          dirtyFiles: [],
+          ignoredInitiativeFiles: ['docs/initiatives/other-topic/spec.md'],
+          unpushedCommits: 0,
+          upstreamRef: 'origin/master',
+          message: null,
+        } satisfies WorktreePreflightResult,
+        plannedBaseCommit: 'de5fb38000000000000000000000000000000000',
+        baseDriftByDeliverable: {
+          'D-001': {
+            state: 'no_drift',
+            plannedBaseCommit: 'de5fb38000000000000000000000000000000000',
+            actualBaseCommit: 'de5fb38000000000000000000000000000000000',
+            baseBranch: 'master',
+            changedFiles: [],
+            conflictingFiles: [],
+            summary: null,
+          } satisfies BaseDriftResult,
+        },
+      },
+      chainValid: true,
+      staleDocs: [],
+      unapprovedDocs: [],
+      latestPlanEval: planEvalRecord,
+      waivers: init1.waivers,
+      evalsCount: 1,
+    },
+  }
+
+  base.traces!['org__demo::ticket:ticket-1'] = {
+    tickets: [
+      {
+        id: 'ticket-1',
+        initiative: {
+          initiativeId: 'init-1',
+          slug: 'creator-kg',
+          title: '达人知识图谱',
+          stage: 'awaiting_approval',
+          approvalId: 'appr-init-1',
+          docPath: '__plan_bundle__',
+          docSha256: '5'.repeat(64),
+        },
+        deliverable: {
+          deliverableId: 'D-003',
+          revisionId: 'rev-1',
+          status: 'spawned',
+          behindBase: true,
+          blockedReason: null,
+        },
+      },
+    ],
+  }
+  base.traces!['org__demo::init:init-1'] = {
+    sdlcSource: wb.sdlcSource,
+    models: wb.models,
+    usageByRole: wb.usageByRole,
+    initiative: init1.initiative,
+    waivers: init1.waivers,
+    evals: init1.evals,
+    deliverables: init1.deliverables,
+    gates: init1.gates,
+    reports: init1.reports,
+    pendingGateCount: 2,
+    behindBaseCount: 1,
+  }
+
+  base.debugTraces = {
+    org__demo: [
+      {
+        repo: 'org/demo',
+        summary: {
+          id: 'trace-eval-1',
+          source: 'initiative_followup',
+          question: '对达人知识图谱规划包执行冷上下文评估',
+          createdAt: 1797581940000,
+          status: 'completed',
+          durationMs: 3200,
+          routeKind: 'design',
+          routeReason: '冷评测规划包',
+          initiative: { id: 'init-1', title: '达人知识图谱', slug: 'creator-kg', stage: 'awaiting_approval' },
+          ticketIds: ['ticket-1'],
+          components: ['Design', 'Evaluator'],
+          models: [
+            { component: 'Design', role: 'design', provider: 'deepseek', model: 'deepseek-reasoner' },
+            { component: 'Evaluator', role: 'evaluator', provider: 'openai', model: 'gpt-5.4-mini' },
+          ],
+          toolCounts: { initiative_eval_structure: 1, initiative_submit_eval: 1 },
+          totalToolCalls: 2,
+          totalTokens: 2450,
+          usage: {
+            totalTokens: 2450,
+            inputTokens: 1800,
+            cachedInputTokens: 600,
+            cacheWriteInputTokens: 0,
+            outputTokens: 650,
+            reasoningOutputTokens: 200,
+            cacheHitRate: 0.33,
+          },
+          errorCount: 0,
+          hasRecordedSpans: true,
+        },
+        decision: null,
+        turns: [
+          {
+            id: 'turn-eval-1',
+            seq: 1,
+            component: 'Evaluator',
+            role: 'evaluator',
+            owner: 'initiative:init-1',
+            name: 'readiness-eval',
+            provider: 'openai',
+            model: 'gpt-5.4-mini',
+            requestedModel: 'gpt-5.4-mini',
+            status: 'completed',
+            startedAt: 1797581940000,
+            endedAt: 1797581943200,
+            durationMs: 3200,
+            tokens: 2450,
+            usage: null,
+            assignmentId: null,
+            initiativeId: 'init-1',
+            ticketId: null,
+            request: { docPath: '__plan_bundle__' },
+            requestTruncated: false,
+            error: null,
+            inferred: false,
+            tools: [],
+          },
+        ],
+        outputs: [],
+        tests: [],
+        faults: [],
+      },
+    ],
   }
 
   return base
@@ -1014,12 +1691,45 @@ export function createContractHarness(state: ContractFixtureState = createDefaul
       })
     }
 
+    if (method === 'POST' && subPath === 'role-model') {
+      const role = String(parsedBody?.role ?? '') as Role
+      const model = String(parsedBody?.model ?? '')
+      if (!ALL_ROLES.includes(role)) {
+        return jsonResponse(400, { code: 'BAD_REQUEST', error: `Unknown role: ${role}` })
+      }
+      if (repo.legacy && role !== 'main' && role !== 'worker') {
+        return jsonResponse(422, { code: 'LEGACY_HOST', error: 'Legacy host does not support role' })
+      }
+      if (!repo.capabilities.mvp1 && !['main', 'worker', 'design'].includes(role)) {
+        return jsonResponse(422, {
+          code: 'LEGACY_HOST',
+          error: 'Connected host does not support MVP-1 SDLC orchestration commands',
+        })
+      }
+      const wb = state.workbenches[repoKey]
+      if (wb) {
+        wb.models = {
+          main: wb.models?.main ?? null,
+          worker: wb.models?.worker ?? null,
+          design: wb.models?.design ?? null,
+          ...wb.models,
+          [role]: model || null,
+        }
+      }
+      return jsonResponse(200, { role, newSessionModel: model || 'default' })
+    }
+
     if (method === 'GET' && subPath === 'traces') {
       if (repo.legacy) {
         return jsonResponse(422, { code: 'LEGACY_HOST', error: 'Legacy host' })
       }
       const list = (state.debugTraces?.[repoKey] ?? []).map((d) => d.summary)
-      return jsonResponse(200, { repo: repo.repository, provider: 'deepseek', traces: list })
+      return jsonResponse(200, {
+        repo: repo.repository,
+        provider: 'deepseek',
+        usageByRole: state.workbenches[repoKey]?.usageByRole,
+        traces: list,
+      })
     }
 
     const debugTraceShowMatch = /^traces\/([^/]+)$/.exec(subPath)
@@ -1162,6 +1872,305 @@ export function createContractHarness(state: ContractFixtureState = createDefaul
       })
     }
 
+    const initPlanPreviewMatch = /^initiatives\/([^/]+)\/plan-preview$/.exec(subPath)
+    if (method === 'GET' && initPlanPreviewMatch) {
+      if (repo.legacy || !repo.capabilities.mvp1) {
+        return jsonResponse(422, {
+          code: 'LEGACY_HOST',
+          error: 'Connected host does not support MVP-1 SDLC orchestration commands',
+        })
+      }
+      const idOrSlug = decodeURIComponent(initPlanPreviewMatch[1])
+      const detail = (state.initiatives?.[repoKey] ?? []).find(
+        (d) => d.initiative.id === idOrSlug || d.initiative.slug === idOrSlug,
+      )
+      if (!detail) return jsonResponse(404, { code: 'INITIATIVE_NOT_FOUND', error: 'Unknown initiative' })
+      const explicit =
+        state.planPreviews?.[`${repoKey}::${detail.initiative.id}`] ??
+        state.planPreviews?.[`${repoKey}::${detail.initiative.slug}`]
+      if (explicit) return jsonResponse(200, explicit)
+      syncInitiativeChain(detail)
+      return jsonResponse(200, {
+        ok: Boolean(detail.planGraph?.ok ?? true),
+        repo: repo.repository,
+        initiativeId: detail.initiative.id,
+        slug: detail.initiative.slug,
+        planBundleSha256: detail.planBundleSha256 ?? null,
+        issues: detail.planGraph?.issues ?? [],
+        graph: detail.planGraph?.ok
+          ? {
+              planType: detail.planGraph.planType ?? 'feature',
+              deliverableMapHeading: detail.planGraph.deliverableMapHeading ?? 'Task Map and Dependencies',
+              bundleSha256: detail.planGraph.bundleSha256 ?? detail.planBundleSha256 ?? '',
+              deliverables: detail.planGraph.deliverables,
+              gates: detail.planGraph.gates,
+              tasks: detail.planGraph.tasks,
+            }
+          : null,
+        wave1DeliverableIds: (detail.planGraph?.deliverables ?? [])
+          .filter((d) => d.dependsOn.length === 0)
+          .map((d) => d.id),
+        preflight: {
+          worktree: {
+            isGitRepo: true,
+            clean: true,
+            code: 'OK',
+            dirtyFiles: [],
+            ignoredInitiativeFiles: [],
+            unpushedCommits: 0,
+            upstreamRef: 'origin/master',
+            message: null,
+          },
+          plannedBaseCommit: null,
+          baseDriftByDeliverable: {},
+        },
+        chainValid: Boolean(detail.chainValid),
+        staleDocs: detail.staleDocs ?? [],
+        unapprovedDocs: detail.unapprovedDocs ?? [],
+        latestPlanEval: detail.latestEvals?.[PLAN_BUNDLE_DOC_PATH] ?? null,
+        waivers: detail.waivers ?? [],
+        evalsCount: detail.evals?.length ?? 0,
+      })
+    }
+
+    const initWaiveMatch = /^initiatives\/([^/]+)\/waive$/.exec(subPath)
+    if (method === 'POST' && initWaiveMatch) {
+      if (repo.legacy || !repo.capabilities.mvp1) {
+        return jsonResponse(422, {
+          code: 'LEGACY_HOST',
+          error: 'Connected host does not support MVP-1 SDLC orchestration commands',
+        })
+      }
+      const idOrSlug = decodeURIComponent(initWaiveMatch[1])
+      const detail = (state.initiatives?.[repoKey] ?? []).find(
+        (d) => d.initiative.id === idOrSlug || d.initiative.slug === idOrSlug,
+      )
+      if (!detail) return jsonResponse(404, { code: 'INITIATIVE_NOT_FOUND', error: 'Unknown initiative' })
+      const reason = String(parsedBody?.reason ?? '').trim()
+      if (!reason) return jsonResponse(400, { code: 'BAD_REQUEST', error: 'Reason required' })
+      const kind = String(parsedBody?.kind ?? '') as InitiativeWaiver['kind']
+      const target = String(parsedBody?.target ?? '')
+      const waiver: InitiativeWaiver = {
+        id: String(parsedBody?.waiverId ?? `W-${Date.now().toString(36)}`),
+        initiativeId: detail.initiative.id,
+        kind,
+        target,
+        targetSha256: typeof parsedBody?.targetSha256 === 'string' ? parsedBody.targetSha256 : null,
+        reason,
+        waivedBy: String(parsedBody?.waivedBy ?? 'me'),
+        waiverHash: '9f8e7d6c5b4a3210',
+        idempotencyKey: String(parsedBody?.id ?? ''),
+        payloadHash: 'w'.repeat(64),
+        createdAt: Date.now(),
+      }
+      detail.waivers = [...(detail.waivers ?? []), waiver]
+      const header =
+        kind === 'stage' && target === 'intent'
+          ? `Intent: Waived by human (${waiver.id}, sha256: ${waiver.waiverHash.slice(0, 8)})`
+          : kind === 'stage' && target === 'spec'
+            ? {
+                specification: `Specification: Waived by human (${waiver.id})`,
+                specificationVersion: `Specification version: waived-${waiver.waiverHash.slice(0, 8)}`,
+                lines: `Specification: Waived by human (${waiver.id})\nSpecification version: waived-${waiver.waiverHash.slice(0, 8)}`,
+              }
+            : null
+      return jsonResponse(200, {
+        ok: true,
+        id: parsedBody?.id,
+        initiativeId: detail.initiative.id,
+        slug: detail.initiative.slug,
+        waiver,
+        header,
+      })
+    }
+
+    const initEvalMatch = /^initiatives\/([^/]+)\/eval$/.exec(subPath)
+    if (method === 'POST' && initEvalMatch) {
+      if (repo.legacy || !repo.capabilities.mvp1) {
+        return jsonResponse(422, {
+          code: 'LEGACY_HOST',
+          error: 'Connected host does not support MVP-1 SDLC orchestration commands',
+        })
+      }
+      const idOrSlug = decodeURIComponent(initEvalMatch[1])
+      const detail = (state.initiatives?.[repoKey] ?? []).find(
+        (d) => d.initiative.id === idOrSlug || d.initiative.slug === idOrSlug,
+      )
+      if (!detail) return jsonResponse(404, { code: 'INITIATIVE_NOT_FOUND', error: 'Unknown initiative' })
+      const docPath = String(parsedBody?.docPath ?? PLAN_BUNDLE_DOC_PATH) as
+        | 'intent.md'
+        | 'spec.md'
+        | '__plan_bundle__'
+      const custom = state.evalResponses?.[`${repoKey}::${detail.initiative.id}::${docPath}`]
+      const targetSha256 =
+        docPath === PLAN_BUNDLE_DOC_PATH
+          ? (detail.planBundleSha256 ?? '5'.repeat(64))
+          : (detail.docs.find((d) => d.filename === docPath)?.sha256 ?? '1'.repeat(64))
+      const evalRecord: InitiativeEvalRecord = custom?.eval ?? {
+        id: `eval-${docPath}-${Date.now()}`,
+        initiativeId: detail.initiative.id,
+        docPath,
+        targetSha256,
+        verdict: 'READY',
+        score: 88,
+        dimensionScores: { clarity: 90, grounding: 86 },
+        findings: [],
+        needsHumanDecision: false,
+        blockerClass: 'none',
+        round: 1,
+        whatWasNotChecked: 'External production endpoints',
+        reportPath: `.codex/tickets/reviews/${detail.initiative.slug}-${docPath}.md`,
+        report: `# Cold Eval (${docPath})\nReady for review.\n<script>window.__evalXss=true</script>`,
+        threadId: 'cold-eval-new-thread',
+        model: 'gpt-5.4-mini',
+        idempotencyKey: String(parsedBody?.id ?? ''),
+        payloadHash: 'e'.repeat(64),
+        createdAt: Date.now(),
+      }
+      detail.evals = [evalRecord, ...(detail.evals ?? [])]
+      detail.latestEvals = {
+        'intent.md': detail.latestEvals?.['intent.md'] ?? null,
+        'spec.md': detail.latestEvals?.['spec.md'] ?? null,
+        __plan_bundle__: detail.latestEvals?.[PLAN_BUNDLE_DOC_PATH] ?? null,
+        [docPath]: evalRecord,
+      }
+      return jsonResponse(200, {
+        ok: evalRecord.verdict !== 'infra_error',
+        id: parsedBody?.id,
+        initiativeId: detail.initiative.id,
+        slug: detail.initiative.slug,
+        docPath,
+        targetSha256,
+        status: custom?.status ?? (evalRecord.verdict === 'READY' ? 'ready' : 'not_ready'),
+        eval: evalRecord,
+        rounds: [evalRecord],
+        autoRevised: false,
+        roundsUsed: evalRecord.verdict === 'infra_error' ? 0 : evalRecord.round,
+        maxRounds: 2,
+      })
+    }
+
+    const initGateApproveMatch = /^initiatives\/([^/]+)\/gate-approve$/.exec(subPath)
+    if (method === 'POST' && initGateApproveMatch) {
+      if (repo.legacy || !repo.capabilities.mvp1) {
+        return jsonResponse(422, {
+          code: 'LEGACY_HOST',
+          error: 'Connected host does not support MVP-1 SDLC orchestration commands',
+        })
+      }
+      const idOrSlug = decodeURIComponent(initGateApproveMatch[1])
+      const detail = (state.initiatives?.[repoKey] ?? []).find(
+        (d) => d.initiative.id === idOrSlug || d.initiative.slug === idOrSlug,
+      )
+      if (!detail) return jsonResponse(404, { code: 'INITIATIVE_NOT_FOUND', error: 'Unknown initiative' })
+      const gateId = String(parsedBody?.gateId ?? '')
+      const gate = (detail.gates ?? []).find((g) => g.gateId === gateId)
+      if (!gate) return jsonResponse(404, { code: 'GATE_NOT_FOUND', error: `Unknown gate: ${gateId}` })
+      if (parsedBody?.planBundleSha256 && parsedBody.planBundleSha256 !== gate.planBundleSha256) {
+        return jsonResponse(409, { code: 'STALE_GATE_PLAN_BUNDLE', error: 'Stale planBundleSha256' })
+      }
+      const unmet = gate.dependsOn.filter(
+        (dep) => (detail.deliverables ?? []).find((d) => d.deliverableId === dep)?.status !== 'merged',
+      )
+      if (unmet.length > 0) {
+        return jsonResponse(409, {
+          code: 'GATE_DEPENDENCIES_UNMET',
+          error: `Unmet deliverables: ${unmet.join(', ')}`,
+        })
+      }
+      gate.status = 'approved'
+      gate.approvedBy = String(parsedBody?.approver ?? 'me')
+      gate.approvedAt = Date.now()
+      gate.approvalNote = typeof parsedBody?.note === 'string' ? parsedBody.note : null
+      const unlocked: Array<{ deliverableId: string; ticketId: string }> = []
+      for (const did of gate.unlocks) {
+        const del = (detail.deliverables ?? []).find((d) => d.deliverableId === did)
+        if (del && (del.status === 'waiting_gate' || del.status === 'pending')) {
+          del.status = 'spawned'
+          del.ticketId = `ticket-unlock-${did.toLowerCase()}`
+          unlocked.push({ deliverableId: did, ticketId: del.ticketId })
+        }
+      }
+      const allDone =
+        (detail.deliverables ?? []).every((d) => d.status === 'merged') &&
+        (detail.gates ?? []).every((g) => g.status === 'approved')
+      if (allDone) detail.initiative.stage = 'completed'
+      detail.pendingGateCount = (detail.gates ?? []).filter((g) => g.status === 'pending').length
+      return jsonResponse(200, {
+        ok: true,
+        id: parsedBody?.id,
+        initiativeId: detail.initiative.id,
+        slug: detail.initiative.slug,
+        stage: detail.initiative.stage,
+        gate,
+        unlockedDeliverables: unlocked,
+        blockedDeliverables: [],
+        completed: allDone,
+      })
+    }
+
+    const initRecoverMatch = /^initiatives\/([^/]+)\/deliverable-recover$/.exec(subPath)
+    if (method === 'POST' && initRecoverMatch) {
+      if (repo.legacy || !repo.capabilities.mvp1) {
+        return jsonResponse(422, {
+          code: 'LEGACY_HOST',
+          error: 'Connected host does not support MVP-1 SDLC orchestration commands',
+        })
+      }
+      const idOrSlug = decodeURIComponent(initRecoverMatch[1])
+      const detail = (state.initiatives?.[repoKey] ?? []).find(
+        (d) => d.initiative.id === idOrSlug || d.initiative.slug === idOrSlug,
+      )
+      if (!detail) return jsonResponse(404, { code: 'INITIATIVE_NOT_FOUND', error: 'Unknown initiative' })
+      const did = String(parsedBody?.deliverableId ?? '')
+      const action = String(parsedBody?.action ?? '')
+      const reason = typeof parsedBody?.reason === 'string' ? parsedBody.reason.trim() : ''
+      if ((action === 'waive_dependency' || action === 'waive_base_drift') && !reason) {
+        return jsonResponse(400, { code: 'INVALID_RECOVERY_ACTION', error: 'Reason required' })
+      }
+      let del = (detail.deliverables ?? []).find((d) => d.deliverableId === did)
+      if (!del) {
+        del = {
+          id: `del-${did}`,
+          initiativeId: detail.initiative.id,
+          deliverableId: did,
+          revisionId: 'rev-1',
+          planBundleSha256: detail.planBundleSha256 ?? '',
+          summary: did,
+          tasks: [],
+          dependsOn: [],
+          gateAfter: null,
+          expectedWriteSet: [],
+          protectedFiles: [],
+          allowedTestPaths: [],
+          verifyCommands: [],
+          status: 'spawned',
+          ticketId: `ticket-rec-${did}`,
+          behindBase: false,
+          humanNarrowing: null,
+          supersededByTicketId: null,
+          blockedReason: null,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        }
+      } else {
+        del.status = action === 'reopen_design' ? 'pending' : 'spawned'
+        del.blockedReason = null
+        if (action !== 'reopen_design') del.ticketId = del.ticketId ?? `ticket-rec-${did.toLowerCase()}`
+      }
+      detail.blockedDeliverableCount = (detail.deliverables ?? []).filter(
+        (d) => d.status === 'blocked_upstream' || d.status === 'blocked_base_drift',
+      ).length
+      return jsonResponse(200, {
+        ok: true,
+        id: parsedBody?.id,
+        initiativeId: detail.initiative.id,
+        action,
+        deliverable: del,
+        note: `Recovered ${did} via ${action}`,
+      })
+    }
+
     const initApproveMatch = /^initiatives\/([^/]+)\/approve$/.exec(subPath)
     if (method === 'POST' && initApproveMatch) {
       const idOrSlug = decodeURIComponent(initApproveMatch[1])
@@ -1173,6 +2182,10 @@ export function createContractHarness(state: ContractFixtureState = createDefaul
         return jsonResponse(409, { code: 'INITIATIVE_ARCHIVED', error: 'Initiative archived' })
       }
       const docPath = String(parsedBody?.docPath ?? '')
+      const forcedErr = state.approveErrorByDoc?.[`${repoKey}::${detail.initiative.id}::${docPath}`]
+      if (forcedErr) {
+        return jsonResponse(forcedErr.status, { code: forcedErr.code, error: forcedErr.error })
+      }
       if (docPath === 'plan.md' || docPath.startsWith('plans/')) {
         return jsonResponse(400, {
           code: 'INVALID_PLAN_APPROVAL_TARGET',
@@ -1279,6 +2292,118 @@ export function createContractHarness(state: ContractFixtureState = createDefaul
         return jsonResponse(409, {
           code: detail.staleDocs?.length ? 'APPROVAL_STALE' : 'APPROVAL_REQUIRED',
           error: `Approval chain invalid (${[...(detail.staleDocs ?? []), ...(detail.unapprovedDocs ?? [])].join(', ')})`,
+        })
+      }
+      if (state.spawnBaseDriftConflict) {
+        return jsonResponse(409, {
+          code: 'BASE_DRIFT_CONFLICT',
+          error: 'Remote baseCommit touched expectedWriteSet (src/schema/index.ts)',
+        })
+      }
+      if (Array.isArray(parsedBody?.skipGates) && parsedBody.skipGates.length > 0) {
+        return jsonResponse(400, {
+          code: 'GATE_SKIP_FORBIDDEN',
+          error: 'Skipping GATE checkpoints in spawn modal is prohibited',
+        })
+      }
+      const rawDeliverables = Array.isArray(parsedBody?.deliverables)
+        ? (parsedBody.deliverables as InitiativeSpawnDeliverableInput[])
+        : null
+      if (rawDeliverables) {
+        const planDelivs = detail.planGraph?.deliverables ?? []
+        const byId = new Map(planDelivs.map((d) => [d.id, d]))
+        const selectedIds = new Set<string>()
+        for (const item of rawDeliverables) {
+          const node = byId.get(item.deliverableId)
+          if (item.skipGate) {
+            return jsonResponse(400, { code: 'GATE_SKIP_FORBIDDEN', error: 'Cannot skip gate' })
+          }
+          if (node && item.expectedWriteSet) {
+            if (item.expectedWriteSet.some((p) => !node.expectedWriteSet.includes(p))) {
+              return jsonResponse(400, {
+                code: 'WRITE_SET_ESCALATION_FORBIDDEN',
+                error: 'Cannot expand expectedWriteSet',
+              })
+            }
+          }
+          if (node && item.protectedFiles) {
+            if (node.protectedFiles.some((p) => !item.protectedFiles!.includes(p))) {
+              return jsonResponse(400, {
+                code: 'PROTECTED_FILES_REMOVAL_FORBIDDEN',
+                error: 'Cannot remove protectedFiles',
+              })
+            }
+          }
+          if (item.selected !== false) selectedIds.add(item.deliverableId)
+        }
+        for (const did of selectedIds) {
+          const node = byId.get(did)
+          for (const dep of node?.dependsOn ?? []) {
+            if (byId.has(dep) && !selectedIds.has(dep)) {
+              return jsonResponse(400, {
+                code: 'DEPENDENCY_CLOSURE_VIOLATION',
+                error: `Cannot select ${did} without upstream ${dep}`,
+              })
+            }
+          }
+        }
+        const selected = rawDeliverables.filter((d) => d.selected !== false)
+        const skipped = rawDeliverables.filter((d) => d.selected === false).map((d) => d.deliverableId)
+        detail.initiative.stage = 'executing'
+        const spawned = selected.map((d, i) => {
+          const tid = `ticket-spawn-${i + 1}`
+          const title = d.title ?? d.deliverableId
+          const scope = d.humanNarrowing ?? d.scope ?? d.deliverableId
+          detail.tickets.push({
+            ticketId: tid,
+            taskTitle: title,
+            approvalId: String(parsedBody?.approvalId ?? ''),
+            createdAt: Date.now(),
+            title,
+            status: 'queued',
+            stage: { stage: 'working', action: 'queued' },
+            mandate: { strength: 'explicit', scope },
+            deliverableId: d.deliverableId,
+            behindBase: false,
+          })
+          state.workbenches[repoKey]?.tickets.push({
+            id: tid,
+            title,
+            status: 'queued',
+            stage: { stage: 'working', action: 'queued' },
+            mandate: { strength: 'explicit', scope },
+            initiativeId: detail.initiative.id,
+            initiativeSlug: detail.initiative.slug,
+            approvalId: String(parsedBody?.approvalId ?? ''),
+            deliverableId: d.deliverableId,
+            behindBase: false,
+          })
+          return {
+            ticketId: tid,
+            triggerId: `spawn-trig-${i}`,
+            deliverableId: d.deliverableId,
+            title,
+            scope,
+            mandate: { strength: 'explicit', scope, policyVersion: 'terminal-1' },
+          }
+        })
+        return jsonResponse(200, {
+          ok: true,
+          id: parsedBody?.id,
+          initiativeId: detail.initiative.id,
+          slug: detail.initiative.slug,
+          approvalId: parsedBody?.approvalId,
+          docPath: PLAN_BUNDLE_DOC_PATH,
+          docSha256: detail.planBundleSha256 ?? '',
+          planBundleSha256: detail.planBundleSha256 ?? '',
+          handoffRevision: 'rev-1',
+          handoffManifestSha256: 'm'.repeat(64),
+          stage: 'executing',
+          tickets: spawned,
+          deliverables: detail.deliverables ?? [],
+          gates: detail.gates ?? [],
+          skippedDeliverables: skipped,
+          baseDriftSummary: null,
         })
       }
       const tasks = (parsedBody?.tasks ?? []) as InitiativeSpawnTaskInput[]

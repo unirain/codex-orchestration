@@ -200,10 +200,13 @@ describe('Local Web Workbench Phase B SPA (TASK-011)', () => {
       expect(approveCall?.body?.sha256).toBe('5'.repeat(64))
     })
 
-    // Spawn modal pops up automatically after approving plan bundle
+    // Spawn modal pops up automatically after approving plan bundle (Deliverable / GATE narrowing mode)
     await screen.findByTestId('spawn-modal')
-    expect(screen.getByTestId('spawn-title-0')).toHaveValue('Build schema')
-    expect(screen.getByTestId('spawn-title-1')).toHaveValue('Sync worker')
+    expect(screen.getByTestId('spawn-title-0')).toHaveValue('D-001: Build schema')
+    expect(screen.getByTestId('spawn-title-1')).toHaveValue('D-002: Sync worker')
+    expect(screen.getByTestId('spawn-writeset-D-001')).toHaveTextContent('src/schema/**')
+    expect(screen.getByTestId('spawn-protected-D-001')).toHaveTextContent('src/core/*')
+    expect(screen.getByTestId('spawn-gates-readonly')).toHaveTextContent('GATE-001')
 
     // Cancel must not call /spawn
     fireEvent.click(screen.getByTestId('spawn-cancel-btn'))
@@ -213,10 +216,12 @@ describe('Local Web Workbench Phase B SPA (TASK-011)', () => {
     fireEvent.click(await screen.findByTestId('open-spawn-btn'))
     await screen.findByTestId('spawn-modal')
 
-    // Uncheck task 2 (Sync worker) and edit task 1 scope
-    fireEvent.click(screen.getByTestId('spawn-check-1'))
-    fireEvent.change(screen.getByTestId('spawn-scope-0'), {
-      target: { value: 'Custom schema mandate scope' },
+    // Uncheck D-002 -> cascades and disables downstream D-003 automatically; enter humanNarrowing on D-001
+    fireEvent.click(screen.getByTestId('spawn-check-D-002'))
+    expect(screen.getByTestId('spawn-check-D-003')).not.toBeChecked()
+    expect(screen.getByTestId('spawn-check-D-003')).toBeDisabled()
+    fireEvent.change(screen.getByTestId('spawn-narrowing-D-001'), {
+      target: { value: 'Custom schema mandate narrowing' },
     })
 
     const confirmBtn = screen.getByTestId('spawn-confirm-btn')
@@ -232,10 +237,26 @@ describe('Local Web Workbench Phase B SPA (TASK-011)', () => {
       expect(spawnCall?.headers?.['X-CSRF-Token']).toBe(harness.state.csrfToken)
       expect(spawnCall?.body?.repository).toBe('org/demo')
       expect(typeof spawnCall?.body?.id).toBe('string')
-      expect(spawnCall?.body?.tasks).toEqual([
-        { title: 'Build schema', scope: 'Custom schema mandate scope', selected: true },
-        { title: 'Sync worker', scope: 'Periodic ingestion', selected: false },
-        { title: 'Optional backfill', scope: 'Run dry-run backfill', selected: false },
+      expect(spawnCall?.body?.deliverables).toEqual([
+        {
+          deliverableId: 'D-001',
+          selected: true,
+          title: 'D-001: Build schema',
+          scope: 'Build schema',
+          humanNarrowing: 'Custom schema mandate narrowing',
+        },
+        {
+          deliverableId: 'D-002',
+          selected: false,
+          title: 'D-002: Sync worker',
+          scope: 'Sync worker',
+        },
+        {
+          deliverableId: 'D-003',
+          selected: false,
+          title: 'D-003: Optional backfill',
+          scope: 'Optional backfill',
+        },
       ])
     })
 
