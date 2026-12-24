@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20261223T085233Z-d2a1c2",
+  "ticket": "design-to-impl-pipeline",
+  "type": "phase",
+  "at": "2026-12-23T08:52:33Z",
+  "seq": 1798015953500805000,
+  "branch": "master",
+  "data": {
+    "phase": "Intent",
+    "reason": "created"
+  }
+}

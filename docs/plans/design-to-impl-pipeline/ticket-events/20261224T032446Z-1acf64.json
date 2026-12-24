@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "20261224T032446Z-1acf64",
+  "ticket": "design-to-impl-pipeline",
+  "type": "decision",
+  "at": "2026-12-24T03:24:46Z",
+  "seq": 1798082686678480000,
+  "branch": "master",
+  "data": {
+    "text": "User invoked /goal (2026-12-24) to implement the full approved plan autonomously. Execution model: stacked phase branches work/design-to-impl-mvp0 -> mvp1 (based on mvp0) -> mvp2 (based on mvp1) in .worktrees/; agent never merges into master; GATE-001..GATE-005 human sign-offs and master merges are batched for the sponsor at the end with per-milestone verification evidence; parallel groups may run sequentially. run_evals.py invoked via main-worktree path (approval condition 2, option B)."
+  }
+}

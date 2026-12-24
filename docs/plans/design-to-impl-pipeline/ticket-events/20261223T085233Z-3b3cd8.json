@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "id": "20261223T085233Z-3b3cd8",
+  "ticket": "design-to-impl-pipeline",
+  "type": "created",
+  "at": "2026-12-23T08:52:33Z",
+  "seq": 1798015953500237000,
+  "branch": "master",
+  "data": {
+    "kind": "feature",
+    "title": "Design-to-Impl SDLC Pipeline (MVP-0/1/2)",
+    "parent": null,
+    "goal": "Upgrade the Design-to-Impl pipeline across three tiers: fix Design FS/stage bugs and mount immutable /handoff/:ro snapshots (MVP-0), integrate upstream unirain/sdlc-tickets with structured Deliverable Ticket and human GATE orchestration (MVP-1), and add Design Revision reflow, independent Verifier, Repo Researcher, and optional remote integration branch (MVP-2)."
+  }
+}

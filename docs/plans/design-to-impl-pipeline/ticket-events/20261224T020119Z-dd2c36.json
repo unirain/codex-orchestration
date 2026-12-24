@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "id": "20261224T020119Z-dd2c36",
+  "ticket": "design-to-impl-pipeline",
+  "type": "mandate",
+  "at": "2026-12-24T02:01:19Z",
+  "seq": 1798077679987414000,
+  "branch": "master",
+  "data": {
+    "docs": [
+      {
+        "path": "docs/plans/design-to-impl-pipeline/intent.md",
+        "sha256": "8fb9bb19490054e29cb5b48313b282aaa9aea467a517a38a3501f6184389624d",
+        "status": "APPROVED — READY FOR SPEC"
+      },
+      {
+        "path": "docs/plans/design-to-impl-pipeline/spec.md",
+        "sha256": "8ed4a8d181251a54ee1cab13cb185280a704340203e20fc6046492b8cb64d28f",
+        "status": "APPROVED — READY FOR PLAN"
+      }
+    ],
+    "tasks": [],
+    "base": "073a9af",
+    "note": ""
+  }
+}

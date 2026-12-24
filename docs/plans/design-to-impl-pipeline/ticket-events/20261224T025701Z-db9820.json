@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "id": "20261224T025701Z-db9820",
+  "ticket": "design-to-impl-pipeline",
+  "type": "mandate",
+  "at": "2026-12-24T02:57:01Z",
+  "seq": 1798081021714618000,
+  "branch": "master",
+  "data": {
+    "docs": [
+      {
+        "path": "docs/plans/design-to-impl-pipeline/intent.md",
+        "sha256": "8fb9bb19490054e29cb5b48313b282aaa9aea467a517a38a3501f6184389624d",
+        "status": "APPROVED — READY FOR SPEC"
+      },
+      {
+        "path": "docs/plans/design-to-impl-pipeline/spec.md",
+        "sha256": "8ed4a8d181251a54ee1cab13cb185280a704340203e20fc6046492b8cb64d28f",
+        "status": "APPROVED — READY FOR PLAN"
+      },
+      {
+        "path": "docs/plans/design-to-impl-pipeline/plan.md",
+        "sha256": "e3a8aa168007d2166804c860ec7f095668be7a36394352bf2f35d0e3055d00cd",
+        "status": "APPROVED — READY TO IMPLEMENT"
+      }
+    ],
+    "tasks": [
+      "TASK-001",
+      "TASK-002",
+      "TASK-003",
+      "TASK-004",
+      "TASK-005",
+      "TASK-006",
+      "TASK-007",
+      "TASK-008",
+      "TASK-009",
+      "TASK-010",
+      "TASK-011",
+      "TASK-012",
+      "TASK-013",
+      "TASK-014",
+      "TASK-015"
+    ],
+    "base": "073a9af910d561b2c614202ba601a547983a9520",
+    "note": "Human approved plan.md v0.2 (evaluated bundle_sha256=9a67ff8195a436f183aef5ecaf3154cebac60d3b34a3af8eaf0b8e394f0be6d6, Round 2 isolated readiness-eval 91/100) with 4 IMPORTANT and 4 NIT execution conditions recorded in plan.md Human Approval",
+    "tier": "strict"
+  }
+}
