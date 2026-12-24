@@ -35,6 +35,7 @@ export interface RepoCapabilities {
   grantCheck: boolean
   initiatives?: boolean
   mvp1?: boolean
+  mvp2?: boolean
 }
 
 export interface RepoSummary {
@@ -208,6 +209,10 @@ export interface WorkbenchTicket {
   initiativeSlug?: string | null
   approvalId?: string | null
   deliverableId?: string | null
+  revisionId?: string | null
+  supersededByTicketId?: string | null
+  supersedesTicketId?: string | null
+  verification?: TicketVerificationSummary | null
   behindBase?: boolean
   deniedTargets?: string[]
   tests?: TicketTestRun[]
@@ -255,6 +260,12 @@ export interface ActiveInitiativeSummary {
   blockedDeliverableCount?: number
   deliverableCounts?: DeliverableCountsSummary
   waiverCount?: number
+  activeRevisionId?: string | null
+  draftRevisionId?: string | null
+  draftStage?: RevisionDraftStage | string | null
+  downstreamFrozen?: boolean
+  integrationBranch?: string | null
+  integrationBranchMode?: IntegrationBranchMode
   ticketIds: string[]
   updatedAt: number
 }
@@ -494,6 +505,7 @@ export interface WorkbenchView {
   }
   tokens?: Partial<Record<Role, number>> & { main: number; worker: number; design: number }
   usageByRole?: Partial<Record<Role, number>>
+  latencyByRole?: Partial<Record<Role, RoleLatencyMetrics>>
   models?: Partial<Record<Role, string | null>> & {
     main: string | null
     worker: string | null
@@ -524,6 +536,12 @@ export interface InitiativeListItem {
   pendingGateCount?: number
   behindBaseCount?: number
   blockedDeliverableCount?: number
+  activeRevisionId?: string | null
+  draftRevisionId?: string | null
+  draftStage?: RevisionDraftStage | string | null
+  downstreamFrozen?: boolean
+  integrationBranch?: string | null
+  integrationBranchMode?: IntegrationBranchMode
   ticketCount: number
   ticketIds: string[]
 }
@@ -616,6 +634,10 @@ export interface InitiativeLinkedTicket {
   stage?: TicketStage
   mandate?: TicketMandate | string
   deliverableId?: string | null
+  revisionId?: string | null
+  supersededByTicketId?: string | null
+  supersedesTicketId?: string | null
+  verification?: TicketVerificationSummary | null
   behindBase?: boolean
 }
 
@@ -658,8 +680,14 @@ export interface InitiativeDetailResponse {
   evals?: InitiativeEvalRecord[]
   latestEvals?: InitiativeLatestEvals
   deliverables?: InitiativeDeliverable[]
+  allDeliverables?: InitiativeDeliverable[]
   gates?: InitiativeGate[]
   reports?: InitiativeExecutionReport[]
+  revisions?: InitiativeRevision[]
+  activeRevision?: InitiativeRevision | null
+  draftRevision?: InitiativeRevision | null
+  downstreamFrozen?: boolean
+  integrationBranch?: IntegrationBranchSummary | null
   pendingGateCount?: number
   behindBaseCount?: number
   blockedDeliverableCount?: number
@@ -776,6 +804,322 @@ export interface InitiativeApproveResponse {
   proposedTickets?: ProposedTicket[]
   proposedDeliverables?: PlanDeliverableNode[]
   proposedGates?: PlanGateNode[]
+  revisionApproval?: InitiativeRevisionApprovalSummary
+  unlockedDeliverables?: Array<{ deliverableId: string; ticketId: string }>
+  blockedDeliverables?: Array<{ deliverableId: string; status: string; reason: string }>
+}
+
+// ================= MVP-2 FROZEN CONTRACT TYPES =================
+
+export type RevisionStatus = 'draft' | 'approved' | 'superseded' | 'cancelled'
+export type RevisionDraftStage = 'intent' | 'spec' | 'plan' | 'awaiting_approval'
+export type IntegrationBranchMode = 'none' | 'created' | 'attached'
+
+export type VerificationStage = 'protected_diff' | 'test' | 'check' | 'waived'
+export type VerificationVerdict =
+  | 'pass'
+  | 'pass-with-followups'
+  | 'fail-rework'
+  | 'fail-drift'
+  | 'infra_error'
+  | 'waived'
+
+export interface InitiativeRevision {
+  id: string
+  initiativeId: string
+  revisionNumber: number
+  revisionId: string
+  status: RevisionStatus
+  draftStage: RevisionDraftStage | null
+  snapshotDir: string | null
+  planBundleSha256: string | null
+  baseCommit: string | null
+  integrationBranch: string | null
+  integrationBranchMode: IntegrationBranchMode | null
+  integrationBranchCreatedByHost: boolean
+  reason: string | null
+  actor: string | null
+  createdAt: number
+  updatedAt: number
+  approvedAt: number | null
+  cancelledAt: number | null
+  supersededAt: number | null
+  idempotencyKey: string | null
+  payloadHash: string | null
+}
+
+export interface IntegrationBranchSummary {
+  revisionId: string | null
+  branch: string | null
+  mode: IntegrationBranchMode
+  createdByHost: boolean
+}
+
+export interface VerifierBlocker {
+  severity: 'BLOCKER' | 'IMPORTANT' | 'NIT'
+  summary: string
+  file?: string
+  evidence?: string
+  recommendation?: string
+}
+
+export interface VerifierDriftItem {
+  kind: 'protected_file' | 'spec_drift' | 'plan_drift' | 'decision_drift' | 'scope_creep'
+  summary: string
+  file?: string
+  pattern?: string
+  evidence?: string
+}
+
+export interface TicketVerificationRecord {
+  id: string
+  ticketId: string
+  initiativeId: string | null
+  deliverableId: string | null
+  revisionId: string | null
+  commit: string
+  tree: string
+  bundleSha256: string
+  stage: VerificationStage
+  verdict: VerificationVerdict
+  round: number
+  blockers: VerifierBlocker[]
+  driftItems: VerifierDriftItem[]
+  commandsRun: string[]
+  addedTestFiles: string[]
+  whatWasNotChecked: string
+  waiverId: string | null
+  reportPath: string | null
+  patchPath: string | null
+  report?: string | null
+  patchSummary?: string | null
+  threadId: string | null
+  model: string | null
+  securityViolation: boolean
+  idempotencyKey: string | null
+  payloadHash: string | null
+  createdAt: number
+  completedAt: number | null
+}
+
+export interface TicketVerificationSummary {
+  id: string
+  stage: string
+  verdict: string
+  round: number
+  maxRounds: number
+  commit: string
+  tree: string
+  bundleSha256: string
+  blockersCount: number
+  driftItemsCount: number
+  blockers: Array<{ severity: string; summary: string; file?: string }>
+  driftItems: Array<{ kind: string; summary: string; file?: string; pattern?: string }>
+  reportPath: string | null
+  patchPath: string | null
+  waiverId: string | null
+  securityViolation: boolean
+  activeJobStatus: string | null
+  updatedAt: number
+}
+
+export interface RoleLatencyMetrics {
+  count: number
+  totalDurationMs: number
+  avgDurationMs: number | null
+}
+
+export interface AffectedRunningDeliverable {
+  deliverableId: string
+  oldRevisionId: string
+  ticketId: string
+  changedInNewRevision: boolean
+  summary: string
+}
+
+export interface InitiativeRevisionApprovalSummary {
+  approvedRevision: InitiativeRevision
+  supersededRevision: InitiativeRevision
+  immutableRunningDeliverables: InitiativeDeliverable[]
+  affectedRunningDeliverables: AffectedRunningDeliverable[]
+  supersededUnspawnedDeliverables: InitiativeDeliverable[]
+  rearrangedDeliverables: InitiativeDeliverable[]
+  downstreamFrozen: false
+}
+
+export interface InitiativeRevisionCreatePayload {
+  repository: string
+  id: string
+  draftStage?: RevisionDraftStage
+  reason?: string
+  actor?: string
+  baseCommit?: string
+}
+
+export interface InitiativeRevisionCreateResponse {
+  ok: true
+  id: string
+  initiativeId: string
+  slug: string
+  stage: string
+  revision: InitiativeRevision
+  frozenRevision: InitiativeRevision
+  downstreamFrozen: true
+}
+
+export interface InitiativeRevisionCancelPayload {
+  repository: string
+  id: string
+  revisionId?: string
+  reason?: string
+  actor?: string
+}
+
+export interface InitiativeRevisionCancelResponse {
+  ok: true
+  id: string
+  initiativeId: string
+  slug: string
+  cancelledRevision: InitiativeRevision
+  restoredRevision: InitiativeRevision
+  restoredFiles: string[]
+  removedFiles: string[]
+  downstreamFrozen: false
+  unlockedDeliverables: Array<{ deliverableId: string; ticketId: string }>
+  blockedDeliverables: Array<{ deliverableId: string; status: string; reason: string }>
+}
+
+export interface InitiativeTicketSupersedePayload {
+  repository: string
+  id: string
+  reason: string
+  actor?: string
+  targetRevisionId?: string
+  includePriorPatch?: boolean
+}
+
+export interface InitiativeTicketSupersedeResponse {
+  ok: true
+  id: string
+  initiativeId: string
+  oldTicketId: string
+  newTicketId: string
+  oldRevisionId: string | null
+  targetRevisionId: string
+  deliverableId: string | null
+  stopped: true
+  remotePrClosed: false
+  remoteBranchDeleted: false
+  priorPatchPath: string | null
+  handoffPriorPatch: string | null
+  priorPatchBytes: number
+  priorPatchTruncated: boolean
+  reason: string
+  actor: string
+  createdAt: number
+}
+
+export interface InitiativeIntegrationBranchConfirm {
+  repository: string
+  account: string
+  branch: string
+}
+
+export interface InitiativeIntegrationBranchPayload {
+  repository: string
+  id: string
+  action: 'create' | 'attach' | 'disable'
+  branch?: string
+  baseCommit?: string
+  confirm?: InitiativeIntegrationBranchConfirm
+}
+
+export interface InitiativeIntegrationBranchResponse {
+  ok: true
+  id: string
+  initiativeId: string
+  slug: string
+  action: 'create' | 'attach' | 'disable'
+  integrationBranch: string | null
+  mode: IntegrationBranchMode
+  createdByHost: boolean
+  baseCommit: string | null
+  ref: string | null
+  repository: string
+  account: string | null
+}
+
+export interface TicketVerifyActiveJob {
+  runId: string
+  commitSha: string
+  treeSha: string
+  bundleSha256: string
+  state: 'queued' | 'running'
+  createdAt: number
+  updatedAt: number
+}
+
+export interface TicketVerifyGateStatus {
+  allowed: boolean
+  reason: 'verified' | 'waived' | 'VERIFICATION_REQUIRED'
+  verification: TicketVerificationRecord | null
+  waiverId: string | null
+}
+
+export interface TicketVerifyStatusResponse {
+  ok: true
+  ticketId: string
+  initiativeId: string | null
+  deliverableId: string | null
+  revisionId: string | null
+  reworkRounds: number
+  maxReworkRounds: number
+  activeJob: TicketVerifyActiveJob | null
+  latest: TicketVerificationRecord | null
+  records: TicketVerificationRecord[]
+  gate: TicketVerifyGateStatus | null
+  verifierActive: number
+  verifierQueued: number
+}
+
+export interface TicketVerifyRunPayload {
+  repository: string
+  id: string
+  action: 'run'
+  summary?: string
+  wait?: boolean
+}
+
+export interface TicketVerifyRunResponse {
+  ok: true
+  id: string
+  runId: string
+  ticketId: string
+  status: 'queued' | 'running'
+  commit: string
+  tree: string
+  bundleSha256: string
+  next?: string
+}
+
+export interface TicketVerifyWaivePayload {
+  repository: string
+  id: string
+  action: 'waive'
+  reason: string
+  actor?: string
+  waiverId?: string
+  commit?: string
+  tree?: string
+  bundleSha256?: string
+}
+
+export interface TicketVerifyWaiveResponse {
+  ok: true
+  id: string
+  ticketId: string
+  waiverId: string
+  verification: TicketVerificationRecord
 }
 
 export interface InitiativeSpawnDeliverableInput {
@@ -909,6 +1253,7 @@ export interface TraceTicketDeliverableInfo {
   status: string
   behindBase: boolean
   blockedReason: string | null
+  supersededByTicketId?: string | null
   executionReport?: InitiativeExecutionReport | null
 }
 
@@ -916,6 +1261,8 @@ export interface TraceResponse {
   sdlcSource?: SdlcSourceSummary
   models?: Partial<Record<Role, string | null>>
   usageByRole?: Partial<Record<Role, number>>
+  latencyByRole?: Partial<Record<Role, RoleLatencyMetrics>>
+  slots?: WorkbenchView['slots']
   initiative?: InitiativeDetailInfo | null
   approvals?: InitiativeApproval[]
   waivers?: InitiativeWaiver[]
@@ -923,6 +1270,11 @@ export interface TraceResponse {
   deliverables?: InitiativeDeliverable[]
   gates?: InitiativeGate[]
   reports?: InitiativeExecutionReport[]
+  revisions?: InitiativeRevision[]
+  activeRevision?: InitiativeRevision | null
+  draftRevision?: InitiativeRevision | null
+  downstreamFrozen?: boolean
+  integrationBranch?: IntegrationBranchSummary | null
   pendingGateCount?: number
   behindBaseCount?: number
   tickets?: Array<{
@@ -932,6 +1284,11 @@ export interface TraceResponse {
     ended?: unknown
     initiative?: TraceTicketInitiativeInfo | null
     deliverable?: TraceTicketDeliverableInfo | null
+    supersedesTicketId?: string | null
+    integration?: { sourceBranch: string; baseBranch: string; role: string } | null
+    verification?: TicketVerificationSummary | null
+    verifications?: TicketVerificationRecord[]
+    reworkRounds?: number
     history?: unknown[]
     deliveries?: unknown[]
     tests?: unknown[]
@@ -1190,6 +1547,7 @@ export interface DebugTracesListResponse {
   repo: string
   provider: string
   usageByRole?: Partial<Record<Role, number>>
+  latencyByRole?: Partial<Record<Role, RoleLatencyMetrics>>
   traces: DebugTraceSummary[]
 }
 

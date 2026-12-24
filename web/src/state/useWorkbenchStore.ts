@@ -14,6 +14,7 @@ import {
   type ActivityDetailEntry,
   type ActivitySummary,
   type AddRepoPayload,
+  type AffectedRunningDeliverable,
   type BaseDriftResult,
   type ChatEvent,
   type ConfigWarning,
@@ -28,6 +29,7 @@ import {
   type InitiativeSpawnDeliverableInput,
   type InitiativeSpawnTaskInput,
   type InitiativeWaiverKind,
+  type IntegrationBranchMode,
   type OptimisticMessage,
   type PlanDeliverableNode,
   type PlanGateNode,
@@ -38,7 +40,9 @@ import {
   type RepoSummary,
   type ReviewConflict,
   type ReviewStrategy,
+  type RevisionDraftStage,
   type Role,
+  type RoleLatencyMetrics,
   type SSEActivityBatchPayload,
   type SSEChatEventsPayload,
   type SSEInitiativeUpdatePayload,
@@ -48,6 +52,7 @@ import {
   type StagedReviewComment,
   type StreamConnectionState,
   type TicketChangesResponse,
+  type TicketVerifyStatusResponse,
   type TraceResponse,
   type WorkbenchView,
   type WorktreePreflightResult,
@@ -212,6 +217,66 @@ export interface RemoveProjectModalState {
   error: string | null
 }
 
+export interface RevisionModalState {
+  open: boolean
+  mode: 'create' | 'cancel'
+  submitting: boolean
+  repoKey: string
+  repository: string
+  initiativeId: string
+  slug: string
+  activeRevisionId: string | null
+  draftRevisionId: string | null
+  defaultDraftStage: RevisionDraftStage
+  defaultReason: string
+  idempotencyId: string
+  error: string | null
+}
+
+export interface SupersedeModalState {
+  open: boolean
+  submitting: boolean
+  repoKey: string
+  repository: string
+  initiativeId: string
+  slug: string
+  ticketId: string
+  ticketTitle: string
+  deliverableId: string | null
+  oldRevisionId: string | null
+  targetRevisionId: string
+  idempotencyId: string
+  error: string | null
+}
+
+export interface IntegrationBranchModalState {
+  open: boolean
+  submitting: boolean
+  repoKey: string
+  repository: string
+  initiativeId: string
+  slug: string
+  githubAccount: string | null
+  remoteWrites: boolean
+  currentBranch: string | null
+  currentMode: IntegrationBranchMode
+  idempotencyId: string
+  error: string | null
+}
+
+export interface VerifyWaiverModalState {
+  open: boolean
+  submitting: boolean
+  repoKey: string
+  repository: string
+  ticketId: string
+  commit: string | null
+  tree: string | null
+  bundleSha256: string | null
+  idempotencyId: string
+  error: string | null
+}
+
 interface RepoRuntimeData {
   workbench: WorkbenchView | null
   chatEvents: ChatEvent[]
@@ -219,13 +284,16 @@ interface RepoRuntimeData {
   activityDetails: Record<number, ActivityDetailEntry>
   optimisticMessages: OptimisticMessage[]
   changesByTicket: Record<string, TicketChangesResponse>
+  verifyByTicket: Record<string, TicketVerifyStatusResponse>
   initiatives: InitiativeListItem[]
   initiativeDetails: Record<string, InitiativeDetailResponse>
   planPreviewByInit: Record<string, InitiativePlanPreviewResponse>
+  affectedRunningByInit: Record<string, AffectedRunningDeliverable[]>
   traceByKey: Record<string, TraceResponse>
   debugTraces: DebugTraceSummary[]
   debugTraceDetails: Record<string, DebugTraceDetail>
   usageByRole: Partial<Record<Role, number>>
+  latencyByRole: Partial<Record<Role, RoleLatencyMetrics>>
   lastChatSeq: number
   lastActivitySeq: number
 }
@@ -238,13 +306,16 @@ function emptyRepoData(): RepoRuntimeData {
     activityDetails: {},
     optimisticMessages: [],
     changesByTicket: {},
+    verifyByTicket: {},
     initiatives: [],
     initiativeDetails: {},
     planPreviewByInit: {},
+    affectedRunningByInit: {},
     traceByKey: {},
     debugTraces: [],
     debugTraceDetails: {},
     usageByRole: {},
+    latencyByRole: {},
     lastChatSeq: 0,
     lastActivitySeq: 0,
   }
@@ -274,6 +345,22 @@ export function hasMvp1Capability(
     return Boolean(repo.capabilities.mvp1)
   }
   return Boolean(workbench?.usageByRole && workbench?.sdlcSource)
+}
+
+export function hasMvp2Capability(
+  repo?: RepoSummary | null,
+  workbench?: WorkbenchView | null,
+): boolean {
+  if (!hasMvp1Capability(repo, workbench)) return false
+  if (workbench?.capabilities?.mvp2 !== undefined) {
+    return Boolean(workbench.capabilities.mvp2)
+  }
+  if (repo?.capabilities?.mvp2 !== undefined) {
+    return Boolean(repo.capabilities.mvp2)
+  }
+  return Boolean(
+    workbench?.latencyByRole && workbench?.slots?.researcher && workbench?.slots?.verifier,
+  )
 }
 
 function formatWaiverHeader(
@@ -629,6 +716,12 @@ function activeSummariesToListItems(
       pendingGateCount: a.pendingGateCount ?? prev?.pendingGateCount ?? 0,
       behindBaseCount: a.behindBaseCount ?? prev?.behindBaseCount ?? 0,
       blockedDeliverableCount: a.blockedDeliverableCount ?? prev?.blockedDeliverableCount ?? 0,
+      activeRevisionId: a.activeRevisionId ?? prev?.activeRevisionId ?? null,
+      draftRevisionId: a.draftRevisionId ?? prev?.draftRevisionId ?? null,
+      draftStage: a.draftStage ?? prev?.draftStage ?? null,
+      downstreamFrozen: a.downstreamFrozen ?? prev?.downstreamFrozen ?? false,
+      integrationBranch: a.integrationBranch ?? prev?.integrationBranch ?? null,
+      integrationBranchMode: a.integrationBranchMode ?? prev?.integrationBranchMode ?? 'none',
       ticketCount: a.ticketIds.length,
       ticketIds: a.ticketIds,
     }
@@ -792,6 +885,65 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
   const [evalBusyByKey, setEvalBusyByKey] = useState<Record<string, boolean>>({})
   const [gateBusyByKey, setGateBusyByKey] = useState<Record<string, boolean>>({})
   const [docGateAlertByKey, setDocGateAlertByKey] = useState<Record<string, DocGateAlert>>({})
+  const [verifyLoading, setVerifyLoading] = useState(false)
+  const [verifyBusyByTicket, setVerifyBusyByTicket] = useState<Record<string, boolean>>({})
+  const [revisionModal, setRevisionModal] = useState<RevisionModalState>({
+    open: false,
+    mode: 'create',
+    submitting: false,
+    repoKey: '',
+    repository: '',
+    initiativeId: '',
+    slug: '',
+    activeRevisionId: null,
+    draftRevisionId: null,
+    defaultDraftStage: 'spec',
+    defaultReason: '',
+    idempotencyId: '',
+    error: null,
+  })
+  const [supersedeModal, setSupersedeModal] = useState<SupersedeModalState>({
+    open: false,
+    submitting: false,
+    repoKey: '',
+    repository: '',
+    initiativeId: '',
+    slug: '',
+    ticketId: '',
+    ticketTitle: '',
+    deliverableId: null,
+    oldRevisionId: null,
+    targetRevisionId: '',
+    idempotencyId: '',
+    error: null,
+  })
+  const [integrationBranchModal, setIntegrationBranchModal] =
+    useState<IntegrationBranchModalState>({
+      open: false,
+      submitting: false,
+      repoKey: '',
+      repository: '',
+      initiativeId: '',
+      slug: '',
+      githubAccount: null,
+      remoteWrites: false,
+      currentBranch: null,
+      currentMode: 'none',
+      idempotencyId: '',
+      error: null,
+    })
+  const [verifyWaiverModal, setVerifyWaiverModal] = useState<VerifyWaiverModalState>({
+    open: false,
+    submitting: false,
+    repoKey: '',
+    repository: '',
+    ticketId: '',
+    commit: null,
+    tree: null,
+    bundleSha256: null,
+    idempotencyId: '',
+    error: null,
+  })
   const [addProjectModal, setAddProjectModal] = useState<AddProjectModalState>({
     open: false,
     loadingDefaults: false,
@@ -934,6 +1086,11 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
                 ...(wb.usageByRole ?? {}),
                 ...(tracesRes?.usageByRole ?? {}),
               },
+              latencyByRole: {
+                ...cur.latencyByRole,
+                ...(wb.latencyByRole ?? {}),
+                ...(tracesRes?.latencyByRole ?? {}),
+              },
             },
           }
         })
@@ -1065,6 +1222,12 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
               ...d.usageByRole,
               ...(u.view.tokens ?? {}),
               ...(u.view.usageByRole ?? {}),
+            }
+          }
+          if (u.view.latencyByRole) {
+            d.latencyByRole = {
+              ...d.latencyByRole,
+              ...u.view.latencyByRole,
             }
           }
           if (typeof u.view.latestActivitySeq === 'number' && u.view.latestActivitySeq > d.lastActivitySeq) {
@@ -1386,6 +1549,11 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
     [activeRepo, activeData.workbench],
   )
 
+  const canUseMvp2 = useMemo(
+    () => hasMvp2Capability(activeRepo, activeData.workbench),
+    [activeRepo, activeData.workbench],
+  )
+
   const selectedTicketId = activeRepoKey ? selectedTicketByRepo[activeRepoKey] ?? null : null
   const selectedInitiativeId = activeRepoKey ? selectedInitiativeByRepo[activeRepoKey] ?? null : null
 
@@ -1416,6 +1584,11 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
     if (!activeTicket) return null
     return activeData.changesByTicket[activeTicket.id] ?? null
   }, [activeData.changesByTicket, activeTicket])
+
+  const activeTicketVerify: TicketVerifyStatusResponse | null = useMemo(() => {
+    if (!activeTicket) return null
+    return activeData.verifyByTicket[activeTicket.id] ?? null
+  }, [activeData.verifyByTicket, activeTicket])
 
   const fetchInitiativeDetail = useCallback(
     async (repoKey: string, initiativeIdOrSlug: string, showSkeleton = false) => {
@@ -1539,6 +1712,59 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
       void fetchTicketChanges(activeRepo.repoKey, activeTicket.id)
     }
   }, [activeTab, activeRepo, activeTicket, activeData.changesByTicket, fetchTicketChanges])
+
+  const fetchTicketVerifyStatus = useCallback(
+    async (repoKey: string, ticketId: string): Promise<TicketVerifyStatusResponse | null> => {
+      const targetRepo = reposRef.current.find((r) => r.repoKey === repoKey)
+      if (!hasMvp2Capability(targetRepo, repoData[repoKey]?.workbench)) return null
+      setVerifyLoading(true)
+      try {
+        const res = await api.getTicketVerifyStatus(repoKey, ticketId)
+        setRepoData((prev) => {
+          const cur = prev[repoKey] ?? emptyRepoData()
+          return {
+            ...prev,
+            [repoKey]: {
+              ...cur,
+              verifyByTicket: {
+                ...cur.verifyByTicket,
+                [ticketId]: res,
+              },
+            },
+          }
+        })
+        return res
+      } catch (err) {
+        if (err instanceof ApiError && err.code !== 'LEGACY_HOST' && err.status !== 404) {
+          pushToast(`加载 Verifier 状态失败：${err.message}`)
+        }
+        return null
+      } finally {
+        setVerifyLoading(false)
+      }
+    },
+    [api, pushToast, repoData],
+  )
+
+  useEffect(() => {
+    if (
+      activeTab === 'diff' &&
+      activeRepo &&
+      activeRepo.state === 'connected' &&
+      canUseMvp2 &&
+      activeTicket &&
+      !activeData.verifyByTicket[activeTicket.id]
+    ) {
+      void fetchTicketVerifyStatus(activeRepo.repoKey, activeTicket.id)
+    }
+  }, [
+    activeTab,
+    activeRepo,
+    canUseMvp2,
+    activeTicket,
+    activeData.verifyByTicket,
+    fetchTicketVerifyStatus,
+  ])
 
   const selectRepo = useCallback(
     async (repoKey: string) => {
@@ -1944,6 +2170,28 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
         const updatedDetail = await fetchInitiativeDetail(rk, initiativeId)
         await loadRepoData(activeRepo)
         const isPlanBundle = docPath === PLAN_BUNDLE_DOC_PATH
+        if (res.revisionApproval) {
+          const affected = res.revisionApproval.affectedRunningDeliverables ?? []
+          setRepoData((prev) => {
+            const cur = prev[rk] ?? emptyRepoData()
+            return {
+              ...prev,
+              [rk]: {
+                ...cur,
+                affectedRunningByInit: {
+                  ...cur.affectedRunningByInit,
+                  [initiativeId]: affected,
+                },
+              },
+            }
+          })
+          pushToast(
+            affected.length > 0
+              ? `已批准修订版 ${res.revisionApproval.approvedRevision.revisionId} · ${affected.length} 张在途工单保持旧版不可变，可手动选择替换`
+              : `已批准修订版 ${res.revisionApproval.approvedRevision.revisionId} 并自动重排未派发交付单元`,
+          )
+          return
+        }
         pushToast(isPlanBundle ? '已批准规划包 (__plan_bundle__)' : `已批准 ${docPath}`)
 
         if (isPlanBundle) {
@@ -2719,6 +2967,444 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
       }
     },
     [activeRepo, api, canUseInitiatives, fetchInitiativeDetail, loadRepoData, pushToast],
+  )
+
+  // ================= MVP-2 REVISION, SUPERSEDE, INTEGRATION BRANCH & VERIFIER =================
+
+  const openCreateRevisionModal = useCallback(
+    (opts: {
+      initiativeId: string
+      slug: string
+      activeRevisionId?: string | null
+      defaultDraftStage?: RevisionDraftStage
+      defaultReason?: string
+    }) => {
+      if (!activeRepo || !canUseMvp2) {
+        pushToast('当前宿主不支持 MVP-2 设计修订命令 (capabilities.mvp2 = false)')
+        return
+      }
+      setRevisionModal({
+        open: true,
+        mode: 'create',
+        submitting: false,
+        repoKey: activeRepo.repoKey,
+        repository: activeRepo.repository,
+        initiativeId: opts.initiativeId,
+        slug: opts.slug,
+        activeRevisionId: opts.activeRevisionId ?? 'rev-1',
+        draftRevisionId: null,
+        defaultDraftStage: opts.defaultDraftStage ?? 'spec',
+        defaultReason: opts.defaultReason ?? '',
+        idempotencyId: createStableId('rev-create'),
+        error: null,
+      })
+    },
+    [activeRepo, canUseMvp2, pushToast],
+  )
+
+  const openCancelRevisionModal = useCallback(
+    (opts: {
+      initiativeId: string
+      slug: string
+      draftRevisionId: string
+      activeRevisionId?: string | null
+    }) => {
+      if (!activeRepo || !canUseMvp2) {
+        pushToast('当前宿主不支持 MVP-2 取消修订命令 (capabilities.mvp2 = false)')
+        return
+      }
+      setRevisionModal({
+        open: true,
+        mode: 'cancel',
+        submitting: false,
+        repoKey: activeRepo.repoKey,
+        repository: activeRepo.repository,
+        initiativeId: opts.initiativeId,
+        slug: opts.slug,
+        activeRevisionId: opts.activeRevisionId ?? 'rev-1',
+        draftRevisionId: opts.draftRevisionId,
+        defaultDraftStage: 'spec',
+        defaultReason: '',
+        idempotencyId: createStableId('rev-cancel'),
+        error: null,
+      })
+    },
+    [activeRepo, canUseMvp2, pushToast],
+  )
+
+  const closeRevisionModal = useCallback(() => {
+    setRevisionModal((prev) => (prev.submitting ? prev : { ...prev, open: false, error: null }))
+  }, [])
+
+  const submitRevisionAction = useCallback(
+    async (input: { draftStage?: RevisionDraftStage; reason?: string }) => {
+      if (!revisionModal.open || revisionModal.submitting) return
+      setRevisionModal((prev) => ({ ...prev, submitting: true, error: null }))
+      try {
+        if (revisionModal.mode === 'create') {
+          const res = await api.createInitiativeRevision(
+            revisionModal.repoKey,
+            revisionModal.initiativeId,
+            {
+              repository: revisionModal.repository,
+              id: revisionModal.idempotencyId,
+              draftStage: input.draftStage ?? revisionModal.defaultDraftStage,
+              ...(input.reason?.trim() ? { reason: input.reason.trim() } : {}),
+            },
+          )
+          setRevisionModal((prev) => ({ ...prev, open: false, submitting: false, error: null }))
+          pushToast(
+            `已发起修订草稿 ${res.revision.revisionId}（旧版 ${res.frozenRevision.revisionId} 待解锁项已冻结）`,
+          )
+          await fetchInitiativeDetail(revisionModal.repoKey, revisionModal.initiativeId)
+          const targetRepo = reposRef.current.find((r) => r.repoKey === revisionModal.repoKey)
+          if (targetRepo) await loadRepoData(targetRepo)
+        } else {
+          const res = await api.cancelInitiativeRevision(
+            revisionModal.repoKey,
+            revisionModal.initiativeId,
+            {
+              repository: revisionModal.repository,
+              id: revisionModal.idempotencyId,
+              ...(revisionModal.draftRevisionId
+                ? { revisionId: revisionModal.draftRevisionId }
+                : {}),
+              ...(input.reason?.trim() ? { reason: input.reason.trim() } : {}),
+            },
+          )
+          setRevisionModal((prev) => ({ ...prev, open: false, submitting: false, error: null }))
+          const unlockedMsg =
+            res.unlockedDeliverables.length > 0
+              ? ` · 已解锁 ${res.unlockedDeliverables.map((u) => u.deliverableId).join(', ')}`
+              : ''
+          pushToast(
+            `已取消草稿 ${res.cancelledRevision.revisionId} 并原子还原 ${res.restoredRevision.revisionId}（还原 ${res.restoredFiles.length} 文件 / 清理 ${res.removedFiles.length} 文件）${unlockedMsg}`,
+          )
+          await fetchInitiativeDetail(revisionModal.repoKey, revisionModal.initiativeId)
+          const targetRepo = reposRef.current.find((r) => r.repoKey === revisionModal.repoKey)
+          if (targetRepo) await loadRepoData(targetRepo)
+        }
+      } catch (err) {
+        const msg =
+          err instanceof ApiError
+            ? `${err.code}: ${err.message}`
+            : err instanceof Error
+              ? err.message
+              : '修订操作失败'
+        setRevisionModal((prev) => ({ ...prev, submitting: false, error: msg }))
+      }
+    },
+    [api, fetchInitiativeDetail, loadRepoData, pushToast, revisionModal],
+  )
+
+  const openSupersedeModal = useCallback(
+    (opts: {
+      initiativeId: string
+      slug: string
+      ticketId: string
+      ticketTitle?: string
+      deliverableId?: string | null
+      oldRevisionId?: string | null
+      targetRevisionId: string
+    }) => {
+      if (!activeRepo || !canUseMvp2) {
+        pushToast('当前宿主不支持 MVP-2 显式替换旧单命令 (capabilities.mvp2 = false)')
+        return
+      }
+      setSupersedeModal({
+        open: true,
+        submitting: false,
+        repoKey: activeRepo.repoKey,
+        repository: activeRepo.repository,
+        initiativeId: opts.initiativeId,
+        slug: opts.slug,
+        ticketId: opts.ticketId,
+        ticketTitle: opts.ticketTitle ?? opts.ticketId,
+        deliverableId: opts.deliverableId ?? null,
+        oldRevisionId: opts.oldRevisionId ?? null,
+        targetRevisionId: opts.targetRevisionId,
+        idempotencyId: createStableId('sup'),
+        error: null,
+      })
+    },
+    [activeRepo, canUseMvp2, pushToast],
+  )
+
+  const closeSupersedeModal = useCallback(() => {
+    setSupersedeModal((prev) => (prev.submitting ? prev : { ...prev, open: false, error: null }))
+  }, [])
+
+  const confirmSupersedeTicket = useCallback(
+    async (input: { reason: string; includePriorPatch: boolean }) => {
+      if (!supersedeModal.open || supersedeModal.submitting) return
+      const trimmedReason = input.reason.trim()
+      if (!trimmedReason) {
+        setSupersedeModal((prev) => ({ ...prev, error: '请填写明确的替换理由（必填，用于审计留痕）' }))
+        return
+      }
+      setSupersedeModal((prev) => ({ ...prev, submitting: true, error: null }))
+      try {
+        const res = await api.supersedeInitiativeTicket(
+          supersedeModal.repoKey,
+          supersedeModal.initiativeId,
+          supersedeModal.ticketId,
+          {
+            repository: supersedeModal.repository,
+            id: supersedeModal.idempotencyId,
+            reason: trimmedReason,
+            targetRevisionId: supersedeModal.targetRevisionId,
+            includePriorPatch: input.includePriorPatch,
+          },
+        )
+        setSupersedeModal((prev) => ({ ...prev, open: false, submitting: false, error: null }))
+        pushToast(
+          `已按 stop 语义终止 ${res.oldTicketId} 并创建新单 ${res.newTicketId} (${res.targetRevisionId}) · 远端 PR 已保留待人工关闭`,
+        )
+        await fetchInitiativeDetail(supersedeModal.repoKey, supersedeModal.initiativeId)
+        const targetRepo = reposRef.current.find((r) => r.repoKey === supersedeModal.repoKey)
+        if (targetRepo) await loadRepoData(targetRepo)
+      } catch (err) {
+        const msg =
+          err instanceof ApiError
+            ? `${err.code}: ${err.message}`
+            : err instanceof Error
+              ? err.message
+              : '替换工单失败'
+        setSupersedeModal((prev) => ({ ...prev, submitting: false, error: msg }))
+      }
+    },
+    [api, fetchInitiativeDetail, loadRepoData, pushToast, supersedeModal],
+  )
+
+  const openIntegrationBranchModal = useCallback(
+    (opts: {
+      initiativeId: string
+      slug: string
+      currentBranch?: string | null
+      currentMode?: IntegrationBranchMode
+    }) => {
+      if (!activeRepo || !canUseMvp2) {
+        pushToast('当前宿主不支持 MVP-2 远端集成分支命令 (capabilities.mvp2 = false)')
+        return
+      }
+      const remoteWrites = Boolean(activeData.workbench?.remoteWrites ?? activeRepo.remoteWrites)
+      const githubAccount = activeData.workbench?.githubAccount ?? activeRepo.githubAccount ?? null
+      setIntegrationBranchModal({
+        open: true,
+        submitting: false,
+        repoKey: activeRepo.repoKey,
+        repository: activeRepo.repository,
+        initiativeId: opts.initiativeId,
+        slug: opts.slug,
+        githubAccount,
+        remoteWrites,
+        currentBranch: opts.currentBranch ?? null,
+        currentMode: opts.currentMode ?? 'none',
+        idempotencyId: createStableId('ib'),
+        error: null,
+      })
+    },
+    [activeData.workbench?.githubAccount, activeData.workbench?.remoteWrites, activeRepo, canUseMvp2, pushToast],
+  )
+
+  const closeIntegrationBranchModal = useCallback(() => {
+    setIntegrationBranchModal((prev) =>
+      prev.submitting ? prev : { ...prev, open: false, error: null },
+    )
+  }, [])
+
+  const confirmIntegrationBranch = useCallback(
+    async (input: {
+      action: 'create' | 'attach' | 'disable'
+      branch?: string
+      baseCommit?: string
+    }) => {
+      if (!integrationBranchModal.open || integrationBranchModal.submitting) return
+      if (input.action === 'create' && !integrationBranchModal.remoteWrites) {
+        setIntegrationBranchModal((prev) => ({
+          ...prev,
+          error: 'GRANT_REQUIRED: 当前仓库未开启有效远端写入授权 (grant)，禁止创建远端集成分支',
+        }))
+        return
+      }
+      const branchName = input.branch?.trim() || ''
+      if ((input.action === 'create' || input.action === 'attach') && !branchName) {
+        setIntegrationBranchModal((prev) => ({ ...prev, error: '请填写目标集成分支名称' }))
+        return
+      }
+      if (
+        (input.action === 'create' || input.action === 'attach') &&
+        !integrationBranchModal.githubAccount
+      ) {
+        setIntegrationBranchModal((prev) => ({
+          ...prev,
+          error: 'GITHUB_NOT_CONFIGURED: 当前仓库尚未配置专用 GitHub 账号，无法执行远端集成分支确认',
+        }))
+        return
+      }
+
+      setIntegrationBranchModal((prev) => ({ ...prev, submitting: true, error: null }))
+      try {
+        const res = await api.configureIntegrationBranch(
+          integrationBranchModal.repoKey,
+          integrationBranchModal.initiativeId,
+          {
+            repository: integrationBranchModal.repository,
+            id: integrationBranchModal.idempotencyId,
+            action: input.action,
+            ...(input.action !== 'disable' ? { branch: branchName } : {}),
+            ...(input.action === 'create' && input.baseCommit?.trim()
+              ? { baseCommit: input.baseCommit.trim() }
+              : {}),
+            ...(input.action !== 'disable'
+              ? {
+                  confirm: {
+                    repository: integrationBranchModal.repository,
+                    account: integrationBranchModal.githubAccount!,
+                    branch: branchName,
+                  },
+                }
+              : {}),
+          },
+        )
+        setIntegrationBranchModal((prev) => ({
+          ...prev,
+          open: false,
+          submitting: false,
+          error: null,
+        }))
+        if (res.action === 'disable') {
+          pushToast('已停用远端集成分支模式（后续子工单将直接向默认分支提 PR）')
+        } else {
+          pushToast(
+            `${res.action === 'create' ? '已创建远端集成分支' : '已绑定远端集成分支'} ${res.integrationBranch} (${res.repository} · ${res.account ?? '—'})`,
+          )
+        }
+        await fetchInitiativeDetail(integrationBranchModal.repoKey, integrationBranchModal.initiativeId)
+        const targetRepo = reposRef.current.find((r) => r.repoKey === integrationBranchModal.repoKey)
+        if (targetRepo) await loadRepoData(targetRepo)
+      } catch (err) {
+        const msg =
+          err instanceof ApiError
+            ? `${err.code}: ${err.message}`
+            : err instanceof Error
+              ? err.message
+              : '配置集成分支失败'
+        setIntegrationBranchModal((prev) => ({ ...prev, submitting: false, error: msg }))
+      }
+    },
+    [api, fetchInitiativeDetail, integrationBranchModal, loadRepoData, pushToast],
+  )
+
+  const triggerTicketVerify = useCallback(
+    async (ticketId: string) => {
+      if (!activeRepo || !canUseMvp2) {
+        pushToast('当前宿主不支持 MVP-2 两段式 Verifier (capabilities.mvp2 = false)')
+        return
+      }
+      const rk = activeRepo.repoKey
+      if (verifyBusyByTicket[ticketId]) return
+      setVerifyBusyByTicket((prev) => ({ ...prev, [ticketId]: true }))
+      try {
+        const res = await api.runTicketVerify(rk, ticketId, {
+          repository: activeRepo.repository,
+          id: createStableId('vfy'),
+          action: 'run',
+        })
+        pushToast(`已入队两段式独立验证 ${ticketId} (runId: ${res.runId} · ${res.status})`)
+        await fetchTicketVerifyStatus(rk, ticketId)
+        await loadRepoData(activeRepo)
+      } catch (err) {
+        pushToast(
+          err instanceof ApiError
+            ? `${err.code}: ${err.message}`
+            : err instanceof Error
+              ? err.message
+              : '触发独立验证失败',
+        )
+      } finally {
+        setVerifyBusyByTicket((prev) => {
+          const next = { ...prev }
+          delete next[ticketId]
+          return next
+        })
+      }
+    },
+    [activeRepo, api, canUseMvp2, fetchTicketVerifyStatus, loadRepoData, pushToast, verifyBusyByTicket],
+  )
+
+  const openVerifyWaiverModal = useCallback(
+    (opts: {
+      ticketId: string
+      commit?: string | null
+      tree?: string | null
+      bundleSha256?: string | null
+    }) => {
+      if (!activeRepo || !canUseMvp2) {
+        pushToast('当前宿主不支持 MVP-2 豁免验证命令 (capabilities.mvp2 = false)')
+        return
+      }
+      setVerifyWaiverModal({
+        open: true,
+        submitting: false,
+        repoKey: activeRepo.repoKey,
+        repository: activeRepo.repository,
+        ticketId: opts.ticketId,
+        commit: opts.commit ?? null,
+        tree: opts.tree ?? null,
+        bundleSha256: opts.bundleSha256 ?? null,
+        idempotencyId: createStableId('vwaive'),
+        error: null,
+      })
+    },
+    [activeRepo, canUseMvp2, pushToast],
+  )
+
+  const closeVerifyWaiverModal = useCallback(() => {
+    setVerifyWaiverModal((prev) => (prev.submitting ? prev : { ...prev, open: false, error: null }))
+  }, [])
+
+  const confirmWaiveTicketVerify = useCallback(
+    async (reason: string) => {
+      if (!verifyWaiverModal.open || verifyWaiverModal.submitting) return
+      const trimmed = reason.trim()
+      if (!trimmed) {
+        setVerifyWaiverModal((prev) => ({ ...prev, error: '请填写人工豁免验证理由（必填，用于审计留痕）' }))
+        return
+      }
+      setVerifyWaiverModal((prev) => ({ ...prev, submitting: true, error: null }))
+      try {
+        const res = await api.waiveTicketVerify(
+          verifyWaiverModal.repoKey,
+          verifyWaiverModal.ticketId,
+          {
+            repository: verifyWaiverModal.repository,
+            id: verifyWaiverModal.idempotencyId,
+            action: 'waive',
+            reason: trimmed,
+            ...(verifyWaiverModal.commit ? { commit: verifyWaiverModal.commit } : {}),
+            ...(verifyWaiverModal.tree ? { tree: verifyWaiverModal.tree } : {}),
+            ...(verifyWaiverModal.bundleSha256
+              ? { bundleSha256: verifyWaiverModal.bundleSha256 }
+              : {}),
+          },
+        )
+        setVerifyWaiverModal((prev) => ({ ...prev, open: false, submitting: false, error: null }))
+        pushToast(`已显式豁免 ${res.ticketId} 两段式验证 (waiver: ${res.waiverId})`)
+        await fetchTicketVerifyStatus(verifyWaiverModal.repoKey, verifyWaiverModal.ticketId)
+        const targetRepo = reposRef.current.find((r) => r.repoKey === verifyWaiverModal.repoKey)
+        if (targetRepo) await loadRepoData(targetRepo)
+      } catch (err) {
+        const msg =
+          err instanceof ApiError
+            ? `${err.code}: ${err.message}`
+            : err instanceof Error
+              ? err.message
+              : '豁免验证失败'
+        setVerifyWaiverModal((prev) => ({ ...prev, submitting: false, error: msg }))
+      }
+    },
+    [api, fetchTicketVerifyStatus, loadRepoData, pushToast, verifyWaiverModal],
   )
 
   const loadTrace = useCallback(
@@ -3514,6 +4200,9 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
               usageByRole: listRes.usageByRole
                 ? { ...cur.usageByRole, ...listRes.usageByRole }
                 : cur.usageByRole,
+              latencyByRole: listRes.latencyByRole
+                ? { ...cur.latencyByRole, ...listRes.latencyByRole }
+                : cur.latencyByRole,
             },
           }
         })
@@ -3655,10 +4344,33 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
     activeData,
     canUseInitiatives,
     canUseMvp1,
+    canUseMvp2,
     activeTicket,
+    activeTicketVerify,
     activeInitiativeSummary,
     activeInitiativeDetail,
     activeChanges,
+    verifyLoading,
+    verifyBusyByTicket,
+    fetchTicketVerifyStatus,
+    revisionModal,
+    openCreateRevisionModal,
+    openCancelRevisionModal,
+    closeRevisionModal,
+    submitRevisionAction,
+    supersedeModal,
+    openSupersedeModal,
+    closeSupersedeModal,
+    confirmSupersedeTicket,
+    integrationBranchModal,
+    openIntegrationBranchModal,
+    closeIntegrationBranchModal,
+    confirmIntegrationBranch,
+    triggerTicketVerify,
+    verifyWaiverModal,
+    openVerifyWaiverModal,
+    closeVerifyWaiverModal,
+    confirmWaiveTicketVerify,
     activeTab,
     setActiveTab,
     activeDocName,

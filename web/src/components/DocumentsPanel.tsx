@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import type { DocGateAlert } from '../state/useWorkbenchStore.ts'
 import {
   PLAN_BUNDLE_DOC_PATH,
+  type AffectedRunningDeliverable,
   type DocApprovalStatus,
   type DocTreeNode,
   type InitiativeDeliverable,
@@ -10,9 +11,12 @@ import {
   type InitiativeEvalRecord,
   type InitiativeGate,
   type InitiativeListItem,
+  type InitiativeRevision,
   type InitiativeWaiver,
   type InitiativeWaiverKind,
+  type IntegrationBranchMode,
   type RepoSummary,
+  type RevisionDraftStage,
 } from '../types.ts'
 import { formatClockTime } from '../utils/id.ts'
 import { renderSafeMarkdown } from '../utils/markdown.ts'
@@ -22,8 +26,10 @@ export interface DocumentsPanelProps {
   activeRepo: RepoSummary | null
   canUseInitiatives: boolean
   canUseMvp1?: boolean
+  canUseMvp2?: boolean
   initiativeSummary: InitiativeListItem | null
   detail: InitiativeDetailResponse | null
+  affectedRunningDeliverables?: AffectedRunningDeliverable[]
   activeDocName: string
   docLoading: boolean
   evalBusyByKey?: Record<string, boolean>
@@ -56,6 +62,34 @@ export interface DocumentsPanelProps {
     slug: string
     deliverable: InitiativeDeliverable
     upstreamOptions?: string[]
+  }) => void
+  onOpenCreateRevisionModal?: (opts: {
+    initiativeId: string
+    slug: string
+    activeRevisionId?: string | null
+    defaultDraftStage?: RevisionDraftStage
+    defaultReason?: string
+  }) => void
+  onOpenCancelRevisionModal?: (opts: {
+    initiativeId: string
+    slug: string
+    draftRevisionId: string
+    activeRevisionId?: string | null
+  }) => void
+  onOpenSupersedeModal?: (opts: {
+    initiativeId: string
+    slug: string
+    ticketId: string
+    ticketTitle?: string
+    deliverableId?: string | null
+    oldRevisionId?: string | null
+    targetRevisionId: string
+  }) => void
+  onOpenIntegrationBranchModal?: (opts: {
+    initiativeId: string
+    slug: string
+    currentBranch?: string | null
+    currentMode?: IntegrationBranchMode
   }) => void
 }
 
@@ -224,8 +258,10 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = React.memo(
     activeRepo,
     canUseInitiatives,
     canUseMvp1 = false,
+    canUseMvp2 = false,
     initiativeSummary,
     detail,
+    affectedRunningDeliverables = [],
     activeDocName,
     docLoading,
     evalBusyByKey = {},
@@ -241,6 +277,10 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = React.memo(
     onOpenWaiverModal,
     onApproveGate,
     onOpenRecoveryModal,
+    onOpenCreateRevisionModal,
+    onOpenCancelRevisionModal,
+    onOpenSupersedeModal,
+    onOpenIntegrationBranchModal,
   }) {
     const repoKey = activeRepo?.repoKey ?? ''
     const initId = detail?.initiative.id ?? initiativeSummary?.id ?? ''
@@ -257,6 +297,7 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = React.memo(
     const [expandedDelivId, setExpandedDelivId] = useState<string | null>(null)
     const [expandedReportId, setExpandedReportId] = useState<string | null>(null)
     const [gateNoteById, setGateNoteById] = useState<Record<string, string>>({})
+    const [selectedRevisionId, setSelectedRevisionId] = useState<string | null>(null)
     const [approving, setApproving] = useState(false)
     const [archiving, setArchiving] = useState(false)
     const [sendingFollowup, setSendingFollowup] = useState(false)
@@ -276,6 +317,7 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = React.memo(
         setExpandedDelivId(null)
         setExpandedReportId(null)
         setGateNoteById({})
+        setSelectedRevisionId(null)
         isComposingRef.current = false
       }
     }, [repoKey, initId])
@@ -405,10 +447,106 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = React.memo(
     const waivers = detail?.waivers ?? []
     const allEvals = detail?.evals ?? []
     const deliverables = detail?.deliverables ?? []
+    const allDeliverables = detail?.allDeliverables ?? deliverables
     const gates = detail?.gates ?? []
     const reports = detail?.reports ?? []
     const planGraph = detail?.planGraph ?? null
     const sdlcSource = detail?.sdlcSource
+
+    // MVP-2 data from frozen contract
+    const revisions: InitiativeRevision[] = detail?.revisions ?? []
+    const activeRevision =
+      detail?.activeRevision ??
+      revisions.find((r) => r.status === 'approved') ??
+      null
+    const draftRevision =
+      detail?.draftRevision ??
+      revisions.find((r) => r.status === 'draft') ??
+      null
+    const downstreamFrozen = Boolean(
+      detail?.downstreamFrozen || draftRevision || initiativeSummary?.downstreamFrozen,
+    )
+    const integrationBranch = detail?.integrationBranch ?? (
+      initiativeSummary?.integrationBranchMode && initiativeSummary.integrationBranchMode !== 'none'
+        ? {
+            revisionId: initiativeSummary.activeRevisionId ?? null,
+            branch: initiativeSummary.integrationBranch ?? null,
+            mode: initiativeSummary.integrationBranchMode,
+            createdByHost: initiativeSummary.integrationBranchMode === 'created',
+          }
+        : null
+    )
+    const defaultViewedRevisionId =
+      draftRevision?.revisionId ??
+      activeRevision?.revisionId ??
+      revisions[revisions.length - 1]?.revisionId ??
+      null
+    const viewedRevisionId =
+      selectedRevisionId && revisions.some((r) => r.revisionId === selectedRevisionId)
+        ? selectedRevisionId
+        : defaultViewedRevisionId
+    const viewedRevision =
+      revisions.find((r) => r.revisionId === viewedRevisionId) ?? null
+    const isViewingHistoricalRevision = Boolean(
+      viewedRevision &&
+        defaultViewedRevisionId &&
+        viewedRevision.revisionId !== defaultViewedRevisionId,
+    )
+
+    // Detect in-flight tickets affected by a newer approved revision (e.g., ticket on rev-1 while rev-2 is approved)
+    const affectedTicketsList = (() => {
+      const items: Array<{
+        ticketId: string
+        title: string
+        deliverableId: string | null
+        oldRevisionId: string
+        targetRevisionId: string
+        summary: string
+      }> = []
+      const seen = new Set<string>()
+      const targetRevId = activeRevision?.revisionId ?? null
+      if (targetRevId) {
+        for (const aff of affectedRunningDeliverables) {
+          const lt = linkedTickets.find((t) => t.ticketId === aff.ticketId)
+          if (lt?.supersededByTicketId) continue
+          if (lt && /^(merged|closed|stopped|dropped|cancelled|completed)$/.test(lt.status)) continue
+          seen.add(aff.ticketId)
+          items.push({
+            ticketId: aff.ticketId,
+            title: lt?.title ?? aff.summary,
+            deliverableId: aff.deliverableId,
+            oldRevisionId: aff.oldRevisionId,
+            targetRevisionId: targetRevId,
+            summary: aff.summary,
+          })
+        }
+        for (const lt of linkedTickets) {
+          if (seen.has(lt.ticketId)) continue
+          if (lt.supersededByTicketId) continue
+          if (/^(merged|closed|stopped|dropped|cancelled|completed)$/.test(lt.status)) continue
+          if (lt.revisionId && lt.revisionId !== targetRevId) {
+            seen.add(lt.ticketId)
+            items.push({
+              ticketId: lt.ticketId,
+              title: lt.title,
+              deliverableId: lt.deliverableId ?? null,
+              oldRevisionId: lt.revisionId,
+              targetRevisionId: targetRevId,
+              summary: lt.taskTitle || lt.title,
+            })
+          }
+        }
+      }
+      return items
+    })()
+
+    const affectedTicketIdSet = new Set(affectedTicketsList.map((a) => a.ticketId))
+    const showMvp2Bar = Boolean(
+      canUseMvp2 ||
+        revisions.length > 0 ||
+        (integrationBranch && integrationBranch.mode !== 'none') ||
+        (canUseMvp1 && !canUseMvp2 && stage === 'executing'),
+    )
 
     const docEvals: InitiativeEvalRecord[] = targetGateDocPath
       ? allEvals
@@ -775,6 +913,288 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = React.memo(
         </div>
 
         <div className="doc-scroll">
+          {showMvp2Bar && (
+            <div className="mvp2-rev-bar mvp2-top-banner" data-testid="mvp2-revision-bar">
+              <div className="mvp2-rev-row">
+                <div className="mvp2-rev-pills" role="group" aria-label="不可变修订历史切换">
+                  <span className="dim-meta">修订</span>
+                  {revisions.length > 0 ? (
+                    revisions.map((rev) => {
+                      const active = viewedRevisionId === rev.revisionId
+                      const statusTag =
+                        rev.status === 'draft'
+                          ? `draft${rev.draftStage ? `·${rev.draftStage}` : ''}`
+                          : rev.status === 'approved'
+                            ? '生效'
+                            : rev.status === 'superseded'
+                              ? '历史'
+                              : '取消'
+                      return (
+                        <button
+                          key={rev.id}
+                          type="button"
+                          className={`file-chip mono ${active ? 'active' : ''}`}
+                          style={{ height: 22, padding: '0 6px', fontSize: 11 }}
+                          onClick={() => setSelectedRevisionId(rev.revisionId)}
+                          data-testid={`revision-chip-${rev.revisionId}`}
+                        >
+                          <span
+                            className={`dot ${
+                              rev.status === 'approved'
+                                ? 'green'
+                                : rev.status === 'draft'
+                                  ? 'amber'
+                                  : 'dim'
+                            }`}
+                          />
+                          <span>{rev.revisionId}</span>
+                          <span className="dim-meta">·{statusTag}</span>
+                        </button>
+                      )
+                    })
+                  ) : (
+                    <span className="count-pill mono">rev-1</span>
+                  )}
+                </div>
+
+                <div className="mvp2-rev-actions">
+                  {draftRevision ? (
+                    <button
+                      type="button"
+                      className="flat-btn danger compact-btn"
+                      disabled={!canUseMvp2 || isArchived}
+                      title={!canUseMvp2 ? '当前宿主未启用 MVP-2 (capabilities.mvp2 = false)' : undefined}
+                      onClick={() =>
+                        onOpenCancelRevisionModal?.({
+                          initiativeId: initId,
+                          slug: initSlug,
+                          draftRevisionId: draftRevision.revisionId,
+                          activeRevisionId: activeRevision?.revisionId ?? 'rev-1',
+                        })
+                      }
+                      data-testid="cancel-revision-btn"
+                    >
+                      放弃草稿还原
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="flat-btn subtle compact-btn"
+                      disabled={
+                        !canUseMvp2 ||
+                        isArchived ||
+                        (stage !== 'executing' && !activeRevision)
+                      }
+                      title={
+                        !canUseMvp2
+                          ? '当前宿主未启用 MVP-2 (capabilities.mvp2 = false)'
+                          : stage !== 'executing' && !activeRevision
+                            ? '进入 executing 并产生冻结 rev-1 后可发起新修订'
+                            : '创建新修订草稿并冻结旧版下游解锁'
+                      }
+                      onClick={() =>
+                        onOpenCreateRevisionModal?.({
+                          initiativeId: initId,
+                          slug: initSlug,
+                          activeRevisionId: activeRevision?.revisionId ?? 'rev-1',
+                        })
+                      }
+                      data-testid="create-revision-btn"
+                    >
+                      发起修订
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="mvp2-rev-row">
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
+                  <span
+                    className={`count-pill mono ${
+                      integrationBranch && integrationBranch.mode !== 'none' ? 'accent' : ''
+                    }`}
+                    data-testid="integration-branch-badge"
+                  >
+                    {integrationBranch && integrationBranch.mode !== 'none' && integrationBranch.branch
+                      ? `集成分支: ${integrationBranch.branch} (${
+                          integrationBranch.mode === 'created' ? '宿主创建' : '绑定预建'
+                        })`
+                      : '集成分支: 未启用 (默认分支直提 PR)'}
+                  </span>
+                  {!canUseMvp2 && (
+                    <span className="count-pill" data-testid="doc-mvp2-degraded-pill">
+                      需 MVP-2 宿主
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className="flat-btn subtle compact-btn"
+                  disabled={!canUseMvp2 || isArchived}
+                  title={!canUseMvp2 ? '当前宿主未启用 MVP-2 (capabilities.mvp2 = false)' : undefined}
+                  onClick={() =>
+                    onOpenIntegrationBranchModal?.({
+                      initiativeId: initId,
+                      slug: initSlug,
+                      currentBranch: integrationBranch?.branch ?? null,
+                      currentMode: integrationBranch?.mode ?? 'none',
+                    })
+                  }
+                  data-testid="open-integration-branch-btn"
+                >
+                  {integrationBranch && integrationBranch.mode !== 'none'
+                    ? '管理集成分支'
+                    : '配置集成分支'}
+                </button>
+              </div>
+            </div>
+          )}
+          {downstreamFrozen && (
+            <div className="doc-banner warn mvp2-top-banner" data-testid="revision-frozen-banner">
+              <div className="banner-head-row">
+                <strong>
+                  ⏸ 修订草稿 {draftRevision?.revisionId ?? 'rev-draft'} 起草中
+                  {draftRevision?.draftStage ? ` (${draftRevision.draftStage})` : ''} · 旧版{' '}
+                  {activeRevision?.revisionId ?? 'rev-1'} 待解锁下游已冻结
+                </strong>
+                {draftRevision && canUseMvp2 && !isArchived && (
+                  <button
+                    type="button"
+                    className="doc-banner-chip"
+                    onClick={() =>
+                      onOpenCancelRevisionModal?.({
+                        initiativeId: initId,
+                        slug: initSlug,
+                        draftRevisionId: draftRevision.revisionId,
+                        activeRevisionId: activeRevision?.revisionId ?? 'rev-1',
+                      })
+                    }
+                    data-testid="banner-cancel-revision-btn"
+                  >
+                    放弃草稿还原 →
+                  </button>
+                )}
+              </div>
+              <div>
+                草稿修订期间，旧版 <code className="mono">{activeRevision?.revisionId ?? 'rev-1'}</code>{' '}
+                的未派发下游交付单元不会自动解锁；所有已派发在途工单仍只读挂载原冻结快照且 Mandate 100% 不可变。
+              </div>
+            </div>
+          )}
+
+          {isViewingHistoricalRevision && viewedRevision && (
+            <div className="mvp2-rev-snapshot-card" data-testid="revision-history-card">
+              <div className="banner-head-row">
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <strong className="mono">{viewedRevision.revisionId}</strong>
+                  <span className="count-pill">{viewedRevision.status}</span>
+                  {viewedRevision.planBundleSha256 && (
+                    <span className="mono dim-meta">
+                      bundle={viewedRevision.planBundleSha256.slice(0, 10)}
+                    </span>
+                  )}
+                  {viewedRevision.baseCommit && (
+                    <span className="mono dim-meta">
+                      base={viewedRevision.baseCommit.slice(0, 7)}
+                    </span>
+                  )}
+                </div>
+                {defaultViewedRevisionId && (
+                  <button
+                    type="button"
+                    className="flat-btn subtle compact-btn"
+                    onClick={() => setSelectedRevisionId(defaultViewedRevisionId)}
+                    data-testid="revision-back-latest-btn"
+                  >
+                    返回 {defaultViewedRevisionId}
+                  </button>
+                )}
+              </div>
+              {viewedRevision.reason && (
+                <div style={{ fontSize: 12, color: 'var(--text-2)' }}>
+                  修订说明：{viewedRevision.reason}
+                </div>
+              )}
+              {viewedRevision.snapshotDir && (
+                <div className="mono dim-meta" style={{ fontSize: 11, wordBreak: 'break-all' }}>
+                  冻结快照：{viewedRevision.snapshotDir}（只读浏览 · 零模型调用）
+                </div>
+              )}
+              {(() => {
+                const revDelivs = allDeliverables.filter(
+                  (d) => d.revisionId === viewedRevision.revisionId,
+                )
+                if (revDelivs.length === 0) return null
+                return (
+                  <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+                    {revDelivs.map((rd) => (
+                      <span key={rd.id} className="count-pill mono">
+                        {rd.deliverableId} · {rd.status}
+                        {rd.ticketId ? ` (${rd.ticketId})` : ''}
+                      </span>
+                    ))}
+                  </div>
+                )
+              })()}
+            </div>
+          )}
+
+          {affectedTicketsList.length > 0 && (
+            <div className="doc-banner warn mvp2-top-banner" data-testid="affected-tickets-banner">
+              <div>
+                <strong>
+                  受新修订版（{activeRevision?.revisionId}）影响的在途工单 ({affectedTicketsList.length})：
+                </strong>
+                以下运行中/已暂停工单仍绑定旧版不可变快照（绝不静默改写 Mandate），如需切换至新版请显式替换建新单：
+              </div>
+              <div className="mvp2-affected-list">
+                {affectedTicketsList.map((aff) => (
+                  <div
+                    key={aff.ticketId}
+                    className="mvp2-affected-row"
+                    data-testid={`affected-ticket-row-${aff.ticketId}`}
+                  >
+                    <div className="mvp2-affected-info">
+                      {aff.deliverableId && (
+                        <span className="count-pill accent mono">{aff.deliverableId}</span>
+                      )}
+                      <button
+                        type="button"
+                        className="trace-link-btn mono"
+                        onClick={() => onOpenTicket(aff.ticketId)}
+                      >
+                        {aff.ticketId}
+                      </button>
+                      <span className="count-pill amber mono">
+                        {aff.oldRevisionId} → {aff.targetRevisionId}
+                      </span>
+                      <span className="dim-meta">{aff.summary}</span>
+                    </div>
+                    <button
+                      type="button"
+                      className="flat-btn primary compact-btn"
+                      disabled={!canUseMvp2 || isArchived}
+                      onClick={() =>
+                        onOpenSupersedeModal?.({
+                          initiativeId: initId,
+                          slug: initSlug,
+                          ticketId: aff.ticketId,
+                          ticketTitle: aff.title,
+                          deliverableId: aff.deliverableId,
+                          oldRevisionId: aff.oldRevisionId,
+                          targetRevisionId: aff.targetRevisionId,
+                        })
+                      }
+                      data-testid={`supersede-ticket-btn-${aff.ticketId}`}
+                    >
+                      以 {aff.targetRevisionId} 替换建新单
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {subView === 'docs' ? (
             <>
               <div className="doc-meta">
@@ -1182,20 +1602,36 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = React.memo(
                   data-testid="initiative-linked-tickets"
                 >
                   <span>关联工单</span>
-                  {linkedTickets.map((t) => (
-                    <button
-                      type="button"
-                      key={t.ticketId}
-                      className={`count-pill mono ${t.behindBase ? 'amber' : 'accent'}`}
-                      onClick={() => onOpenTicket(t.ticketId)}
-                      title={`${t.title} (${t.status}) · approval ${t.approvalId}${t.behindBase ? ' · behindBase' : ''}`}
-                      data-testid={`jump-ticket-${t.ticketId}`}
-                    >
-                      {t.deliverableId ? `${t.deliverableId} · ` : ''}
-                      {t.ticketId}
-                      {t.behindBase ? ' ⚠落后' : ''} →
-                    </button>
-                  ))}
+                  {linkedTickets.map((t) => {
+                    const isAffected = affectedTicketIdSet.has(t.ticketId)
+                    return (
+                      <span key={t.ticketId} style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                        <button
+                          type="button"
+                          className={`count-pill mono ${t.behindBase || isAffected ? 'amber' : 'accent'}`}
+                          onClick={() => onOpenTicket(t.ticketId)}
+                          title={`${t.title} (${t.status}) · approval ${t.approvalId}${t.revisionId ? ` · ${t.revisionId}` : ''}${t.behindBase ? ' · behindBase' : ''}`}
+                          data-testid={`jump-ticket-${t.ticketId}`}
+                        >
+                          {t.deliverableId ? `${t.deliverableId} · ` : ''}
+                          {t.ticketId}
+                          {t.revisionId ? ` [${t.revisionId}]` : ''}
+                          {t.behindBase ? ' ⚠落后' : ''}
+                          {isAffected ? ' · 旧版受影响' : ''} →
+                        </button>
+                        {t.supersededByTicketId && (
+                          <button
+                            type="button"
+                            className="count-pill mono"
+                            onClick={() => onOpenTicket(t.supersededByTicketId!)}
+                            data-testid={`superseded-by-link-${t.ticketId}`}
+                          >
+                            已替代→{t.supersededByTicketId}
+                          </button>
+                        )}
+                      </span>
+                    )
+                  })}
                 </div>
               )}
               </div>
@@ -1375,12 +1811,28 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = React.memo(
                           <div className="dag-card-top">
                             <div className="dag-card-title-l">
                               <span className="count-pill accent mono">{d.deliverableId}</span>
+                              {d.deliverableId === 'D-RELEASE' && (
+                                <span className="count-pill green" data-testid="release-deliverable-badge">
+                                  收口发布 PR
+                                </span>
+                              )}
+                              {d.revisionId && (
+                                <span className="count-pill mono">{d.revisionId}</span>
+                              )}
                               <span
                                 className={`count-pill ${deliverableStatusTone(d.status)}`}
                                 data-testid={`deliverable-status-${d.deliverableId}`}
                               >
                                 {deliverableStatusLabel(d.status)}
                               </span>
+                              {d.ticketId && affectedTicketIdSet.has(d.ticketId) && (
+                                <span
+                                  className="count-pill amber"
+                                  data-testid={`deliverable-affected-${d.deliverableId}`}
+                                >
+                                  旧版受新版影响
+                                </span>
+                              )}
                               {d.behindBase && (
                                 <span
                                   className="count-pill amber"
@@ -1447,6 +1899,40 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = React.memo(
                                 打开工单 {d.ticketId} →
                               </button>
                             )}
+                            {d.supersededByTicketId && (
+                              <button
+                                type="button"
+                                className="flat-btn subtle compact-btn mono"
+                                onClick={() => onOpenTicket(d.supersededByTicketId!)}
+                                data-testid={`deliverable-superseded-by-${d.deliverableId}`}
+                              >
+                                替代新单 {d.supersededByTicketId} →
+                              </button>
+                            )}
+                            {d.ticketId &&
+                              affectedTicketIdSet.has(d.ticketId) &&
+                              activeRevision &&
+                              canUseMvp2 &&
+                              !isArchived && (
+                                <button
+                                  type="button"
+                                  className="flat-btn primary compact-btn"
+                                  onClick={() =>
+                                    onOpenSupersedeModal?.({
+                                      initiativeId: initId,
+                                      slug: initSlug,
+                                      ticketId: d.ticketId!,
+                                      ticketTitle: d.summary,
+                                      deliverableId: d.deliverableId,
+                                      oldRevisionId: d.revisionId,
+                                      targetRevisionId: activeRevision.revisionId,
+                                    })
+                                  }
+                                  data-testid={`dag-supersede-btn-${d.deliverableId}`}
+                                >
+                                  以 {activeRevision.revisionId} 替换建新单
+                                </button>
+                              )}
                             {isBlocked && canUseMvp1 && onOpenRecoveryModal && !isArchived && (
                               <button
                                 type="button"

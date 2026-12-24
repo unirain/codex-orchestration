@@ -16,14 +16,19 @@ import {
   type InitiativeGate,
   type InitiativeListItem,
   type InitiativePlanPreviewResponse,
+  type InitiativeRevision,
   type InitiativeSpawnDeliverableInput,
   type InitiativeSpawnTaskInput,
   type InitiativeWaiver,
+  type IntegrationBranchMode,
   type PlanDeliverableNode,
   type PlanGateNode,
   type RepoSummary,
+  type RevisionDraftStage,
   type Role,
   type TicketChangesResponse,
+  type TicketVerificationRecord,
+  type TicketVerifyStatusResponse,
   type TraceResponse,
   type WorkbenchView,
   type WorktreePreflightResult,
@@ -92,6 +97,7 @@ export interface ContractFixtureState {
   planPreviews?: Record<string, InitiativePlanPreviewResponse>
   traces?: Record<string, TraceResponse>
   debugTraces?: Record<string, DebugTraceDetail[]>
+  ticketVerifications?: Record<string, Record<string, TicketVerifyStatusResponse>>
   spawnDelayMs?: number
   spawnStaleError?: boolean
   spawnBaseDriftConflict?: boolean
@@ -1301,6 +1307,649 @@ export function createMvp1FixtureState(): ContractFixtureState {
   return base
 }
 
+export function createMvp2FixtureState(): ContractFixtureState {
+  const base = createMvp1FixtureState()
+  const demoRepo = base.repos[0]
+  demoRepo.capabilities.mvp2 = true
+
+  const wb = base.workbenches.org__demo
+  wb.capabilities.mvp2 = true
+  wb.slots = {
+    worker: { occupied: 2, limit: 4, standardLimit: 3 },
+    design: { active: 1, limit: 2 },
+    evaluator: { active: 1, limit: 2 },
+    researcher: { active: 1, limit: 2 },
+    verifier: { active: 1, limit: 1 },
+  }
+  wb.latencyByRole = {
+    main: { count: 4, totalDurationMs: 2400, avgDurationMs: 600 },
+    design: { count: 3, totalDurationMs: 9600, avgDurationMs: 3200 },
+    worker: { count: 5, totalDurationMs: 42000, avgDurationMs: 8400 },
+    evaluator: { count: 2, totalDurationMs: 6400, avgDurationMs: 3200 },
+    researcher: { count: 2, totalDurationMs: 3800, avgDurationMs: 1900 },
+    'verifier-test': { count: 2, totalDurationMs: 28000, avgDurationMs: 14000 },
+    'verifier-check': { count: 2, totalDurationMs: 5200, avgDurationMs: 2600 },
+  }
+
+  const rev1: InitiativeRevision = {
+    id: 'rev-row-1',
+    initiativeId: 'init-1',
+    revisionNumber: 1,
+    revisionId: 'rev-1',
+    status: 'superseded',
+    draftStage: null,
+    snapshotDir: '.codex/state/initiatives/init-1/revisions/rev-1',
+    planBundleSha256: '4'.repeat(64),
+    baseCommit: '1111111111111111111111111111111111111111',
+    integrationBranch: null,
+    integrationBranchMode: 'none',
+    integrationBranchCreatedByHost: false,
+    reason: 'Initial approved baseline',
+    actor: 'me',
+    createdAt: 1797581000000,
+    updatedAt: 1797581500000,
+    approvedAt: 1797581200000,
+    cancelledAt: null,
+    supersededAt: 1797582100000,
+    idempotencyKey: 'rev-create-1',
+    payloadHash: 'a'.repeat(64),
+  }
+
+  const rev2: InitiativeRevision = {
+    id: 'rev-row-2',
+    initiativeId: 'init-1',
+    revisionNumber: 2,
+    revisionId: 'rev-2',
+    status: 'approved',
+    draftStage: null,
+    snapshotDir: '.codex/state/initiatives/init-1/revisions/rev-2',
+    planBundleSha256: '5'.repeat(64),
+    baseCommit: '2222222222222222222222222222222222222222',
+    integrationBranch: null,
+    integrationBranchMode: 'none',
+    integrationBranchCreatedByHost: false,
+    reason: 'Align schema contract with verifier findings',
+    actor: 'me',
+    createdAt: 1797581900000,
+    updatedAt: 1797582100000,
+    approvedAt: 1797582100000,
+    cancelledAt: null,
+    supersededAt: null,
+    idempotencyKey: 'rev-create-2',
+    payloadHash: 'b'.repeat(64),
+  }
+
+  const init1 = base.initiatives!.org__demo[0]
+  init1.initiative.stage = 'executing'
+  init1.revisions = [rev1, rev2]
+  init1.activeRevision = rev2
+  init1.draftRevision = null
+  init1.downstreamFrozen = false
+  init1.integrationBranch = {
+    revisionId: 'rev-2',
+    branch: null,
+    mode: 'none',
+    createdByHost: false,
+  }
+  init1.allDeliverables = [...(init1.deliverables ?? [])]
+
+  // Update activeInitiatives summary with MVP-2 fields
+  wb.activeInitiatives[0] = {
+    ...wb.activeInitiatives[0],
+    stage: 'executing',
+    activeRevisionId: 'rev-2',
+    draftRevisionId: null,
+    draftStage: null,
+    downstreamFrozen: false,
+    integrationBranch: null,
+    integrationBranchMode: 'none',
+  }
+
+  // ticket-1: in-flight ticket still on rev-1 (affected by rev-2!) AND hit protectedFiles / fail-drift
+  wb.tickets[0] = {
+    ...wb.tickets[0],
+    status: 'blocked',
+    pauseCause: 'verifier_drift',
+    stage: { stage: 'person', action: 'blocked' },
+    revisionId: 'rev-1',
+    supersededByTicketId: null,
+    supersedesTicketId: null,
+    verification: {
+      id: 'vrec-drift-1',
+      stage: 'protected_diff',
+      verdict: 'fail-drift',
+      round: 0,
+      maxRounds: 2,
+      commit: 'aaaa111122223333444455556666777788889999',
+      tree: 'bbbb111122223333444455556666777788889999',
+      bundleSha256: '4'.repeat(64),
+      blockersCount: 1,
+      driftItemsCount: 1,
+      blockers: [
+        {
+          severity: 'BLOCKER',
+          summary: 'Modified protected engine invariant src/core/engine.ts',
+          file: 'src/core/engine.ts',
+        },
+      ],
+      driftItems: [
+        {
+          kind: 'protected_file',
+          summary: '3-dot merge-base diff touched protected pattern src/core/*',
+          file: 'src/core/engine.ts',
+          pattern: 'src/core/*',
+        },
+      ],
+      reportPath: '.codex/state/reviews/vrec-drift-1.md',
+      patchPath: '.codex/state/reviews/vrec-drift-1.patch',
+      waiverId: null,
+      securityViolation: false,
+      activeJobStatus: null,
+      updatedAt: 1797582200000,
+    },
+  }
+
+  // ticket-2: rework fuse tripped (2/2 fail-rework)
+  wb.tickets[1] = {
+    ...wb.tickets[1],
+    initiativeId: 'init-1',
+    initiativeSlug: 'creator-kg',
+    deliverableId: 'D-002',
+    revisionId: 'rev-2',
+    status: 'paused',
+    pauseCause: 'verifier_fuse',
+    stage: { stage: 'person', action: 'blocked' },
+    verification: {
+      id: 'vrec-fuse-2',
+      stage: 'check',
+      verdict: 'fail-rework',
+      round: 2,
+      maxRounds: 2,
+      commit: 'cccc111122223333444455556666777788889999',
+      tree: 'dddd111122223333444455556666777788889999',
+      bundleSha256: '5'.repeat(64),
+      blockersCount: 1,
+      driftItemsCount: 0,
+      blockers: [
+        {
+          severity: 'BLOCKER',
+          summary: 'Missing idempotency conflict check on edge case',
+          file: 'src/paused.ts',
+        },
+      ],
+      driftItems: [],
+      reportPath: '.codex/state/reviews/vrec-fuse-2.md',
+      patchPath: '.codex/state/reviews/vrec-fuse-2.patch',
+      waiverId: null,
+      securityViolation: false,
+      activeJobStatus: null,
+      updatedAt: 1797582250000,
+    },
+  }
+
+  // Replacement chain pair: ticket-old-d1 (rev-1, stopped) -> ticket-new-d1 (rev-2, running, verified pass)
+  wb.tickets.push(
+    {
+      id: 'ticket-old-d1',
+      title: 'D-001: Build schema (rev-1)',
+      status: 'stopped',
+      stage: { stage: 'ended' },
+      initiativeId: 'init-1',
+      initiativeSlug: 'creator-kg',
+      deliverableId: 'D-001',
+      revisionId: 'rev-1',
+      supersededByTicketId: 'ticket-new-d1',
+      supersedesTicketId: null,
+      mandate: { strength: 'explicit', scope: 'rev-1 schema' },
+      pulls: [{ number: 51, settled: false }],
+    },
+    {
+      id: 'ticket-new-d1',
+      title: 'D-001: Build schema (rev-2)',
+      status: 'ready',
+      stage: { stage: 'person', action: 'review' },
+      initiativeId: 'init-1',
+      initiativeSlug: 'creator-kg',
+      deliverableId: 'D-001',
+      revisionId: 'rev-2',
+      supersededByTicketId: null,
+      supersedesTicketId: 'ticket-old-d1',
+      mandate: { strength: 'explicit', scope: 'rev-2 schema' },
+      verification: {
+        id: 'vrec-pass-1',
+        stage: 'check',
+        verdict: 'pass',
+        round: 1,
+        maxRounds: 2,
+        commit: 'eeee111122223333444455556666777788889999',
+        tree: 'ffff111122223333444455556666777788889999',
+        bundleSha256: '5'.repeat(64),
+        blockersCount: 0,
+        driftItemsCount: 0,
+        blockers: [],
+        driftItems: [],
+        reportPath: '.codex/state/reviews/vrec-pass-1.md',
+        patchPath: null,
+        waiverId: null,
+        securityViolation: false,
+        activeJobStatus: null,
+        updatedAt: 1797582300000,
+      },
+    },
+  )
+
+  init1.tickets = [
+    {
+      ...init1.tickets[0],
+      status: 'blocked',
+      revisionId: 'rev-1',
+      deliverableId: 'D-003',
+      supersededByTicketId: null,
+      supersedesTicketId: null,
+      verification: wb.tickets[0].verification,
+    },
+    {
+      ticketId: 'ticket-old-d1',
+      taskTitle: 'D-001: Build schema (rev-1)',
+      approvalId: 'appr-rev1',
+      createdAt: 1797581500000,
+      title: 'D-001: Build schema (rev-1)',
+      status: 'stopped',
+      stage: { stage: 'ended' },
+      deliverableId: 'D-001',
+      revisionId: 'rev-1',
+      supersededByTicketId: 'ticket-new-d1',
+      supersedesTicketId: null,
+    },
+    {
+      ticketId: 'ticket-new-d1',
+      taskTitle: 'D-001: Build schema (rev-2)',
+      approvalId: 'appr-rev2',
+      createdAt: 1797582150000,
+      title: 'D-001: Build schema (rev-2)',
+      status: 'ready',
+      stage: { stage: 'person', action: 'review' },
+      deliverableId: 'D-001',
+      revisionId: 'rev-2',
+      supersededByTicketId: null,
+      supersedesTicketId: 'ticket-old-d1',
+      verification: wb.tickets[3].verification,
+    },
+  ]
+
+  base.changes.org__demo['ticket-1'].files.push({
+    path: 'src/core/engine.ts',
+    status: 'modified',
+    additions: 1,
+    deletions: 0,
+    binary: false,
+  })
+  base.changes.org__demo['ticket-1'].diffs.push({
+    path: 'src/core/engine.ts',
+    patch: '@@ -1,2 +1,3 @@\n export const ENGINE = 1\n+export const unauthorized = true',
+    truncated: false,
+    binary: false,
+  })
+  base.changes.org__demo['ticket-new-d1'] = {
+    ticket: 'ticket-new-d1',
+    state: 'ok',
+    baseCommit: '222222222222',
+    baseBranch: 'master',
+    branch: 'ticket/ticket-new-d1',
+    baseTree: 'tree-new-d1',
+    files: [{ path: 'src/schema.ts', status: 'modified', additions: 4, deletions: 0, binary: false }],
+    diffs: [
+      {
+        path: 'src/schema.ts',
+        patch: '@@ -1,2 +1,4 @@\n export const v = 6\n+export const rev = 2',
+        truncated: false,
+        binary: false,
+      },
+    ],
+    truncated: false,
+  }
+  base.changes.org__demo['ticket-old-d1'] = {
+    ticket: 'ticket-old-d1',
+    state: 'missing',
+    baseCommit: '111111111111',
+    baseBranch: 'master',
+    branch: 'ticket/ticket-old-d1',
+    baseTree: null,
+    files: [],
+    diffs: [],
+    truncated: false,
+  }
+
+  const driftRecord: TicketVerificationRecord = {
+    id: 'vrec-drift-1',
+    ticketId: 'ticket-1',
+    initiativeId: 'init-1',
+    deliverableId: 'D-003',
+    revisionId: 'rev-1',
+    commit: 'aaaa111122223333444455556666777788889999',
+    tree: 'bbbb111122223333444455556666777788889999',
+    bundleSha256: '4'.repeat(64),
+    stage: 'protected_diff',
+    verdict: 'fail-drift',
+    round: 0,
+    blockers: [
+      {
+        severity: 'BLOCKER',
+        summary: 'Modified protected engine invariant src/core/engine.ts',
+        file: 'src/core/engine.ts',
+        recommendation: 'Revert src/core/engine.ts or revise approved spec/plan to rev-2',
+      },
+    ],
+    driftItems: [
+      {
+        kind: 'protected_file',
+        summary: '3-dot merge-base diff touched protected pattern src/core/*',
+        file: 'src/core/engine.ts',
+        pattern: 'src/core/*',
+        evidence: 'git diff --name-only master...HEAD => src/core/engine.ts',
+      },
+    ],
+    commandsRun: ['git diff --name-only master...HEAD'],
+    addedTestFiles: [],
+    whatWasNotChecked: 'Stage 1 & Stage 2 skipped after protectedFiles fail-drift hit',
+    waiverId: null,
+    reportPath: '.codex/state/reviews/vrec-drift-1.md',
+    patchPath: '.codex/state/reviews/vrec-drift-1.patch',
+    report:
+      '## Verifier Drift Audit\nDetected protected file hit on `src/core/engine.ts`.\n<script>window.__vfyXss=true</script>\n[evil](javascript:alert(1))',
+    patchSummary:
+      '### Patch Summary\n<img src=x onerror="window.__vfyXss=true" />\n`src/core/engine.ts` (+1/-0)',
+    threadId: 'cold-vfy-thread-001',
+    model: 'gpt-5.4-mini',
+    securityViolation: false,
+    idempotencyKey: 'vfy-001',
+    payloadHash: 'v'.repeat(64),
+    createdAt: 1797582190000,
+    completedAt: 1797582200000,
+  }
+
+  const stage1PriorRecord: TicketVerificationRecord = {
+    id: 'vrec-stage1-0',
+    ticketId: 'ticket-1',
+    initiativeId: 'init-1',
+    deliverableId: 'D-003',
+    revisionId: 'rev-1',
+    commit: '9999111122223333444455556666777788889999',
+    tree: '8888111122223333444455556666777788889999',
+    bundleSha256: '4'.repeat(64),
+    stage: 'test',
+    verdict: 'pass',
+    round: 1,
+    blockers: [],
+    driftItems: [],
+    commandsRun: ['npm test'],
+    addedTestFiles: ['tests/outer-validate.test.ts'],
+    whatWasNotChecked: 'Real remote GitHub PR API',
+    waiverId: null,
+    reportPath: '.codex/state/reviews/vrec-stage1-0.md',
+    patchPath: '.codex/state/reviews/vrec-stage1-0.patch',
+    report: '## Stage 1 Outer-Loop Tests\nAll 8 outer-loop black-box assertions passed.',
+    patchSummary: 'Added `tests/outer-validate.test.ts` (+42/-0)',
+    threadId: null,
+    model: 'gpt-5.4',
+    securityViolation: false,
+    idempotencyKey: 'vfy-000',
+    payloadHash: 'u'.repeat(64),
+    createdAt: 1797582100000,
+    completedAt: 1797582140000,
+  }
+
+  const fuseRecord: TicketVerificationRecord = {
+    id: 'vrec-fuse-2',
+    ticketId: 'ticket-2',
+    initiativeId: 'init-1',
+    deliverableId: 'D-002',
+    revisionId: 'rev-2',
+    commit: 'cccc111122223333444455556666777788889999',
+    tree: 'dddd111122223333444455556666777788889999',
+    bundleSha256: '5'.repeat(64),
+    stage: 'check',
+    verdict: 'fail-rework',
+    round: 2,
+    blockers: [
+      {
+        severity: 'BLOCKER',
+        summary: 'Missing idempotency conflict check on edge case',
+        file: 'src/paused.ts',
+        recommendation: 'Return 409 IDEMPOTENCY_CONFLICT when payload differs',
+      },
+    ],
+    driftItems: [],
+    commandsRun: ['npm test'],
+    addedTestFiles: ['tests/idempotency-edge.test.ts'],
+    whatWasNotChecked: 'Load testing',
+    waiverId: null,
+    reportPath: '.codex/state/reviews/vrec-fuse-2.md',
+    patchPath: '.codex/state/reviews/vrec-fuse-2.patch',
+    report: '## Round 2/2 Check\nRework fuse tripped after 2 rounds.',
+    patchSummary: 'Outer-loop edge test added.',
+    threadId: 'cold-vfy-thread-002',
+    model: 'gpt-5.4-mini',
+    securityViolation: false,
+    idempotencyKey: 'vfy-002',
+    payloadHash: 'f'.repeat(64),
+    createdAt: 1797582210000,
+    completedAt: 1797582250000,
+  }
+
+  base.ticketVerifications = {
+    org__demo: {
+      'ticket-1': {
+        ok: true,
+        ticketId: 'ticket-1',
+        initiativeId: 'init-1',
+        deliverableId: 'D-003',
+        revisionId: 'rev-1',
+        reworkRounds: 1,
+        maxReworkRounds: 2,
+        activeJob: null,
+        latest: driftRecord,
+        records: [driftRecord, stage1PriorRecord],
+        gate: {
+          allowed: false,
+          reason: 'VERIFICATION_REQUIRED',
+          verification: driftRecord,
+          waiverId: null,
+        },
+        verifierActive: 1,
+        verifierQueued: 0,
+      },
+      'ticket-2': {
+        ok: true,
+        ticketId: 'ticket-2',
+        initiativeId: 'init-1',
+        deliverableId: 'D-002',
+        revisionId: 'rev-2',
+        reworkRounds: 2,
+        maxReworkRounds: 2,
+        activeJob: null,
+        latest: fuseRecord,
+        records: [fuseRecord],
+        gate: {
+          allowed: false,
+          reason: 'VERIFICATION_REQUIRED',
+          verification: fuseRecord,
+          waiverId: null,
+        },
+        verifierActive: 0,
+        verifierQueued: 0,
+      },
+      'ticket-new-d1': {
+        ok: true,
+        ticketId: 'ticket-new-d1',
+        initiativeId: 'init-1',
+        deliverableId: 'D-001',
+        revisionId: 'rev-2',
+        reworkRounds: 1,
+        maxReworkRounds: 2,
+        activeJob: null,
+        latest: {
+          ...stage1PriorRecord,
+          id: 'vrec-pass-1',
+          ticketId: 'ticket-new-d1',
+          deliverableId: 'D-001',
+          revisionId: 'rev-2',
+          stage: 'check',
+          verdict: 'pass',
+          report: '## Stage 2 Check\nVerified clean against rev-2 specification.',
+        },
+        records: [
+          {
+            ...stage1PriorRecord,
+            id: 'vrec-pass-1',
+            ticketId: 'ticket-new-d1',
+            deliverableId: 'D-001',
+            revisionId: 'rev-2',
+            stage: 'check',
+            verdict: 'pass',
+            report: '## Stage 2 Check\nVerified clean against rev-2 specification.',
+          },
+        ],
+        gate: {
+          allowed: true,
+          reason: 'verified',
+          verification: null,
+          waiverId: null,
+        },
+        verifierActive: 0,
+        verifierQueued: 0,
+      },
+    },
+  }
+
+  // Add an MVP-1-only host (capabilities.mvp1 = true, capabilities.mvp2 = false) to verify MVP-2 graceful degradation
+  base.repos.push({
+    repoKey: 'org__mvp1only',
+    repository: 'org/mvp1-only',
+    state: 'connected',
+    defaultSelected: false,
+    legacy: false,
+    capabilities: {
+      workbenchView: true,
+      activity: true,
+      changes: true,
+      review: true,
+      retry: true,
+      grantCheck: true,
+      initiatives: true,
+      mvp1: true,
+      mvp2: false,
+    },
+    instanceId: 'inst-mvp1-only',
+    remoteWrites: true,
+    githubAccount: 'bot-account',
+    runningTickets: 1,
+    activeInitiatives: 1,
+    attentionCount: 0,
+    faultCount: 0,
+  })
+
+  base.workbenches.org__mvp1only = {
+    version: 1,
+    legacy: false,
+    capabilities: {
+      workbenchView: true,
+      activity: true,
+      changes: true,
+      review: true,
+      retry: true,
+      grantCheck: true,
+      initiatives: true,
+      mvp1: true,
+      mvp2: false,
+    },
+    stream: 'stream-mvp1-only',
+    repo: 'org/mvp1-only',
+    instanceId: 'inst-mvp1-only',
+    remoteWrites: true,
+    githubAccount: 'bot-account',
+    sdlcSource: wb.sdlcSource,
+    slots: {
+      worker: { occupied: 1, limit: 4, standardLimit: 3 },
+      design: { active: 0, limit: 2 },
+      evaluator: { active: 0, limit: 2 },
+    },
+    tokens: { main: 400, design: 600, worker: 1200, evaluator: 300 },
+    usageByRole: { main: 400, design: 600, worker: 1200, evaluator: 300 },
+    models: { main: 'gpt-5.4', design: 'deepseek-reasoner', worker: 'gpt-5.4', evaluator: 'gpt-5.4-mini' },
+    tickets: [
+      {
+        id: 'mvp1-ticket-1',
+        title: 'MVP-1 Deliverable Ticket',
+        status: 'running',
+        stage: { stage: 'working' },
+        deliverableId: 'D-001',
+        initiativeId: 'init-mvp1',
+        initiativeSlug: 'legacy-mvp1',
+      },
+    ],
+    activeInitiatives: [
+      {
+        id: 'init-mvp1',
+        title: 'MVP-1 仅支持旧宿主主题',
+        slug: 'legacy-mvp1',
+        stage: 'executing',
+        docCount: 1,
+        pendingApproval: false,
+        ticketIds: ['mvp1-ticket-1'],
+        updatedAt: 1797582000000,
+      },
+    ],
+    latestActivitySeq: 0,
+    latestChatSeq: 0,
+    faults: [],
+  }
+  base.chatEvents.org__mvp1only = []
+  base.activities.org__mvp1only = []
+  base.changes.org__mvp1only = {
+    'mvp1-ticket-1': {
+      ticket: 'mvp1-ticket-1',
+      state: 'ok',
+      baseCommit: '1234567',
+      baseBranch: 'master',
+      branch: 'ticket/mvp1-ticket-1',
+      baseTree: 'tree-mvp1-1',
+      files: [{ path: 'src/a.ts', status: 'modified', additions: 1, deletions: 0, binary: false }],
+      diffs: [{ path: 'src/a.ts', patch: '@@ -1,1 +1,2 @@\n export const a = 1\n+export const b = 2', truncated: false, binary: false }],
+      truncated: false,
+    },
+  }
+  base.initiatives!.org__mvp1only = [
+    {
+      repo: 'org/mvp1-only',
+      initiative: {
+        id: 'init-mvp1',
+        title: 'MVP-1 仅支持旧宿主主题',
+        slug: 'legacy-mvp1',
+        stage: 'executing',
+        createdAt: 1797581000000,
+        updatedAt: 1797582000000,
+        archivedAt: null,
+      },
+      docs: [
+        {
+          filename: 'plan.md',
+          path: 'docs/initiatives/legacy-mvp1/plan.md',
+          bytes: 80,
+          sha256: '7'.repeat(64),
+          content: '# Plan\nMVP-1 only host.',
+          approvalStatus: 'valid',
+        },
+      ],
+      approvals: [],
+      tickets: [],
+      turns: [],
+    },
+  ]
+
+  return base
+}
+
 export function createContractHarness(state: ContractFixtureState = createDefaultFixtureState()) {
   const calls: RecordedCall[] = []
   const sockets: MockEventSource[] = []
@@ -1728,6 +2377,7 @@ export function createContractHarness(state: ContractFixtureState = createDefaul
         repo: repo.repository,
         provider: 'deepseek',
         usageByRole: state.workbenches[repoKey]?.usageByRole,
+        latencyByRole: state.workbenches[repoKey]?.latencyByRole,
         traces: list,
       })
     }
@@ -2490,6 +3140,486 @@ export function createContractHarness(state: ContractFixtureState = createDefaul
       })
     }
 
+    // ================= MVP-2 FROZEN CONTRACT MOCK ROUTES =================
+
+    const initRevCreateMatch = /^initiatives\/([^/]+)\/revisions$/.exec(subPath)
+    if (method === 'POST' && initRevCreateMatch) {
+      if (repo.legacy || !repo.capabilities.mvp2) {
+        return jsonResponse(422, {
+          code: 'LEGACY_HOST',
+          error: 'Connected host does not support MVP-2 revision/verification/integration-branch commands',
+        })
+      }
+      const idOrSlug = decodeURIComponent(initRevCreateMatch[1])
+      const detail = (state.initiatives?.[repoKey] ?? []).find(
+        (d) => d.initiative.id === idOrSlug || d.initiative.slug === idOrSlug,
+      )
+      if (!detail) return jsonResponse(404, { code: 'INITIATIVE_NOT_FOUND', error: 'Unknown initiative' })
+      if (detail.draftRevision) {
+        return jsonResponse(409, {
+          code: 'DRAFT_REVISION_ALREADY_EXISTS',
+          error: 'An active draft revision is already open',
+        })
+      }
+      const existingRevs = detail.revisions ?? []
+      const nextNum =
+        existingRevs.reduce((max, r) => Math.max(max, r.revisionNumber), 0) + 1
+      const frozenRev =
+        detail.activeRevision ??
+        existingRevs.find((r) => r.status === 'approved') ?? {
+          id: 'rev-row-base',
+          initiativeId: detail.initiative.id,
+          revisionNumber: Math.max(1, nextNum - 1),
+          revisionId: `rev-${Math.max(1, nextNum - 1)}`,
+          status: 'approved' as const,
+          draftStage: null,
+          snapshotDir: `.codex/state/initiatives/${detail.initiative.id}/revisions/rev-${Math.max(1, nextNum - 1)}`,
+          planBundleSha256: detail.planBundleSha256 ?? '5'.repeat(64),
+          baseCommit: '2222222222222222222222222222222222222222',
+          integrationBranch: detail.integrationBranch?.branch ?? null,
+          integrationBranchMode: detail.integrationBranch?.mode ?? 'none',
+          integrationBranchCreatedByHost: Boolean(detail.integrationBranch?.createdByHost),
+          reason: null,
+          actor: 'me',
+          createdAt: Date.now() - 10000,
+          updatedAt: Date.now() - 10000,
+          approvedAt: Date.now() - 10000,
+          cancelledAt: null,
+          supersededAt: null,
+          idempotencyKey: null,
+          payloadHash: null,
+        }
+      const newRev: InitiativeRevision = {
+        id: `rev-row-${nextNum}`,
+        initiativeId: detail.initiative.id,
+        revisionNumber: nextNum,
+        revisionId: `rev-${nextNum}`,
+        status: 'draft',
+        draftStage: (typeof parsedBody?.draftStage === 'string'
+          ? parsedBody.draftStage
+          : 'spec') as RevisionDraftStage,
+        snapshotDir: null,
+        planBundleSha256: null,
+        baseCommit: typeof parsedBody?.baseCommit === 'string' ? parsedBody.baseCommit : null,
+        integrationBranch: detail.integrationBranch?.branch ?? null,
+        integrationBranchMode: detail.integrationBranch?.mode ?? 'none',
+        integrationBranchCreatedByHost: Boolean(detail.integrationBranch?.createdByHost),
+        reason: typeof parsedBody?.reason === 'string' ? parsedBody.reason : null,
+        actor: typeof parsedBody?.actor === 'string' ? parsedBody.actor : 'me',
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        approvedAt: null,
+        cancelledAt: null,
+        supersededAt: null,
+        idempotencyKey: String(parsedBody?.id ?? ''),
+        payloadHash: 'r'.repeat(64),
+      }
+      detail.revisions = [...existingRevs, newRev]
+      detail.draftRevision = newRev
+      detail.activeRevision = frozenRev
+      detail.downstreamFrozen = true
+      const wbSummary = state.workbenches[repoKey]?.activeInitiatives.find(
+        (i) => i.id === detail.initiative.id,
+      )
+      if (wbSummary) {
+        wbSummary.draftRevisionId = newRev.revisionId
+        wbSummary.draftStage = newRev.draftStage
+        wbSummary.downstreamFrozen = true
+      }
+      return jsonResponse(200, {
+        ok: true,
+        id: parsedBody?.id,
+        initiativeId: detail.initiative.id,
+        slug: detail.initiative.slug,
+        stage: detail.initiative.stage,
+        revision: newRev,
+        frozenRevision: frozenRev,
+        downstreamFrozen: true,
+      })
+    }
+
+    const initRevCancelMatch = /^initiatives\/([^/]+)\/revisions\/cancel$/.exec(subPath)
+    if (method === 'POST' && initRevCancelMatch) {
+      if (repo.legacy || !repo.capabilities.mvp2) {
+        return jsonResponse(422, {
+          code: 'LEGACY_HOST',
+          error: 'Connected host does not support MVP-2 revision/verification/integration-branch commands',
+        })
+      }
+      const idOrSlug = decodeURIComponent(initRevCancelMatch[1])
+      const detail = (state.initiatives?.[repoKey] ?? []).find(
+        (d) => d.initiative.id === idOrSlug || d.initiative.slug === idOrSlug,
+      )
+      if (!detail) return jsonResponse(404, { code: 'INITIATIVE_NOT_FOUND', error: 'Unknown initiative' })
+      if (!detail.draftRevision) {
+        return jsonResponse(409, {
+          code: 'NO_ACTIVE_DRAFT_REVISION',
+          error: 'No active draft revision to cancel',
+        })
+      }
+      const cancelled: InitiativeRevision = {
+        ...detail.draftRevision,
+        status: 'cancelled',
+        cancelledAt: Date.now(),
+        updatedAt: Date.now(),
+      }
+      detail.revisions = (detail.revisions ?? []).map((r) =>
+        r.revisionId === cancelled.revisionId ? cancelled : r,
+      )
+      detail.draftRevision = null
+      detail.downstreamFrozen = false
+      const restored =
+        detail.activeRevision ??
+        (detail.revisions ?? []).find((r) => r.status === 'approved') ??
+        cancelled
+      const wbSummary = state.workbenches[repoKey]?.activeInitiatives.find(
+        (i) => i.id === detail.initiative.id,
+      )
+      if (wbSummary) {
+        wbSummary.draftRevisionId = null
+        wbSummary.draftStage = null
+        wbSummary.downstreamFrozen = false
+      }
+      return jsonResponse(200, {
+        ok: true,
+        id: parsedBody?.id,
+        initiativeId: detail.initiative.id,
+        slug: detail.initiative.slug,
+        cancelledRevision: cancelled,
+        restoredRevision: restored,
+        restoredFiles: ['spec.md', 'plan.md'],
+        removedFiles: ['plans/tasks/TASK-DRAFT.md'],
+        downstreamFrozen: false,
+        unlockedDeliverables: [],
+        blockedDeliverables: [],
+      })
+    }
+
+    const initSupersedeMatch = /^initiatives\/([^/]+)\/tickets\/([^/]+)\/supersede$/.exec(subPath)
+    if (method === 'POST' && initSupersedeMatch) {
+      if (repo.legacy || !repo.capabilities.mvp2) {
+        return jsonResponse(422, {
+          code: 'LEGACY_HOST',
+          error: 'Connected host does not support MVP-2 revision/verification/integration-branch commands',
+        })
+      }
+      const idOrSlug = decodeURIComponent(initSupersedeMatch[1])
+      const oldTicketId = decodeURIComponent(initSupersedeMatch[2])
+      const detail = (state.initiatives?.[repoKey] ?? []).find(
+        (d) => d.initiative.id === idOrSlug || d.initiative.slug === idOrSlug,
+      )
+      if (!detail) return jsonResponse(404, { code: 'INITIATIVE_NOT_FOUND', error: 'Unknown initiative' })
+      const reason = String(parsedBody?.reason ?? '').trim()
+      if (!reason) {
+        return jsonResponse(400, { code: 'INVALID_ARGUMENT', error: 'reason is required' })
+      }
+      const targetRevisionId = String(
+        parsedBody?.targetRevisionId ?? detail.activeRevision?.revisionId ?? 'rev-2',
+      )
+      const includePriorPatch = parsedBody?.includePriorPatch !== false
+      const newTicketId = `ticket-sup-${oldTicketId}`
+      const wb = state.workbenches[repoKey]
+      const oldWbTicket = wb?.tickets.find((t) => t.id === oldTicketId)
+      if (oldWbTicket?.status === 'merged') {
+        return jsonResponse(409, {
+          code: 'TICKET_ALREADY_MERGED',
+          error: 'Cannot supersede an already merged ticket',
+        })
+      }
+      const oldRevId = oldWbTicket?.revisionId ?? 'rev-1'
+      const delivId = oldWbTicket?.deliverableId ?? null
+      if (oldWbTicket) {
+        oldWbTicket.status = 'stopped'
+        oldWbTicket.stage = { stage: 'ended' }
+        oldWbTicket.supersededByTicketId = newTicketId
+      }
+      wb?.tickets.push({
+        id: newTicketId,
+        title: `${oldWbTicket?.title ?? oldTicketId} (${targetRevisionId})`,
+        status: 'queued',
+        stage: { stage: 'working', action: 'queued' },
+        initiativeId: detail.initiative.id,
+        initiativeSlug: detail.initiative.slug,
+        deliverableId: delivId,
+        revisionId: targetRevisionId,
+        supersededByTicketId: null,
+        supersedesTicketId: oldTicketId,
+      })
+      const oldLink = detail.tickets.find((t) => t.ticketId === oldTicketId)
+      if (oldLink) {
+        oldLink.status = 'stopped'
+        oldLink.stage = { stage: 'ended' }
+        oldLink.supersededByTicketId = newTicketId
+      }
+      detail.tickets.push({
+        ticketId: newTicketId,
+        taskTitle: `${oldLink?.taskTitle ?? oldTicketId} (${targetRevisionId})`,
+        approvalId: 'appr-sup',
+        createdAt: Date.now(),
+        title: `${oldLink?.title ?? oldTicketId} (${targetRevisionId})`,
+        status: 'queued',
+        stage: { stage: 'working', action: 'queued' },
+        deliverableId: delivId,
+        revisionId: targetRevisionId,
+        supersededByTicketId: null,
+        supersedesTicketId: oldTicketId,
+      })
+      for (const d of detail.deliverables ?? []) {
+        if (d.ticketId === oldTicketId) {
+          d.supersededByTicketId = newTicketId
+        }
+      }
+      return jsonResponse(200, {
+        ok: true,
+        id: parsedBody?.id,
+        initiativeId: detail.initiative.id,
+        oldTicketId,
+        newTicketId,
+        oldRevisionId: oldRevId,
+        targetRevisionId,
+        deliverableId: delivId,
+        stopped: true,
+        remotePrClosed: false,
+        remoteBranchDeleted: false,
+        priorPatchPath: includePriorPatch ? '.codex/state/handoff/prior-attempt/patch.diff' : null,
+        handoffPriorPatch: includePriorPatch ? 'prior-attempt/patch.diff' : null,
+        priorPatchBytes: includePriorPatch ? 1024 : 0,
+        priorPatchTruncated: false,
+        reason,
+        actor: 'me',
+        createdAt: Date.now(),
+      })
+    }
+
+    const initIbMatch = /^initiatives\/([^/]+)\/integration-branch$/.exec(subPath)
+    if (method === 'POST' && initIbMatch) {
+      if (repo.legacy || !repo.capabilities.mvp2) {
+        return jsonResponse(422, {
+          code: 'LEGACY_HOST',
+          error: 'Connected host does not support MVP-2 revision/verification/integration-branch commands',
+        })
+      }
+      const idOrSlug = decodeURIComponent(initIbMatch[1])
+      const detail = (state.initiatives?.[repoKey] ?? []).find(
+        (d) => d.initiative.id === idOrSlug || d.initiative.slug === idOrSlug,
+      )
+      if (!detail) return jsonResponse(404, { code: 'INITIATIVE_NOT_FOUND', error: 'Unknown initiative' })
+      const action = String(parsedBody?.action ?? '') as 'create' | 'attach' | 'disable'
+      const wb = state.workbenches[repoKey]
+      const remoteWrites = Boolean(wb?.remoteWrites ?? repo.remoteWrites)
+      const account = wb?.githubAccount ?? repo.githubAccount ?? null
+      const branch =
+        typeof parsedBody?.branch === 'string' && parsedBody.branch.trim()
+          ? parsedBody.branch.trim()
+          : action === 'create'
+            ? `initiative/${detail.initiative.slug}`
+            : null
+
+      if (action === 'create' && !remoteWrites) {
+        return jsonResponse(403, {
+          code: 'GRANT_REQUIRED',
+          error: 'GRANT_REQUIRED: active remote write grant required to create integration branch',
+        })
+      }
+      if (action === 'create' || action === 'attach') {
+        const confirm = parsedBody?.confirm as Record<string, unknown> | undefined
+        if (
+          !confirm ||
+          confirm.repository !== repo.repository ||
+          confirm.account !== account ||
+          confirm.branch !== branch
+        ) {
+          return jsonResponse(403, {
+            code: 'CONFIRMATION_REQUIRED',
+            error: 'CONFIRMATION_REQUIRED: confirmation payload { repository, account, branch } mismatch',
+          })
+        }
+      }
+      const nextMode: IntegrationBranchMode =
+        action === 'create' ? 'created' : action === 'attach' ? 'attached' : 'none'
+      detail.integrationBranch = {
+        revisionId: detail.activeRevision?.revisionId ?? 'rev-1',
+        branch: action === 'disable' ? null : branch,
+        mode: nextMode,
+        createdByHost: action === 'create',
+      }
+      const wbSummary = wb?.activeInitiatives.find((i) => i.id === detail.initiative.id)
+      if (wbSummary) {
+        wbSummary.integrationBranch = detail.integrationBranch.branch
+        wbSummary.integrationBranchMode = nextMode
+      }
+      return jsonResponse(200, {
+        ok: true,
+        id: parsedBody?.id,
+        initiativeId: detail.initiative.id,
+        slug: detail.initiative.slug,
+        action,
+        integrationBranch: detail.integrationBranch.branch,
+        mode: nextMode,
+        createdByHost: action === 'create',
+        baseCommit: typeof parsedBody?.baseCommit === 'string' ? parsedBody.baseCommit : null,
+        ref: action === 'disable' ? null : `refs/heads/${branch}`,
+        repository: repo.repository,
+        account,
+      })
+    }
+
+    const ticketVerifyMatch = /^tickets\/([^/]+)\/verify$/.exec(subPath)
+    if (ticketVerifyMatch) {
+      if (repo.legacy || !repo.capabilities.mvp2) {
+        return jsonResponse(422, {
+          code: 'LEGACY_HOST',
+          error: 'Connected host does not support MVP-2 revision/verification/integration-branch commands',
+        })
+      }
+      const ticketId = decodeURIComponent(ticketVerifyMatch[1])
+      if (method === 'GET') {
+        const existing = state.ticketVerifications?.[repoKey]?.[ticketId]
+        if (existing) return jsonResponse(200, existing)
+        return jsonResponse(200, {
+          ok: true,
+          ticketId,
+          initiativeId: null,
+          deliverableId: null,
+          revisionId: null,
+          reworkRounds: 0,
+          maxReworkRounds: 2,
+          activeJob: null,
+          latest: null,
+          records: [],
+          gate: {
+            allowed: false,
+            reason: 'VERIFICATION_REQUIRED',
+            verification: null,
+            waiverId: null,
+          },
+          verifierActive: 0,
+          verifierQueued: 0,
+        })
+      }
+      if (method === 'POST') {
+        const action = String(parsedBody?.action ?? '')
+        if (!state.ticketVerifications) state.ticketVerifications = {}
+        if (!state.ticketVerifications[repoKey]) state.ticketVerifications[repoKey] = {}
+        const cur = state.ticketVerifications[repoKey][ticketId] ?? {
+          ok: true as const,
+          ticketId,
+          initiativeId: null,
+          deliverableId: null,
+          revisionId: null,
+          reworkRounds: 0,
+          maxReworkRounds: 2,
+          activeJob: null,
+          latest: null,
+          records: [],
+          gate: null,
+          verifierActive: 0,
+          verifierQueued: 0,
+        }
+        if (action === 'run') {
+          const runId = `vrun-${Date.now().toString(36)}`
+          cur.activeJob = {
+            runId,
+            commitSha: cur.latest?.commit ?? 'aaaa111122223333444455556666777788889999',
+            treeSha: cur.latest?.tree ?? 'bbbb111122223333444455556666777788889999',
+            bundleSha256: cur.latest?.bundleSha256 ?? '5'.repeat(64),
+            state: 'queued',
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+          }
+          cur.verifierQueued = 1
+          state.ticketVerifications[repoKey][ticketId] = cur
+          return jsonResponse(200, {
+            ok: true,
+            id: parsedBody?.id,
+            runId,
+            ticketId,
+            status: 'queued',
+            commit: cur.activeJob.commitSha,
+            tree: cur.activeJob.treeSha,
+            bundleSha256: cur.activeJob.bundleSha256,
+          })
+        }
+        if (action === 'waive') {
+          const reason = String(parsedBody?.reason ?? '').trim()
+          if (!reason) {
+            return jsonResponse(400, { code: 'INVALID_ARGUMENT', error: 'reason is required' })
+          }
+          const waiverId = String(parsedBody?.waiverId ?? `W-vfy-${Date.now().toString(36)}`)
+          const waivedRec: TicketVerificationRecord = {
+            id: `vrec-waive-${Date.now().toString(36)}`,
+            ticketId,
+            initiativeId: cur.initiativeId,
+            deliverableId: cur.deliverableId,
+            revisionId: cur.revisionId,
+            commit: String(parsedBody?.commit ?? cur.latest?.commit ?? 'aaaa111122223333444455556666777788889999'),
+            tree: String(parsedBody?.tree ?? cur.latest?.tree ?? 'bbbb111122223333444455556666777788889999'),
+            bundleSha256: String(parsedBody?.bundleSha256 ?? cur.latest?.bundleSha256 ?? '5'.repeat(64)),
+            stage: 'waived',
+            verdict: 'waived',
+            round: cur.reworkRounds,
+            blockers: [],
+            driftItems: [],
+            commandsRun: [],
+            addedTestFiles: [],
+            whatWasNotChecked: `Explicit human waiver: ${reason}`,
+            waiverId,
+            reportPath: null,
+            patchPath: null,
+            report: `## Verification Waived\nReason: ${reason}`,
+            threadId: null,
+            model: null,
+            securityViolation: false,
+            idempotencyKey: String(parsedBody?.id ?? ''),
+            payloadHash: 'w'.repeat(64),
+            createdAt: Date.now(),
+            completedAt: Date.now(),
+          }
+          cur.latest = waivedRec
+          cur.records = [waivedRec, ...cur.records]
+          cur.activeJob = null
+          cur.gate = {
+            allowed: true,
+            reason: 'waived',
+            verification: waivedRec,
+            waiverId,
+          }
+          state.ticketVerifications[repoKey][ticketId] = cur
+          const wbTicket = state.workbenches[repoKey]?.tickets.find((t) => t.id === ticketId)
+          if (wbTicket) {
+            wbTicket.verification = {
+              id: waivedRec.id,
+              stage: 'waived',
+              verdict: 'waived',
+              round: cur.reworkRounds,
+              maxRounds: 2,
+              commit: waivedRec.commit,
+              tree: waivedRec.tree,
+              bundleSha256: waivedRec.bundleSha256,
+              blockersCount: 0,
+              driftItemsCount: 0,
+              blockers: [],
+              driftItems: [],
+              reportPath: null,
+              patchPath: null,
+              waiverId,
+              securityViolation: false,
+              activeJobStatus: null,
+              updatedAt: waivedRec.createdAt,
+            }
+          }
+          return jsonResponse(200, {
+            ok: true,
+            id: parsedBody?.id,
+            ticketId,
+            waiverId,
+            verification: waivedRec,
+          })
+        }
+        return jsonResponse(400, { code: 'INVALID_ARGUMENT', error: `Unsupported action: ${action}` })
+      }
+    }
+
     return jsonResponse(404, { code: 'NOT_FOUND', error: `Unhandled ${method} ${subPath}` })
   }
 
@@ -2506,6 +3636,7 @@ export function createContractHarness(state: ContractFixtureState = createDefaul
     calls,
     sockets,
     apiClient,
+    fetchMock,
     eventSourceFactory,
   }
 }
