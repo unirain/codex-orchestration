@@ -11,8 +11,12 @@ import {
   ConflictModal,
   DeliverableRecoveryModal,
   GrantModal,
+  IntegrationBranchModal,
   RemoveProjectModal,
+  RevisionActionModal,
   SpawnTicketsModal,
+  SupersedeTicketModal,
+  VerifyWaiverModal,
   WaiverModal,
 } from './components/Modals.tsx'
 import { Sidebar } from './components/Sidebar.tsx'
@@ -220,6 +224,12 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
         if (store.spawnModal.open && !store.spawnModal.submitting) store.closeSpawnModal()
         if (store.waiverModal.open && !store.waiverModal.submitting) store.closeWaiverModal()
         if (store.recoveryModal.open && !store.recoveryModal.submitting) store.closeRecoveryModal()
+        if (store.revisionModal.open && !store.revisionModal.submitting) store.closeRevisionModal()
+        if (store.supersedeModal.open && !store.supersedeModal.submitting) store.closeSupersedeModal()
+        if (store.integrationBranchModal.open && !store.integrationBranchModal.submitting)
+          store.closeIntegrationBranchModal()
+        if (store.verifyWaiverModal.open && !store.verifyWaiverModal.submitting)
+          store.closeVerifyWaiverModal()
         if (store.addProjectModal.open && !store.addProjectModal.submitting) store.closeAddProjectModal()
         if (store.removeProjectModal.open && !store.removeProjectModal.submitting) store.closeRemoveProjectModal()
         if (store.traceModal.open) store.closeTraceModal()
@@ -514,8 +524,16 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
                 activeRepo={store.activeRepo}
                 canUseInitiatives={store.canUseInitiatives}
                 canUseMvp1={store.canUseMvp1}
+                canUseMvp2={store.canUseMvp2}
                 initiativeSummary={store.activeInitiativeSummary}
                 detail={store.activeInitiativeDetail}
+                affectedRunningDeliverables={
+                  store.activeInitiativeDetail
+                    ? (store.activeData.affectedRunningByInit[
+                        store.activeInitiativeDetail.initiative.id
+                      ] ?? [])
+                    : []
+                }
                 activeDocName={store.activeDocName}
                 docLoading={store.docLoading}
                 evalBusyByKey={store.evalBusyByKey}
@@ -531,10 +549,15 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
                 onOpenWaiverModal={store.openWaiverModal}
                 onApproveGate={store.approveInitiativeGate}
                 onOpenRecoveryModal={store.openRecoveryModal}
+                onOpenCreateRevisionModal={store.openCreateRevisionModal}
+                onOpenCancelRevisionModal={store.openCancelRevisionModal}
+                onOpenSupersedeModal={store.openSupersedeModal}
+                onOpenIntegrationBranchModal={store.openIntegrationBranchModal}
               />
             ) : store.activeTab === 'diff' ? (
               <DiffPanel
                 activeRepo={store.activeRepo}
+                canUseMvp2={store.canUseMvp2}
                 ticket={store.activeTicket}
                 changes={store.activeChanges}
                 changesLoading={store.changesLoading}
@@ -543,6 +566,11 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
                 activeFilePath={store.activeFilePath}
                 stagedComments={stagedComments}
                 reviewBusy={reviewBusy}
+                verifyStatus={store.activeTicketVerify}
+                verifyLoading={store.verifyLoading}
+                verifyBusy={Boolean(
+                  store.activeTicket && store.verifyBusyByTicket[store.activeTicket.id],
+                )}
                 onToggleDiffMode={() =>
                   store.setDiffMode((m) => (m === 'unified' ? 'split' : 'unified'))
                 }
@@ -552,12 +580,34 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
                 onUpdateComment={handleUpdateComment}
                 onDeleteComment={handleDeleteComment}
                 onSubmitReview={() => void store.submitStagedReview()}
+                onRefreshVerify={
+                  store.activeRepo && store.activeTicket
+                    ? () =>
+                        void store.fetchTicketVerifyStatus(
+                          store.activeRepo!.repoKey,
+                          store.activeTicket!.id,
+                        )
+                    : undefined
+                }
+                onTriggerVerify={(tid) => void store.triggerTicketVerify(tid)}
+                onOpenVerifyWaiver={store.openVerifyWaiverModal}
+                onOpenCreateRevisionFromDrift={(opts) => {
+                  store.selectInitiative(opts.initiativeId, true)
+                  store.openCreateRevisionModal({
+                    initiativeId: opts.initiativeId,
+                    slug: opts.slug,
+                    defaultDraftStage: 'spec',
+                    defaultReason: opts.reason,
+                  })
+                }}
+                onOpenTicket={(tid) => store.selectTicket(tid, true)}
               />
             ) : store.activeTab === 'trace' ? (
               <TracePanel
                 activeRepo={store.activeRepo}
                 workbench={store.activeData.workbench}
                 usageByRole={store.activeData.usageByRole}
+                latencyByRole={store.activeData.latencyByRole}
                 activeInitiativeDetail={store.activeInitiativeDetail}
                 traceByKey={store.activeData.traceByKey}
                 traces={store.activeData.debugTraces}
@@ -587,8 +637,10 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
                 debugTraces={store.activeData.debugTraces}
                 debugTraceDetails={store.activeData.debugTraceDetails}
                 usageByRole={store.activeData.usageByRole}
+                latencyByRole={store.activeData.latencyByRole}
                 canUseInitiatives={store.canUseInitiatives}
                 canUseMvp1={store.canUseMvp1}
+                canUseMvp2={store.canUseMvp2}
                 traceByKey={store.activeData.traceByKey}
                 onPause={(tid) => void store.pauseTicket(tid)}
                 onResume={(tid) => void store.resumeTicket(tid)}
@@ -599,6 +651,7 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
                 onLoadActivityDetail={store.loadActivityDetail}
                 onStartDirected={store.startDirectedReply}
                 onOpenInitiative={(id) => store.selectInitiative(id, true)}
+                onOpenTicket={(tid) => store.selectTicket(tid, true)}
                 onLoadTrace={store.loadTrace}
                 repoActionBusy={Boolean(
                   store.activeRepo && store.repoLifecycleBusyKey === store.activeRepo.repoKey,
@@ -660,6 +713,30 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
         modal={store.recoveryModal}
         onClose={store.closeRecoveryModal}
         onSubmit={(input) => void store.submitDeliverableRecovery(input)}
+      />
+
+      <RevisionActionModal
+        modal={store.revisionModal}
+        onClose={store.closeRevisionModal}
+        onSubmit={(input) => void store.submitRevisionAction(input)}
+      />
+
+      <SupersedeTicketModal
+        modal={store.supersedeModal}
+        onClose={store.closeSupersedeModal}
+        onConfirm={(input) => void store.confirmSupersedeTicket(input)}
+      />
+
+      <IntegrationBranchModal
+        modal={store.integrationBranchModal}
+        onClose={store.closeIntegrationBranchModal}
+        onConfirm={(input) => void store.confirmIntegrationBranch(input)}
+      />
+
+      <VerifyWaiverModal
+        modal={store.verifyWaiverModal}
+        onClose={store.closeVerifyWaiverModal}
+        onConfirm={(reason) => void store.confirmWaiveTicketVerify(reason)}
       />
 
       <AddProjectModal
