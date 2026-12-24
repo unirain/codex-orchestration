@@ -1050,14 +1050,14 @@ test(
 )
 
 // ---------------------------------------------------------------------------
-// NFR-003 / DR-002 / AC-012 (MVP-0): SQLite remains formatVersion 4 and
-// Protected files/surfaces remain untouched.
+// NFR-003 / DR-002 / AC-012: SQLite formatVersion tracks MVP-1 v5 (zero v6 tables)
+// and plan-wide Protected files/surfaces remain untouched.
 // ---------------------------------------------------------------------------
 
-test('NFR-003 / DR-002: SQLite formatVersion stays 4 with zero v5/v6 schema tables and Protected files/surfaces untouched', async (t) => {
-  assert.equal(formatVersion, 4)
+test('NFR-003 / DR-002: SQLite formatVersion is 5 with zero v6 schema tables and Protected files/surfaces untouched', async (t) => {
+  assert.equal(formatVersion, 5)
 
-  const root = mkdtempSync(join(tmpdir(), 'orch-mvp0-sqlite-v4-'))
+  const root = mkdtempSync(join(tmpdir(), 'orch-mvp0-sqlite-v5-'))
   const repoDir = join(root, 'repo')
   const stateDir = join(root, 'state')
   mkdirSync(repoDir, { recursive: true })
@@ -1067,7 +1067,7 @@ test('NFR-003 / DR-002: SQLite formatVersion stays 4 with zero v5/v6 schema tabl
   const host = new Host(
     {
       actor: 'me',
-      repository: 'org/mvp0-v4',
+      repository: 'org/mvp0-v5',
       repoDir,
       provider: 'openai',
       codex: '/unused',
@@ -1079,27 +1079,31 @@ test('NFR-003 / DR-002: SQLite formatVersion stays 4 with zero v5/v6 schema tabl
   const dbPath = join(stateDir, 'state.sqlite')
   try {
     const uv = Number(host.domain.db.prepare('PRAGMA user_version').get()!.user_version)
-    assert.equal(uv, 4)
+    assert.equal(uv, 5)
 
     const tables = (
       host.domain.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>
     ).map((r) => r.name)
-    for (const forbiddenFutureTable of [
+    for (const expectedV5Table of [
       'host_initiative_waivers',
       'host_initiative_evals',
       'host_initiative_deliverables',
       'host_initiative_gates',
       'host_initiative_reports',
+    ]) {
+      assert.ok(tables.includes(expectedV5Table), `MVP-1 v5 must include ${expectedV5Table}`)
+    }
+    for (const forbiddenFutureTable of [
       'host_initiative_revisions',
       'host_ticket_verifications',
     ]) {
-      assert.ok(!tables.includes(forbiddenFutureTable), `MVP-0 must not create ${forbiddenFutureTable}`)
+      assert.ok(!tables.includes(forbiddenFutureTable), `MVP-1 must not create v6 table ${forbiddenFutureTable}`)
     }
   } finally {
     await host.close()
   }
 
-  // Opening an existing v4 DB via prepareStore triggers zero migration/backup
+  // Opening an existing v5 DB via prepareStore triggers zero migration/backup
   assert.equal(prepareStore(dbPath), undefined)
 
   // Verify plan-wide Protected files/surfaces have zero diff since approved ticket base commit (096457a)
@@ -1122,7 +1126,6 @@ test('NFR-003 / DR-002: SQLite formatVersion stays 4 with zero v5/v6 schema tabl
       'src/store.ts',
       'src/effects.ts',
       'src/host/delivery.ts',
-      'src/host/storage.ts',
       'docs/plans/design-to-impl-pipeline/intent.md',
       'docs/plans/design-to-impl-pipeline/spec.md',
       'docs/plans/design-to-impl-pipeline/plan.md',

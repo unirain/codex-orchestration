@@ -1,10 +1,20 @@
 import { ConnectionLost, object, RpcError, StdioRpc, stringField } from './transport.ts'
 import type { ObjectValue, ProcessOptions } from './transport.ts'
-import { roleTools } from './tools.ts'
+import { isHostOnlyRole, isRole, isTicketBoundRole, roleTools } from './tools.ts'
 import type { Role, ToolSpec } from './tools.ts'
 
 export { ConnectionLost, RpcError }
-export type { ToolSpec }
+export type { Role, ToolSpec }
+
+const ROLE_LABELS: Record<Role, string> = {
+  main: 'Main',
+  design: 'Design',
+  worker: 'Worker',
+  evaluator: 'Evaluator',
+  researcher: 'Researcher',
+  'verifier-test': 'Verifier-Test',
+  'verifier-check': 'Verifier-Check',
+}
 
 export interface ToolContext {
   role: Role
@@ -237,9 +247,28 @@ export class CodexSession {
   initialized?: ObjectValue
 
   private constructor(options: SessionOptions) {
-    if (options.externallySandboxed && options.role !== 'worker') throw new Error('External sandbox requires an isolated Worker')
-    if (options.role === 'worker' && !options.ticketId) throw new Error('Worker requires a Ticket binding')
-    if (options.role === 'design' && (!options.initiativeId || options.ticketId)) throw new Error('Design requires an Initiative binding')
+    if (!isRole(options.role)) throw new Error('Unknown session role: ' + String(options.role))
+    if (options.externallySandboxed && !isTicketBoundRole(options.role)) {
+      throw new Error('External sandbox requires an isolated Worker or verifier-test container')
+    }
+    if (isTicketBoundRole(options.role)) {
+      if (!options.ticketId?.trim()) {
+        throw new Error(ROLE_LABELS[options.role] + ' requires a Ticket binding')
+      }
+      if (options.initiativeId) {
+        throw new Error(ROLE_LABELS[options.role] + ' cannot bind an Initiative')
+      }
+    } else if (options.role === 'design') {
+      if (!options.initiativeId?.trim() || options.ticketId) {
+        throw new Error('Design requires an Initiative binding')
+      }
+    } else {
+      // Host-resident roles (`main`, `evaluator`, `researcher`, `verifier-check`) run on the
+      // zero-shell host transport without a Ticket binding; `initiativeId` is optional.
+      if (options.ticketId) {
+        throw new Error(ROLE_LABELS[options.role] + ' must not bind a Ticket')
+      }
+    }
     this.options = options
     const allowed = roleTools[options.role]
     this.tools = options.tools ?? allowed
@@ -263,13 +292,13 @@ export class CodexSession {
         clientInfo: { name: 'codex-orchestration', title: 'Local ticket orchestrator', version: '0.1' },
         capabilities: { experimentalApi: true },
       }))
-      // Host-resident sessions (Main and Design) verify the tested Codex App Server
-      // build before opening a thread with host-only dynamicTools.
-      if (options.role === 'main' || options.role === 'design') {
+      // Host-resident sessions (`main`, `design`, `evaluator`, `researcher`, `verifier-check`)
+      // verify the tested Codex App Server build before opening a thread with host-only dynamicTools.
+      if (isHostOnlyRole(options.role)) {
         const agent = session.initialized.userAgent
         const version = typeof agent === 'string' ? /^codex-orchestration\/(\d+\.\d+\.\d+)(?:\s|$)/.exec(agent)?.[1] : undefined
         const tested = version === '0.171.0' || version === '0.172.0' || version === '0.179.0'
-        if (!tested) throw new Error((options.role === 'main' ? 'Main' : 'Design') + ' requires tested Codex App Server 0.171.0/0.172.0/0.179.0; found ' + (version ?? 'unidentified build'))
+        if (!tested) throw new Error(ROLE_LABELS[options.role] + ' requires tested Codex App Server 0.171.0/0.172.0/0.179.0; found ' + (version ?? 'unidentified build'))
       }
       session.rpc.notify('initialized')
       return session
@@ -289,7 +318,7 @@ export class CodexSession {
     if (this.threadId || this.opening) throw new Error('One binding per connection')
     this.opening = true
     this.resumingThread = existing
-    const hostOnly = this.options.role === 'main' || this.options.role === 'design'
+    const hostOnly = isHostOnlyRole(this.options.role)
     try {
       const result = object(await this.rpc.request(existing ? 'thread/resume' : 'thread/start', {
         cwd: params.cwd, model: params.model, developerInstructions: params.instructions,

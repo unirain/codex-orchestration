@@ -1,5 +1,6 @@
 import type { Domain } from '../domain.ts'
 import { latestAssignment, waitsForPerson } from '../core/model.ts'
+import { isRole, isTicketBoundRole, ROLES, type Role } from '../codex/tools.ts'
 
 export type WakeReason = 'start' | 'human' | 'event'
 export type TestStatus = 'running' | 'passed' | 'failed' | 'interrupted' | 'unknown' | 'timeout'
@@ -28,10 +29,10 @@ export interface TestRun extends TestStart {
   cleared: boolean
   feedback: 'pending' | 'delivered' | 'historical'
 }
-interface UsageUpdate {
+export interface UsageUpdate {
   threadId: string
   turnId: string
-  role: 'main' | 'design' | 'worker'
+  role: Role
   ticketId?: string
   /** Codex reports a thread-cumulative total; the per-turn "last" value must not be passed here. */
   total: number
@@ -316,18 +317,30 @@ export class Supervision {
   }
 
   recordUsage(update: UsageUpdate) {
-    const {role,ticketId,threadId,turnId,total} = update
-    if (!Number.isSafeInteger(total) || total < 0 || !threadId || !turnId ||
-        (role === 'worker' ? !ticketId || !this.d.store.tickets.get(ticketId) : (role !== 'main' && role !== 'design') || !!ticketId)) throw new Error('Invalid usage snapshot')
+    const { role, ticketId, threadId, turnId, total } = update
+    const validBinding = isRole(role)
+      && (isTicketBoundRole(role)
+        ? typeof ticketId === 'string' && ticketId.length > 0 && !!this.d.store.tickets.get(ticketId)
+        : !ticketId)
+    if (!Number.isSafeInteger(total) || total < 0 || !threadId || !turnId || !validBinding) {
+      throw new Error('Invalid usage snapshot')
+    }
     this.d.store.atomic(() => {
       const old = this.db.prepare('SELECT * FROM worker_usage WHERE threadId=?').get(threadId)
-      if (old && (old.role !== role || old.ticketId !== (ticketId??null))) throw new Error('Thread usage identity conflict')
+      if (old && (old.role !== role || old.ticketId !== (ticketId ?? null))) {
+        throw new Error('Thread usage identity conflict')
+      }
       this.db.prepare(`INSERT INTO worker_usage(threadId,role,ticketId,turnId,total) VALUES (?,?,?,?,?)
         ON CONFLICT(threadId) DO UPDATE SET turnId=excluded.turnId,total=excluded.total WHERE excluded.total>worker_usage.total`)
-        .run(threadId,role,ticketId??null,turnId,total)
+        .run(threadId, role, ticketId ?? null, turnId, total)
     })
   }
 
+  /**
+   * Without a ticketId, returns cumulative tokens for the `main` router role (`ticketId IS NULL`).
+   * With a ticketId, aggregates cumulative tokens across all ticket-bound roles (`worker` and
+   * `verifier-test`) recorded for that Ticket.
+   */
   usage(ticketId?: string): number {
     if (ticketId === undefined) {
       return Number(this.db.prepare("SELECT COALESCE(SUM(total),0) AS total FROM worker_usage WHERE role='main' AND ticketId IS NULL").get()!.total)
@@ -335,7 +348,20 @@ export class Supervision {
     return Number(this.db.prepare('SELECT COALESCE(SUM(total),0) AS total FROM worker_usage WHERE ticketId=?').get(ticketId)!.total)
   }
 
-  usageByRole(role: 'main' | 'design' | 'worker'): number {
+  usageByRole(role: Role): number {
+    if (!isRole(role)) throw new Error('Unknown role: ' + String(role))
     return Number(this.db.prepare('SELECT COALESCE(SUM(total),0) AS total FROM worker_usage WHERE role=?').get(role)!.total)
+  }
+
+  /** Complete per-role cumulative token breakdown across all 7 execution roles. */
+  usageByRoles(): Record<Role, number> {
+    const totals = Object.fromEntries(ROLES.map((r) => [r, 0])) as Record<Role, number>
+    const rows = this.db
+      .prepare('SELECT role, COALESCE(SUM(total),0) AS total FROM worker_usage GROUP BY role')
+      .all() as Array<{ role: string; total: number }>
+    for (const row of rows) {
+      if (isRole(row.role)) totals[row.role] = Number(row.total)
+    }
+    return totals
   }
 }

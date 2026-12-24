@@ -212,3 +212,103 @@ test('a rollback in Engine.note leaves the test feedback pending and retryable e
   assert.equal(s.flushFeedback(),1);assert.equal(s.flushFeedback(),0)
   assert.equal(d.store.tickets.get(a[0])!.inputs.length,1)
 })
+
+test('Supervision tracks all 7 roles, binds worker & verifier-test to valid ticketId, and aggregates usage(ticketId)', (t) => {
+  const h = setup()
+  t.after(h.close)
+  const { s, ticket, tmp, options } = h
+  const a = ticket('A', true)
+  const b = ticket('B', true)
+
+  // Host-resident roles (5 roles) reject ticketId and accept ticketId === undefined
+  const hostRoles = ['main', 'design', 'evaluator', 'researcher', 'verifier-check'] as const
+  for (const role of hostRoles) {
+    assert.throws(
+      () => s.recordUsage({ role, threadId: `bad-${role}`, turnId: 't1', ticketId: a[0], total: 10 }),
+      /Invalid usage snapshot/,
+    )
+  }
+
+  // Ticket-bound roles (worker, verifier-test) reject missing or unknown ticketId
+  for (const role of ['worker', 'verifier-test'] as const) {
+    assert.throws(
+      () => s.recordUsage({ role, threadId: `missing-${role}`, turnId: 't1', total: 10 }),
+      /Invalid usage snapshot/,
+    )
+    assert.throws(
+      () => s.recordUsage({ role, threadId: `ghost-${role}`, turnId: 't1', ticketId: 'nonexistent-ticket', total: 10 }),
+      /Invalid usage snapshot/,
+    )
+  }
+
+  // Unknown role rejected
+  assert.throws(
+    () => s.recordUsage({ role: 'unknown-role' as any, threadId: 'th-x', turnId: 't1', total: 1 }),
+    /Invalid usage snapshot/,
+  )
+  assert.throws(() => s.usageByRole('unknown-role' as any), /Unknown role/)
+
+  // Record valid usage across all 7 roles
+  s.recordUsage({ role: 'main', threadId: 'th-main', turnId: '1', total: 100 })
+  s.recordUsage({ role: 'design', threadId: 'th-design', turnId: '1', total: 200 })
+  s.recordUsage({ role: 'evaluator', threadId: 'th-eval-1', turnId: '1', total: 300 })
+  s.recordUsage({ role: 'evaluator', threadId: 'th-eval-2', turnId: '1', total: 50 })
+  s.recordUsage({ role: 'researcher', threadId: 'th-res', turnId: '1', total: 400 })
+  s.recordUsage({ role: 'verifier-check', threadId: 'th-vcheck', turnId: '1', total: 500 })
+  s.recordUsage({ role: 'worker', threadId: 'th-w-a', turnId: '1', ticketId: a[0], total: 600 })
+  s.recordUsage({ role: 'verifier-test', threadId: 'th-vt-a', turnId: '1', ticketId: a[0], total: 700 })
+  s.recordUsage({ role: 'worker', threadId: 'th-w-b', turnId: '1', ticketId: b[0], total: 80 })
+
+  // Monotonic update & out-of-order rejection
+  s.recordUsage({ role: 'verifier-test', threadId: 'th-vt-a', turnId: '2', ticketId: a[0], total: 750 })
+  s.recordUsage({ role: 'verifier-test', threadId: 'th-vt-a', turnId: '3', ticketId: a[0], total: 500 })
+
+  // Cross-role and cross-ticket identity conflict checks
+  assert.throws(
+    () => s.recordUsage({ role: 'worker', threadId: 'th-vt-a', turnId: '4', ticketId: a[0], total: 900 }),
+    /identity conflict/,
+  )
+  assert.throws(
+    () => s.recordUsage({ role: 'verifier-test', threadId: 'th-vt-a', turnId: '4', ticketId: b[0], total: 900 }),
+    /identity conflict/,
+  )
+  assert.throws(
+    () => s.recordUsage({ role: 'evaluator', threadId: 'th-design', turnId: '2', total: 900 }),
+    /identity conflict/,
+  )
+
+  // Verify usage() aggregation semantics:
+  // - usage() without arg = Main tokens only
+  // - usage(ticketId) = aggregate across worker + verifier-test for that ticket
+  assert.equal(s.usage(), 100)
+  assert.equal(s.usage(a[0]), 600 + 750)
+  assert.equal(s.usage(b[0]), 80)
+
+  // Verify usageByRole & usageByRoles isolation across all 7 roles
+  assert.equal(s.usageByRole('main'), 100)
+  assert.equal(s.usageByRole('design'), 200)
+  assert.equal(s.usageByRole('evaluator'), 350)
+  assert.equal(s.usageByRole('researcher'), 400)
+  assert.equal(s.usageByRole('verifier-check'), 500)
+  assert.equal(s.usageByRole('worker'), 680)
+  assert.equal(s.usageByRole('verifier-test'), 750)
+  assert.deepEqual(s.usageByRoles(), {
+    main: 100,
+    design: 200,
+    worker: 680,
+    evaluator: 350,
+    researcher: 400,
+    'verifier-test': 750,
+    'verifier-check': 500,
+  })
+
+  // Persists cleanly across DB reopen with existing worker_usage schema
+  const reopened = openDomain(tmp.path, options)
+  try {
+    const after = new Supervision(reopened)
+    assert.equal(after.usage(a[0]), 1350)
+    assert.deepEqual(after.usageByRoles(), s.usageByRoles())
+  } finally {
+    reopened.close()
+  }
+})

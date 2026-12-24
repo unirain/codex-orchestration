@@ -1,4 +1,39 @@
-export type Role = 'main' | 'design' | 'worker'
+export const ROLES = [
+  'main',
+  'design',
+  'worker',
+  'evaluator',
+  'researcher',
+  'verifier-test',
+  'verifier-check',
+] as const
+
+export type Role = (typeof ROLES)[number]
+
+/** Host-resident zero-shell read-only roles (sandbox: 'read-only', all built-in tools off). */
+export const HOST_ONLY_ROLES: readonly Role[] = [
+  'main',
+  'design',
+  'evaluator',
+  'researcher',
+  'verifier-check',
+] as const
+
+/** Isolated container roles bound to a Ticket and permitted `externallySandboxed: true`. */
+export const TICKET_BOUND_ROLES: readonly Role[] = ['worker', 'verifier-test'] as const
+
+export function isRole(value: string): value is Role {
+  return (ROLES as readonly string[]).includes(value)
+}
+
+export function isHostOnlyRole(role: Role): boolean {
+  return (HOST_ONLY_ROLES as readonly string[]).includes(role)
+}
+
+export function isTicketBoundRole(role: Role): boolean {
+  return (TICKET_BOUND_ROLES as readonly string[]).includes(role)
+}
+
 export interface ToolSpec {
   name: string
   description: string
@@ -7,11 +42,108 @@ export interface ToolSpec {
 
 const string = { type: 'string' }
 const integer = { type: 'integer' }
+const number = { type: 'number' }
 const boolean = { type: 'boolean' }
 const designStage = { enum: ['discovery', 'intent', 'spec', 'plan', 'awaiting_approval'] }
+const sdlcSkill = {
+  enum: [
+    'intent-readiness',
+    'spec-readiness',
+    'plan-readiness',
+    'readiness-eval',
+    'independent-test',
+    'implementation-check',
+  ],
+}
+
 function tool(name: string, description: string, properties: Record<string, unknown>, required: string[]): ToolSpec {
   return { name, description, inputSchema: { type: 'object', properties, required, additionalProperties: false } }
 }
+
+const initiativeListFilesTool = tool(
+  'initiative_list_files',
+  'List non-sensitive files in the bound repository (respects .gitignore; excludes node_modules and secrets). Optional glob filter; truncated=true means more files exist.',
+  { subPath: string, limit: integer, glob: string },
+  [],
+)
+
+const initiativeReadFileTool = tool(
+  'initiative_read_file',
+  'Read a UTF-8 text file by true line paging: offset is the 1-based start line, limit the max line count; output is capped at 64 KiB and reports startLine, endLine, totalLines, truncated and eof.',
+  { path: string, offset: integer, limit: integer },
+  ['path'],
+)
+
+const initiativeSearchTool = tool(
+  'initiative_search',
+  'Search non-sensitive, non-ignored repository files. Fixed-string by default (regex=true for a regular expression); optional glob filter and contextLines (0-5). truncated=true means results were cut by a host limit.',
+  { query: string, subPath: string, limit: integer, glob: string, regex: boolean, contextLines: integer },
+  ['query'],
+)
+
+const initiativeGitInfoTool = tool(
+  'initiative_git_info',
+  'Read-only git baseline of the bound repository: op=head (HEAD commit and branch), status (dirty summary), log (recent commits, maxCount <= 50, optional ref/path), show (one commit with file stats; optional path adds a 64 KiB capped patch).',
+  { op: { enum: ['head', 'status', 'log', 'show'] }, ref: string, maxCount: integer, path: string },
+  ['op'],
+)
+
+const initiativeReadSkillTool = tool(
+  'initiative_read_skill',
+  'Read a whitelisted upstream sdlc-tickets skill document (SKILL.md, references/*.md, or assets/templates/*.md) from the trusted locked skills source.',
+  { skill: sdlcSkill, path: string },
+  ['skill'],
+)
+
+const initiativeEvalStructureTool = tool(
+  'initiative_eval_structure',
+  'Run the host-managed deterministic upstream structural evaluator (evaluate_intent.py, evaluate_spec.py, or evaluate_plan.py) against the bound initiative directory.',
+  { target: { enum: ['intent', 'spec', 'plan'] }, type: { enum: ['project', 'feature', 'improvement', 'bug'] } },
+  ['target'],
+)
+
+const initiativeSubmitEvalTool = tool(
+  'initiative_submit_eval',
+  'Submit the structured cold-context readiness evaluation verdict, score, dimension scores, findings, and human-decision classification for the target document.',
+  {
+    verdict: { enum: ['READY', 'NOT READY'] },
+    score: integer,
+    dimensionScores: { type: 'object', additionalProperties: number },
+    findings: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          severity: { enum: ['BLOCKER', 'IMPORTANT', 'NIT'] },
+          dimension: string,
+          summary: string,
+          evidence: string,
+          recommendation: string,
+        },
+        required: ['severity', 'summary'],
+        additionalProperties: false,
+      },
+    },
+    needsHumanDecision: boolean,
+    blockerClass: { enum: ['none', 'doc_omission', 'human_decision', 'contradiction'] },
+    whatWasNotChecked: string,
+    reportMarkdown: string,
+  },
+  ['verdict', 'score', 'dimensionScores', 'findings', 'needsHumanDecision', 'blockerClass', 'whatWasNotChecked'],
+)
+
+const orchestratorExecutionReportTool = tool(
+  'orchestrator_execution_report',
+  'Submit a structured execution report for this deliverable ticket so downstream dependent deliverables receive accurate handoff context after merge.',
+  {
+    summary: string,
+    filesChanged: { type: 'array', items: string },
+    testsRun: { type: 'array', items: string },
+    followups: { type: 'array', items: string },
+    reportMarkdown: string,
+  },
+  ['summary', 'filesChanged', 'testsRun'],
+)
 
 export const roleTools: Record<Role, ToolSpec[]> = {
   main: [
@@ -22,18 +154,16 @@ export const roleTools: Record<Role, ToolSpec[]> = {
         mode: { enum: ['create', 'continue'] }, initiativeId: string, slug: string }, ['kind', 'reason']),
   ],
   design: [
-    tool('initiative_list_files', 'List non-sensitive files in the bound repository (respects .gitignore; excludes node_modules and secrets). Optional glob filter; truncated=true means more files exist.',
-      { subPath: string, limit: integer, glob: string }, []),
-    tool('initiative_read_file', 'Read a UTF-8 text file by true line paging: offset is the 1-based start line, limit the max line count; output is capped at 64 KiB and reports startLine, endLine, totalLines, truncated and eof.',
-      { path: string, offset: integer, limit: integer }, ['path']),
-    tool('initiative_search', 'Search non-sensitive, non-ignored repository files. Fixed-string by default (regex=true for a regular expression); optional glob filter and contextLines (0-5). truncated=true means results were cut by a host limit.',
-      { query: string, subPath: string, limit: integer, glob: string, regex: boolean, contextLines: integer }, ['query']),
-    tool('initiative_git_info', 'Read-only git baseline of the bound repository: op=head (HEAD commit and branch), status (dirty summary), log (recent commits, maxCount <= 50, optional ref/path), show (one commit with file stats; optional path adds a 64 KiB capped patch).',
-      { op: { enum: ['head', 'status', 'log', 'show'] }, ref: string, maxCount: integer, path: string }, ['op']),
+    initiativeListFilesTool,
+    initiativeReadFileTool,
+    initiativeSearchTool,
+    initiativeGitInfoTool,
     tool('initiative_write_doc', 'Write a Markdown document inside the bound initiative docs/initiatives/{slug}/ directory; filename may be a safe relative sub-path such as plans/tasks/TASK-001.md. The optional stage transition is validated before anything is written.',
       { filename: string, content: string, stage: designStage }, ['filename', 'content']),
     tool('initiative_reply', 'Send a reply to the conversation stream and optionally update the non-execution stage.',
       { text: string, stage: designStage }, ['text']),
+    initiativeReadSkillTool,
+    initiativeEvalStructureTool,
   ],
   worker: [
     tool('orchestrator_report', 'Report progress, outcome or a concrete question within the assigned mandate.',
@@ -46,5 +176,18 @@ export const roleTools: Record<Role, ToolSpec[]> = {
       { operation: { enum: ['push', 'create', 'update'] }, commit: string, pr: integer, title: string, body: string, draft: {type:'boolean'} }, ['operation']),
     tool('orchestrator_test', 'Start a supervised background test in this ticket workspace.',
       { command: string }, ['command']),
+    orchestratorExecutionReportTool,
   ],
+  evaluator: [
+    initiativeListFilesTool,
+    initiativeReadFileTool,
+    initiativeSearchTool,
+    initiativeGitInfoTool,
+    initiativeReadSkillTool,
+    initiativeSubmitEvalTool,
+  ],
+  // MVP-2 roles remain empty placeholders until TASK-012 wires their handlers.
+  researcher: [],
+  'verifier-test': [],
+  'verifier-check': [],
 }
