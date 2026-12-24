@@ -9,7 +9,9 @@ import type { Config } from '../host/config.ts'
 import type { LaunchOptions } from '../host/launch.ts'
 import { isSameOriginRequest, isValidLoopbackHost, WebAuth } from './auth.ts'
 import {
+  DEFAULT_INTEGRATION_BRANCH_TIMEOUT_MS,
   DEFAULT_LONG_ACTION_TIMEOUT_MS,
+  DEFAULT_VERIFY_WAIT_TIMEOUT_MS,
   GatewayError,
   RepoPool,
   type SseClientState,
@@ -32,6 +34,8 @@ export interface WebGatewayOptions {
   launchOptions?: LaunchOptions
   commandTimeouts?: Record<string, number>
   evalTimeoutMs?: number
+  integrationBranchTimeoutMs?: number
+  verifyWaitTimeoutMs?: number
   pickDirectory?: () => Promise<PickDirectoryResult>
 }
 
@@ -621,6 +625,19 @@ export async function createWebGateway(options: WebGatewayOptions = {}): Promise
           return
         }
 
+        const ticketVerifyReadMatch = /^tickets\/([^/]+)\/verify$/.exec(rest)
+        if (req.method === 'GET' && ticketVerifyReadMatch) {
+          const ticket = safeDecode(ticketVerifyReadMatch[1])
+          const entry = pool.requireEntry(repoKey)
+          const result = await pool.command(repoKey, 'ticket-verify', {
+            repo: entry.repository,
+            ticket,
+            action: 'status',
+          })
+          sendJson(res, 200, result)
+          return
+        }
+
         const ticketShowMatch = /^tickets\/([^/]+)$/.exec(rest)
         if (req.method === 'GET' && ticketShowMatch) {
           const ticket = safeDecode(ticketShowMatch[1])
@@ -878,6 +895,150 @@ export async function createWebGateway(options: WebGatewayOptions = {}): Promise
               },
               { notifyAfter: true, autoStart: true },
             )
+            sendJson(res, 200, result)
+            return
+          }
+
+          const initRevisionCreateMatch = /^initiatives\/([^/]+)\/revisions$/.exec(rest)
+          if (initRevisionCreateMatch) {
+            const initiative = safeDecode(initRevisionCreateMatch[1])
+            const result = await pool.command(
+              repoKey,
+              'initiative-revision-create',
+              {
+                repo: entry.repository,
+                id: body.id,
+                initiative,
+                ...(body.draftStage !== undefined ? { draftStage: body.draftStage } : {}),
+                ...(body.reason !== undefined ? { reason: body.reason } : {}),
+                ...(body.actor !== undefined ? { actor: body.actor } : {}),
+                ...(body.baseCommit !== undefined ? { baseCommit: body.baseCommit } : {}),
+              },
+              { notifyAfter: true, autoStart: true },
+            )
+            sendJson(res, 200, result)
+            return
+          }
+
+          const initRevisionCancelMatch = /^initiatives\/([^/]+)\/revisions\/cancel$/.exec(rest)
+          if (initRevisionCancelMatch) {
+            const initiative = safeDecode(initRevisionCancelMatch[1])
+            const result = await pool.command(
+              repoKey,
+              'initiative-revision-cancel',
+              {
+                repo: entry.repository,
+                id: body.id,
+                initiative,
+                ...(body.revisionId !== undefined ? { revisionId: body.revisionId } : {}),
+                ...(body.reason !== undefined ? { reason: body.reason } : {}),
+                ...(body.actor !== undefined ? { actor: body.actor } : {}),
+              },
+              { notifyAfter: true, autoStart: true },
+            )
+            sendJson(res, 200, result)
+            return
+          }
+
+          const initTicketSupersedeMatch = /^initiatives\/([^/]+)\/tickets\/([^/]+)\/supersede$/.exec(rest)
+          if (initTicketSupersedeMatch) {
+            const initiative = safeDecode(initTicketSupersedeMatch[1])
+            const ticketId = safeDecode(initTicketSupersedeMatch[2])
+            const result = await pool.command(
+              repoKey,
+              'initiative-ticket-supersede',
+              {
+                repo: entry.repository,
+                id: body.id,
+                initiative,
+                ticketId,
+                reason: body.reason,
+                ...(body.actor !== undefined ? { actor: body.actor } : {}),
+                ...(body.targetRevisionId !== undefined ? { targetRevisionId: body.targetRevisionId } : {}),
+                ...(body.includePriorPatch !== undefined ? { includePriorPatch: body.includePriorPatch } : {}),
+              },
+              { notifyAfter: true, autoStart: true },
+            )
+            sendJson(res, 200, result)
+            return
+          }
+
+          const initIntegrationBranchMatch = /^initiatives\/([^/]+)\/integration-branch$/.exec(rest)
+          if (initIntegrationBranchMatch) {
+            const initiative = safeDecode(initIntegrationBranchMatch[1])
+            const integrationBranchTimeoutMs =
+              options.integrationBranchTimeoutMs ??
+              options.commandTimeouts?.['initiative-integration-branch'] ??
+              DEFAULT_INTEGRATION_BRANCH_TIMEOUT_MS
+            const socketTimeoutMs = integrationBranchTimeoutMs + 10_000
+            req.setTimeout(socketTimeoutMs)
+            res.setTimeout(socketTimeoutMs)
+            const result = await pool.command(
+              repoKey,
+              'initiative-integration-branch',
+              {
+                repo: entry.repository,
+                id: body.id,
+                initiative,
+                action: body.action,
+                ...(body.branch !== undefined ? { branch: body.branch } : {}),
+                ...(body.baseCommit !== undefined ? { baseCommit: body.baseCommit } : {}),
+                ...(body.confirm !== undefined ? { confirm: body.confirm } : {}),
+              },
+              { notifyAfter: true, autoStart: true, timeoutMs: integrationBranchTimeoutMs },
+            )
+            sendJson(res, 200, result)
+            return
+          }
+
+          const ticketVerifyPostMatch = /^tickets\/([^/]+)\/verify$/.exec(rest)
+          if (ticketVerifyPostMatch) {
+            const ticket = safeDecode(ticketVerifyPostMatch[1])
+            let verifyTimeoutMs: number | undefined
+            if (body.action === 'run' && body.wait === true) {
+              verifyTimeoutMs =
+                options.verifyWaitTimeoutMs ??
+                options.commandTimeouts?.['ticket-verify'] ??
+                DEFAULT_VERIFY_WAIT_TIMEOUT_MS
+              const socketTimeoutMs = verifyTimeoutMs + 10_000
+              req.setTimeout(socketTimeoutMs)
+              res.setTimeout(socketTimeoutMs)
+            }
+            const payload: Record<string, unknown> =
+              body.action === 'run'
+                ? {
+                    repo: entry.repository,
+                    id: body.id,
+                    ticket,
+                    action: 'run',
+                    ...(body.summary !== undefined ? { summary: body.summary } : {}),
+                    ...(body.wait !== undefined ? { wait: body.wait } : {}),
+                  }
+                : body.action === 'waive'
+                  ? {
+                      repo: entry.repository,
+                      id: body.id,
+                      ticket,
+                      action: 'waive',
+                      reason: body.reason,
+                      ...(body.actor !== undefined ? { actor: body.actor } : {}),
+                      ...(body.waiverId !== undefined ? { waiverId: body.waiverId } : {}),
+                      ...(body.commit !== undefined ? { commit: body.commit } : {}),
+                      ...(body.tree !== undefined ? { tree: body.tree } : {}),
+                      ...(body.bundleSha256 !== undefined ? { bundleSha256: body.bundleSha256 } : {}),
+                    }
+                  : {
+                      repo: entry.repository,
+                      id: body.id,
+                      ticket,
+                      action: body.action,
+                    }
+            const result = await pool.command(repoKey, 'ticket-verify', payload, {
+              notifyAfter: true,
+              autoStart: true,
+              mutating: true,
+              ...(verifyTimeoutMs !== undefined ? { timeoutMs: verifyTimeoutMs } : {}),
+            })
             sendJson(res, 200, result)
             return
           }
