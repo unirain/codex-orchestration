@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "id": "20261224T081043Z-a15edd",
+  "ticket": "design-to-impl-pipeline",
+  "type": "task",
+  "at": "2026-12-24T08:10:43Z",
+  "seq": 1798099843066126000,
+  "branch": "work/design-to-impl-mvp2-core",
+  "data": {
+    "task": "TASK-011",
+    "status": "Done",
+    "commit": "",
+    "note": "Upgraded SQLite v5->v6 and implemented RevisionManager, VerifierOrchestrator, and ResearcherScheduler with full test coverage (247/247 backend tests 0 failed)"
+  }
+}
