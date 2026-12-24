@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "id": "20261224T042852Z-497658",
+  "ticket": "design-to-impl-pipeline",
+  "type": "task",
+  "at": "2026-12-24T04:28:52Z",
+  "seq": 1798086532100181000,
+  "branch": "work/design-to-impl-mvp0",
+  "data": {
+    "task": "TASK-002",
+    "status": "Done",
+    "commit": "",
+    "note": "Implemented full-chain approval freshness, __plan_bundle__ fail-closed contract, immutable 0700/0600 /handoff/:ro snapshots and mount, and nested DocumentsPanel UI with 3-round visual check and real-Docker verification"
+  }
+}

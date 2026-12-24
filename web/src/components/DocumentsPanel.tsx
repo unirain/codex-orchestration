@@ -1,9 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import type {
-  InitiativeDetailResponse,
-  InitiativeDoc,
-  InitiativeListItem,
-  RepoSummary,
+import {
+  PLAN_BUNDLE_DOC_PATH,
+  type DocApprovalStatus,
+  type DocTreeNode,
+  type InitiativeDetailResponse,
+  type InitiativeDoc,
+  type InitiativeListItem,
+  type RepoSummary,
 } from '../types.ts'
 import { renderSafeMarkdown } from '../utils/markdown.ts'
 import { loadInitiativeDraft, saveInitiativeDraft } from '../utils/storage.ts'
@@ -32,6 +35,93 @@ const STAGE_ORDER = [
   'executing',
   'completed',
 ] as const
+
+const ROOT_PRIORITY: Record<string, number> = {
+  'intent.md': 0,
+  'spec.md': 1,
+  'plan.md': 2,
+}
+
+function isPlanBundleMemberPath(filename: string): boolean {
+  const n = filename.trim().replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').toLowerCase()
+  return n === 'plan.md' || n.startsWith('plans/')
+}
+
+function isPlanBundleDoc(doc: InitiativeDoc | null | undefined): boolean {
+  if (!doc) return false
+  if (doc.inPlanBundle !== undefined) return doc.inPlanBundle
+  return isPlanBundleMemberPath(doc.filename)
+}
+
+function isGateDocPath(filename: string): boolean {
+  const n = filename.toLowerCase()
+  return n === 'intent.md' || n === 'spec.md' || isPlanBundleMemberPath(n)
+}
+
+function compareCodePoints(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
+function buildClientDocTree(docs: readonly InitiativeDoc[]): DocTreeNode[] {
+  interface MutableDir {
+    name: string
+    path: string
+    files: DocTreeNode[]
+    dirs: Map<string, MutableDir>
+  }
+  const root: MutableDir = { name: '', path: '', files: [], dirs: new Map() }
+  for (const doc of docs) {
+    const parts = doc.filename.split('/').filter(Boolean)
+    if (parts.length === 0) continue
+    let cur = root
+    for (let i = 0; i < parts.length - 1; i++) {
+      const seg = parts[i]
+      const dirPath = cur.path ? `${cur.path}/${seg}` : seg
+      let child = cur.dirs.get(seg)
+      if (!child) {
+        child = { name: seg, path: dirPath, files: [], dirs: new Map() }
+        cur.dirs.set(seg, child)
+      }
+      cur = child
+    }
+    cur.files.push({
+      name: parts[parts.length - 1],
+      path: doc.filename,
+      kind: 'file',
+      approvalStatus: doc.approvalStatus,
+      inPlanBundle: isPlanBundleDoc(doc),
+    })
+  }
+  const finalize = (dir: MutableDir, isRoot: boolean): DocTreeNode[] => {
+    const files = [...dir.files].sort((a, b) => {
+      if (isRoot) {
+        const pa = ROOT_PRIORITY[a.name] ?? 100
+        const pb = ROOT_PRIORITY[b.name] ?? 100
+        if (pa !== pb) return pa - pb
+      }
+      return compareCodePoints(a.name, b.name)
+    })
+    const dirs = Array.from(dir.dirs.values())
+      .sort((a, b) => compareCodePoints(a.name, b.name))
+      .map(
+        (d): DocTreeNode => ({
+          name: d.name,
+          path: d.path,
+          kind: 'dir',
+          inPlanBundle: d.path === 'plans' || d.path.startsWith('plans/'),
+          children: finalize(d, false),
+        }),
+      )
+    return [...files, ...dirs]
+  }
+  return finalize(root, true)
+}
+
+function statusDotTone(status: DocApprovalStatus | undefined, path: string): string {
+  if (status === 'valid') return 'green'
+  if (status === 'stale') return 'red'
+  return isGateDocPath(path) ? 'amber' : 'dim'
+}
 
 const SafeDocMarkdown: React.FC<{ content: string }> = React.memo(function SafeDocMarkdown({
   content,
@@ -66,6 +156,7 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = React.memo(
     const [followupText, setFollowupText] = useState(() =>
       repoKey && initId ? loadInitiativeDraft(repoKey, initId) : '',
     )
+    const [collapsedDirs, setCollapsedDirs] = useState<Record<string, boolean>>({})
     const [approving, setApproving] = useState(false)
     const [archiving, setArchiving] = useState(false)
     const [sendingFollowup, setSendingFollowup] = useState(false)
@@ -77,9 +168,20 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = React.memo(
       if (prevKeyRef.current !== nextKey) {
         prevKeyRef.current = nextKey
         setFollowupText(repoKey && initId ? loadInitiativeDraft(repoKey, initId) : '')
+        setCollapsedDirs({})
         isComposingRef.current = false
       }
     }, [repoKey, initId])
+
+    const docs: InitiativeDoc[] = detail?.docs ?? []
+    const docTree = useMemo(
+      () => (detail?.docTree && detail.docTree.length > 0 ? detail.docTree : buildClientDocTree(docs)),
+      [detail?.docTree, docs],
+    )
+    const hasNestedDocs = useMemo(
+      () => docs.some((d) => d.filename.includes('/')) || docTree.some((n) => n.kind === 'dir'),
+      [docs, docTree],
+    )
 
     if (!activeRepo) {
       return (
@@ -120,7 +222,6 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = React.memo(
     const stage = detail?.initiative.stage ?? initiativeSummary?.stage ?? 'discovery'
     const isArchived = stage === 'archived'
     const curStageIdx = STAGE_ORDER.indexOf(stage as (typeof STAGE_ORDER)[number])
-    const docs: InitiativeDoc[] = detail?.docs ?? []
     const activeDoc =
       docs.find((d) => d.filename === activeDocName) ??
       docs.find((d) => d.filename === 'plan.md') ??
@@ -128,16 +229,69 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = React.memo(
       null
 
     const linkedTickets = detail?.tickets ?? []
-    const isPlanDoc = activeDoc?.filename === 'plan.md'
+    const planDoc = docs.find((d) => d.filename === 'plan.md') ?? null
+    const isActiveInPlanBundle = isPlanBundleDoc(activeDoc)
+    const planBundle = detail?.planBundle ?? null
+    const planBundleSha256 = detail?.planBundleSha256 ?? planBundle?.sha256 ?? planDoc?.sha256 ?? null
+    const planBundleStatus: DocApprovalStatus =
+      planBundle?.approvalStatus ?? planDoc?.approvalStatus ?? 'unapproved'
+    const planBundleCount =
+      planBundle?.entries?.length ?? docs.filter((d) => isPlanBundleDoc(d)).length
+    const requiresLegacyReapproval = Boolean(
+      planBundle?.requiresReapproval ||
+        (!planBundle?.latestApproval && planDoc?.latestApproval?.docPath === 'plan.md'),
+    )
+
+    const upstreamStale = detail?.staleDocs
+      ? detail.staleDocs.filter((p) => p !== PLAN_BUNDLE_DOC_PATH)
+      : docs
+          .filter(
+            (d) =>
+              (d.filename === 'intent.md' || d.filename === 'spec.md') &&
+              d.approvalStatus === 'stale',
+          )
+          .map((d) => d.filename)
+    const upstreamUnapproved = detail?.unapprovedDocs
+      ? detail.unapprovedDocs.filter((p) => p !== PLAN_BUNDLE_DOC_PATH)
+      : docs
+          .filter(
+            (d) =>
+              (d.filename === 'intent.md' || d.filename === 'spec.md') &&
+              d.approvalStatus === 'unapproved',
+          )
+          .map((d) => d.filename)
+    const upstreamBlockers = [...upstreamStale, ...upstreamUnapproved]
+
+    const chainValid =
+      detail?.chainValid !== undefined
+        ? detail.chainValid
+        : Boolean(
+            planDoc &&
+              planBundleStatus === 'valid' &&
+              upstreamStale.length === 0 &&
+              upstreamUnapproved.length === 0,
+          )
+
+    const effectiveStatus: DocApprovalStatus = activeDoc
+      ? isActiveInPlanBundle
+        ? planBundleStatus
+        : activeDoc.approvalStatus
+      : 'unapproved'
+    const effectiveSha = activeDoc
+      ? isActiveInPlanBundle
+        ? planBundleSha256
+        : activeDoc.sha256
+      : null
     const canSpawnFromPlan = Boolean(
-      !isArchived && isPlanDoc && activeDoc?.approvalStatus === 'valid',
+      !isArchived && isActiveInPlanBundle && planDoc && planBundleStatus === 'valid' && chainValid,
     )
 
     const handleApprove = async () => {
-      if (!activeDoc || !initId || approving || isArchived) return
+      if (!activeDoc || !initId || approving || isArchived || !effectiveSha) return
       setApproving(true)
       try {
-        await onApproveDoc(initId, activeDoc.filename, activeDoc.sha256)
+        const targetDocPath = isActiveInPlanBundle ? PLAN_BUNDLE_DOC_PATH : activeDoc.filename
+        await onApproveDoc(initId, targetDocPath, effectiveSha)
       } finally {
         setApproving(false)
       }
@@ -166,6 +320,84 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = React.memo(
       })
     }
 
+    const toggleDir = (dirPath: string) => {
+      setCollapsedDirs((prev) => ({ ...prev, [dirPath]: !prev[dirPath] }))
+    }
+
+    const renderTreeNodes = (nodes: readonly DocTreeNode[], depth: number): React.ReactNode =>
+      nodes.map((node) => {
+        if (node.kind === 'dir') {
+          const isCollapsed = Boolean(collapsedDirs[node.path])
+          return (
+            <React.Fragment key={`dir:${node.path}`}>
+              <button
+                type="button"
+                className="doc-tree-dir mono"
+                style={{ paddingLeft: 8 + depth * 14 }}
+                onClick={() => toggleDir(node.path)}
+                aria-expanded={!isCollapsed}
+                title={node.path}
+                data-testid={`doc-dir-${node.path}`}
+              >
+                <span className="doc-tree-caret">{isCollapsed ? '▸' : '▾'}</span>
+                <span className="doc-tree-name">{node.name}/</span>
+                {node.inPlanBundle && depth === 0 && <span className="doc-tree-tag">plan包</span>}
+              </button>
+              {!isCollapsed && node.children && renderTreeNodes(node.children, depth + 1)}
+            </React.Fragment>
+          )
+        }
+        const docStatus = node.inPlanBundle ? planBundleStatus : node.approvalStatus
+        const isActive = activeDoc?.filename === node.path
+        return (
+          <button
+            type="button"
+            key={`file:${node.path}`}
+            className={`doc-tree-file mono ${isActive ? 'active' : ''}`}
+            style={{ paddingLeft: 8 + depth * 14 }}
+            onClick={() => onSelectDoc(node.path)}
+            title={node.path}
+            data-testid={`doc-tab-${node.path}`}
+          >
+            <span className={`dot ${statusDotTone(docStatus, node.path)}`} />
+            <span className="doc-tree-name">{node.name}</span>
+            {node.inPlanBundle && depth === 0 && <span className="doc-tree-tag">plan包</span>}
+          </button>
+        )
+      })
+
+    const approveButtonLabel = () => {
+      if (!activeDoc) return ''
+      if (approving) return '批准中…'
+      if (isActiveInPlanBundle) {
+        if (planBundleStatus === 'valid') return '规划包已批准'
+        if (planBundleStatus === 'stale') return '重新批准规划包'
+        return '批准规划包'
+      }
+      if (activeDoc.approvalStatus === 'valid') return `${activeDoc.filename} 已批准`
+      if (activeDoc.approvalStatus === 'stale') return `重新批准 ${activeDoc.filename}`
+      return `批准 ${activeDoc.filename}`
+    }
+
+    const approvalStatusText = () => {
+      if (!activeDoc) return ''
+      const shortSha = (effectiveSha ?? activeDoc.sha256).slice(0, 7)
+      if (isActiveInPlanBundle) {
+        const countTag = planBundleCount > 1 ? ` · ${planBundleCount} 文件` : ''
+        if (planBundleStatus === 'valid') return `✓ 规划包已批准 · ${shortSha}${countTag}`
+        if (planBundleStatus === 'stale') {
+          return requiresLegacyReapproval
+            ? `旧单文件审批需重批 · 审批已失效 (${shortSha})`
+            : `规划包已变更 · 审批已失效 (${shortSha})`
+        }
+        return `规划包待批准 · ${shortSha}${countTag}`
+      }
+      if (activeDoc.approvalStatus === 'valid') return `✓ 已批准 · ${shortSha}`
+      if (activeDoc.approvalStatus === 'stale') return `已变更 · 审批已失效 (${shortSha})`
+      if (isGateDocPath(activeDoc.filename)) return `待批准 · ${shortSha}`
+      return `探索文档 · ${shortSha}`
+    }
+
     return (
       <div className="doc-panel" data-testid="documents-panel">
         <div className="stage-line" data-testid="initiative-stage-line">
@@ -192,80 +424,98 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = React.memo(
         </div>
 
         <div className="doc-meta">
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-            <div style={{ fontWeight: 600, fontSize: 13.5 }}>
+          <div className="doc-head-row">
+            <div className="doc-title">
               {detail?.initiative.title ?? initiativeSummary?.title}
             </div>
-            <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
+            <span className="mono doc-slug">
               {detail?.initiative.slug ?? initiativeSummary?.slug}
             </span>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-            <div className="tabs" style={{ flexWrap: 'wrap' }}>
-              {docs.map((d) => (
-                <button
-                  type="button"
-                  key={d.filename}
-                  className={`file-chip mono ${activeDoc?.filename === d.filename ? 'active' : ''}`}
-                  onClick={() => onSelectDoc(d.filename)}
-                  data-testid={`doc-tab-${d.filename}`}
-                >
-                  {d.filename}
-                </button>
-              ))}
+          {hasNestedDocs ? (
+            <div className="doc-tree" role="tree" aria-label="主题文档层级树" data-testid="doc-tree">
+              {renderTreeNodes(docTree, 0)}
             </div>
+          ) : (
+            <div className="tabs doc-flat-tabs">
+              {docs.map((d) => {
+                const st = isPlanBundleDoc(d) ? planBundleStatus : d.approvalStatus
+                return (
+                  <button
+                    type="button"
+                    key={d.filename}
+                    className={`file-chip mono ${activeDoc?.filename === d.filename ? 'active' : ''}`}
+                    onClick={() => onSelectDoc(d.filename)}
+                    data-testid={`doc-tab-${d.filename}`}
+                  >
+                    <span className={`dot ${statusDotTone(st, d.filename)}`} />
+                    <span>{d.filename}</span>
+                  </button>
+                )
+              })}
+            </div>
+          )}
 
-            {activeDoc && (
+          {activeDoc && (
+            <div className="doc-status-row">
               <span
-                className="mono"
-                title={`SHA-256: ${activeDoc.sha256}`}
+                className="mono doc-active-path"
+                title={activeDoc.path}
+                data-testid="active-doc-path"
+              >
+                {activeDoc.filename}
+              </span>
+              <span
+                className="mono doc-status-text"
+                title={
+                  isActiveInPlanBundle && planBundleSha256
+                    ? `Plan bundle SHA-256: ${planBundleSha256} (file SHA-256: ${activeDoc.sha256})`
+                    : `SHA-256: ${activeDoc.sha256}`
+                }
                 data-testid="doc-approval-status"
                 style={{
-                  fontSize: 11.5,
                   color:
-                    activeDoc.approvalStatus === 'valid'
+                    effectiveStatus === 'valid'
                       ? 'var(--green)'
-                      : activeDoc.approvalStatus === 'stale'
+                      : effectiveStatus === 'stale'
                         ? 'var(--red)'
                         : 'var(--text-3)',
                 }}
               >
-                {activeDoc.approvalStatus === 'valid'
-                  ? `✓ 已批准 · ${activeDoc.sha256.slice(0, 7)}`
-                  : activeDoc.approvalStatus === 'stale'
-                    ? `已变更 · 审批已失效 (${activeDoc.sha256.slice(0, 7)})`
-                    : ['intent.md', 'spec.md', 'plan.md'].includes(activeDoc.filename.toLowerCase())
-                      ? `待批准 · ${activeDoc.sha256.slice(0, 7)}`
-                      : `探索文档 · ${activeDoc.sha256.slice(0, 7)}`}
+                {approvalStatusText()}
               </span>
-            )}
-          </div>
+            </div>
+          )}
 
           {activeDoc && (
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            <div className="doc-actions-row">
+              <div className="doc-actions-primary">
                 <button
                   type="button"
                   className="flat-btn primary"
-                  disabled={isArchived || activeDoc.approvalStatus === 'valid' || approving}
+                  disabled={
+                    isArchived ||
+                    effectiveStatus === 'valid' ||
+                    !effectiveSha ||
+                    approving
+                  }
                   onClick={() => void handleApprove()}
                   data-testid="approve-doc-btn"
                 >
-                  {approving
-                    ? '批准中…'
-                    : activeDoc.approvalStatus === 'valid'
-                      ? `${activeDoc.filename} 已批准`
-                      : activeDoc.approvalStatus === 'stale'
-                        ? `重新批准 ${activeDoc.filename}`
-                        : `批准 ${activeDoc.filename}`}
+                  {approveButtonLabel()}
                 </button>
 
-                {isPlanDoc && (
+                {isActiveInPlanBundle && (
                   <button
                     type="button"
                     className="flat-btn"
                     disabled={!canSpawnFromPlan}
+                    title={
+                      !chainValid && planBundleStatus === 'valid'
+                        ? '上游文档审批链未就绪，请先批准或重批上游文档'
+                        : undefined
+                    }
                     onClick={onOpenSpawnModal}
                     data-testid="open-spawn-btn"
                   >
@@ -288,24 +538,63 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = React.memo(
             </div>
           )}
 
-          {isPlanDoc && activeDoc?.approvalStatus === 'stale' && (
+          {isActiveInPlanBundle && planBundleStatus === 'stale' && (
+            <div className="doc-banner danger" data-testid="stale-spawn-blocked">
+              {requiresLegacyReapproval
+                ? `检测到旧版单文件 plan.md 审批（${planBundle?.legacyApproval?.sha256.slice(0, 7) ?? activeDoc?.latestApproval?.sha256.slice(0, 7) ?? '旧版本'}），已按 fail-closed 阻断派单。请按聚合规划包（__plan_bundle__）一次性重新批准。`
+                : planBundle?.error
+                  ? `规划包校验失败（${planBundle.error}），已阻断派单，请修复文档后重新批准。`
+                  : `规划包（plan.md / plans/**）内容已变更，原审批（${planBundle?.latestApproval?.sha256.slice(0, 7) ?? activeDoc?.latestApproval?.sha256.slice(0, 7) ?? '旧版本'}）已失效。为防止错派任务，已禁止基于旧审批直接派生，请先重新批准最新规划包。`}
+            </div>
+          )}
+
+          {upstreamBlockers.length > 0 && (isActiveInPlanBundle || Boolean(planDoc)) && (
             <div
-              style={{
-                padding: '7px 10px',
-                borderRadius: 6,
-                background: 'var(--red-bg)',
-                color: 'var(--red)',
-                fontSize: 12,
-              }}
-              data-testid="stale-spawn-blocked"
+              className={`doc-banner ${upstreamStale.length > 0 ? 'danger' : 'warn'}`}
+              data-testid="upstream-chain-blocked"
             >
-              plan.md 内容已变更，原审批（{activeDoc.latestApproval?.sha256.slice(0, 7) ?? '旧版本'}）已失效。为防止错派任务，已禁止基于旧审批直接派生，请先重新批准最新文档。
+              <div>
+                {upstreamStale.length > 0
+                  ? '上游门禁文档已变更过期，已阻断派单，请先重新批准：'
+                  : '上游门禁文档尚未批准，派单前须完成审批：'}
+              </div>
+              <div className="doc-banner-links">
+                {upstreamStale.map((docName) => (
+                  <button
+                    type="button"
+                    key={`stale:${docName}`}
+                    className="doc-banner-chip mono"
+                    onClick={() => onSelectDoc(docName)}
+                    data-testid={`jump-upstream-${docName}`}
+                  >
+                    {docName} · 已过期 →
+                  </button>
+                ))}
+                {upstreamUnapproved.map((docName) => (
+                  <button
+                    type="button"
+                    key={`unapproved:${docName}`}
+                    className="doc-banner-chip mono"
+                    onClick={() => onSelectDoc(docName)}
+                    data-testid={`jump-upstream-${docName}`}
+                  >
+                    {docName} · 待批准 →
+                  </button>
+                ))}
+              </div>
             </div>
           )}
 
           {linkedTickets.length > 0 && (
             <div
-              style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', fontSize: 12, color: 'var(--text-3)' }}
+              style={{
+                display: 'flex',
+                gap: 6,
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                fontSize: 12,
+                color: 'var(--text-3)',
+              }}
               data-testid="initiative-linked-tickets"
             >
               <span>关联工单</span>

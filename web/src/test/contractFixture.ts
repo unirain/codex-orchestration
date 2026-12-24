@@ -467,14 +467,16 @@ export function createPhaseBFixtureState(): ContractFixtureState {
             filename: 'intent.md',
             path: 'docs/initiatives/creator-kg/intent.md',
             bytes: 120,
-            sha256: 'sha-intent-1111111',
+            sha256: '1'.repeat(64),
             content: '# Intent\n统一达人关系图谱查询。',
             approvalStatus: 'valid',
+            approvalTarget: 'doc',
+            inPlanBundle: false,
             latestApproval: {
               id: 'appr-intent-1',
               initiativeId: 'init-1',
               docPath: 'intent.md',
-              sha256: 'sha-intent-1111111',
+              sha256: '1'.repeat(64),
               approver: 'me',
               approvedAt: 1797581200000,
             },
@@ -483,22 +485,63 @@ export function createPhaseBFixtureState(): ContractFixtureState {
             filename: 'spec.md',
             path: 'docs/initiatives/creator-kg/spec.md',
             bytes: 210,
-            sha256: 'sha-spec-2222222',
+            sha256: '2'.repeat(64),
             content:
               '# Spec\n\n<script>window.__docXss=true</script>\n\n[bad](javascript:alert(1)) 安全数据契约。',
-            approvalStatus: 'unapproved',
-            latestApproval: null,
+            approvalStatus: 'valid',
+            approvalTarget: 'doc',
+            inPlanBundle: false,
+            latestApproval: {
+              id: 'appr-spec-1',
+              initiativeId: 'init-1',
+              docPath: 'spec.md',
+              sha256: '2'.repeat(64),
+              approver: 'me',
+              approvedAt: 1797581300000,
+            },
           },
           {
             filename: 'plan.md',
             path: 'docs/initiatives/creator-kg/plan.md',
             bytes: 340,
-            sha256: 'sha-plan-3333333',
+            sha256: '3'.repeat(64),
             content: '# Plan\n- [ ] Build schema\n- [ ] Sync worker\n- [ ] Optional backfill',
             approvalStatus: 'unapproved',
+            approvalTarget: '__plan_bundle__',
+            inPlanBundle: true,
+            latestApproval: null,
+          },
+          {
+            filename: 'plans/tasks/TASK-001.md',
+            path: 'docs/initiatives/creator-kg/plans/tasks/TASK-001.md',
+            bytes: 180,
+            sha256: '4'.repeat(64),
+            content:
+              '# Task Plan: Build schema\n\n<img src=x onerror="window.__docXss=true" />定义图谱节点与边表结构。',
+            approvalStatus: 'unapproved',
+            approvalTarget: '__plan_bundle__',
+            inPlanBundle: true,
             latestApproval: null,
           },
         ],
+        intentSha256: '1'.repeat(64),
+        specSha256: '2'.repeat(64),
+        planBundleSha256: '5'.repeat(64),
+        planBundle: {
+          sha256: '5'.repeat(64),
+          entries: [
+            { path: 'plan.md', sha256: '3'.repeat(64), bytes: 340 },
+            { path: 'plans/tasks/TASK-001.md', sha256: '4'.repeat(64), bytes: 180 },
+          ],
+          approvalStatus: 'unapproved',
+          latestApproval: null,
+          legacyApproval: null,
+          requiresReapproval: false,
+          error: null,
+        },
+        chainValid: false,
+        staleDocs: [],
+        unapprovedDocs: ['__plan_bundle__'],
         approvals: [],
         proposedTickets: [
           { tempId: 'task-1', title: 'Build schema', scope: 'Create nodes and edges', selected: true },
@@ -570,8 +613,8 @@ export function createPhaseBFixtureState(): ContractFixtureState {
             title: '达人知识图谱',
             stage: 'awaiting_approval',
             approvalId: 'appr-init-1',
-            docPath: 'plan.md',
-            docSha256: 'sha-plan-3333333',
+            docPath: '__plan_bundle__',
+            docSha256: '5'.repeat(64),
           },
         },
       ],
@@ -1049,6 +1092,43 @@ export function createContractHarness(state: ContractFixtureState = createDefaul
       return jsonResponse(200, { repo: repo.repository, initiatives: list })
     }
 
+    const syncInitiativeChain = (detail: InitiativeDetailResponse) => {
+      const isBundleMember = (f: string) => f === 'plan.md' || f.startsWith('plans/')
+      const intentDoc = detail.docs.find((d) => d.filename === 'intent.md')
+      const specDoc = detail.docs.find((d) => d.filename === 'spec.md')
+      const planDoc = detail.docs.find((d) => d.filename === 'plan.md')
+      const bundleStatus = detail.planBundle?.approvalStatus ?? planDoc?.approvalStatus ?? 'unapproved'
+      const staleDocs: string[] = []
+      const unapprovedDocs: string[] = []
+      if (intentDoc) {
+        if (intentDoc.approvalStatus === 'stale') staleDocs.push('intent.md')
+        else if (intentDoc.approvalStatus === 'unapproved') unapprovedDocs.push('intent.md')
+      }
+      if (specDoc) {
+        if (specDoc.approvalStatus === 'stale') staleDocs.push('spec.md')
+        else if (specDoc.approvalStatus === 'unapproved') unapprovedDocs.push('spec.md')
+      }
+      if (planDoc) {
+        if (bundleStatus === 'stale') staleDocs.push('__plan_bundle__')
+        else if (bundleStatus === 'unapproved') unapprovedDocs.push('__plan_bundle__')
+        for (const d of detail.docs) {
+          if (isBundleMember(d.filename)) {
+            d.inPlanBundle = true
+            d.approvalTarget = '__plan_bundle__'
+            d.approvalStatus = bundleStatus
+            if (detail.planBundle) d.latestApproval = detail.planBundle.latestApproval ?? null
+          }
+        }
+      }
+      detail.intentSha256 = intentDoc?.sha256 ?? null
+      detail.specSha256 = specDoc?.sha256 ?? null
+      detail.planBundleSha256 = detail.planBundle?.sha256 ?? detail.planBundleSha256 ?? planDoc?.sha256 ?? null
+      detail.staleDocs = staleDocs
+      detail.unapprovedDocs = unapprovedDocs
+      detail.chainValid = Boolean(planDoc && staleDocs.length === 0 && unapprovedDocs.length === 0)
+      return detail
+    }
+
     const initShowMatch = /^initiatives\/([^/]+)$/.exec(subPath)
     if (method === 'GET' && initShowMatch) {
       if (repo.legacy || repo.capabilities.initiatives === false) {
@@ -1059,7 +1139,7 @@ export function createContractHarness(state: ContractFixtureState = createDefaul
         (d) => d.initiative.id === idOrSlug || d.initiative.slug === idOrSlug,
       )
       if (!detail) return jsonResponse(404, { code: 'INITIATIVE_NOT_FOUND', error: 'Unknown initiative' })
-      return jsonResponse(200, detail)
+      return jsonResponse(200, syncInitiativeChain(detail))
     }
 
     const initMsgMatch = /^initiatives\/([^/]+)\/message$/.exec(subPath)
@@ -1093,6 +1173,54 @@ export function createContractHarness(state: ContractFixtureState = createDefaul
         return jsonResponse(409, { code: 'INITIATIVE_ARCHIVED', error: 'Initiative archived' })
       }
       const docPath = String(parsedBody?.docPath ?? '')
+      if (docPath === 'plan.md' || docPath.startsWith('plans/')) {
+        return jsonResponse(400, {
+          code: 'INVALID_PLAN_APPROVAL_TARGET',
+          error: `INVALID_PLAN_APPROVAL_TARGET: plan documents must be approved as __plan_bundle__`,
+        })
+      }
+      if (docPath === '__plan_bundle__') {
+        const planDoc = detail.docs.find((d) => d.filename === 'plan.md')
+        if (!planDoc) return jsonResponse(404, { code: 'DOC_NOT_FOUND', error: 'plan.md not found' })
+        const bundleSha = detail.planBundleSha256 ?? detail.planBundle?.sha256 ?? planDoc.sha256
+        if (bundleSha !== parsedBody?.sha256) {
+          return jsonResponse(409, {
+            code: 'DOC_HASH_MISMATCH',
+            error: 'Plan bundle hash mismatch',
+            currentSha256: bundleSha,
+          })
+        }
+        const approval = {
+          id: `appr-__plan_bundle__-${Date.now()}`,
+          initiativeId: detail.initiative.id,
+          docPath: '__plan_bundle__',
+          sha256: bundleSha,
+          approver: String(parsedBody?.approver ?? 'me'),
+          approvedAt: Date.now(),
+        }
+        if (detail.planBundle) {
+          detail.planBundle.approvalStatus = 'valid'
+          detail.planBundle.latestApproval = approval
+          detail.planBundle.requiresReapproval = false
+        }
+        for (const d of detail.docs) {
+          if (d.filename === 'plan.md' || d.filename.startsWith('plans/')) {
+            d.approvalStatus = 'valid'
+            d.latestApproval = approval
+          }
+        }
+        detail.approvals.push(approval)
+        syncInitiativeChain(detail)
+        return jsonResponse(200, {
+          ok: true,
+          initiativeId: detail.initiative.id,
+          slug: detail.initiative.slug,
+          stage: detail.initiative.stage,
+          approval,
+          planBundleSha256: bundleSha,
+          proposedTickets: detail.proposedTickets ?? [],
+        })
+      }
       const doc = detail.docs.find((d) => d.filename === docPath)
       if (!doc) return jsonResponse(404, { code: 'DOC_NOT_FOUND', error: 'Doc not found' })
       if (doc.sha256 !== parsedBody?.sha256) {
@@ -1113,13 +1241,13 @@ export function createContractHarness(state: ContractFixtureState = createDefaul
       doc.approvalStatus = 'valid'
       doc.latestApproval = approval
       detail.approvals.push(approval)
+      syncInitiativeChain(detail)
       return jsonResponse(200, {
         ok: true,
         initiativeId: detail.initiative.id,
         slug: detail.initiative.slug,
         stage: detail.initiative.stage,
         approval,
-        ...(docPath === 'plan.md' ? { proposedTickets: detail.proposedTickets ?? [] } : {}),
       })
     }
 
@@ -1134,9 +1262,24 @@ export function createContractHarness(state: ContractFixtureState = createDefaul
       )
       if (!detail) return jsonResponse(404, { code: 'INITIATIVE_NOT_FOUND', error: 'Unknown initiative' })
       if (state.spawnStaleError) {
+        if (detail.planBundle) detail.planBundle.approvalStatus = 'stale'
         const planDoc = detail.docs.find((d) => d.filename === 'plan.md')
         if (planDoc) planDoc.approvalStatus = 'stale'
-        return jsonResponse(409, { code: 'APPROVAL_STALE', error: 'plan.md changed after approval' })
+        syncInitiativeChain(detail)
+        return jsonResponse(409, { code: 'APPROVAL_STALE', error: 'plan bundle changed after approval' })
+      }
+      syncInitiativeChain(detail)
+      if (detail.planBundle?.requiresReapproval) {
+        return jsonResponse(409, {
+          code: 'APPROVAL_STALE',
+          error: 'Legacy plan.md approval requires re-approval as __plan_bundle__',
+        })
+      }
+      if (!detail.chainValid) {
+        return jsonResponse(409, {
+          code: detail.staleDocs?.length ? 'APPROVAL_STALE' : 'APPROVAL_REQUIRED',
+          error: `Approval chain invalid (${[...(detail.staleDocs ?? []), ...(detail.unapprovedDocs ?? [])].join(', ')})`,
+        })
       }
       const tasks = (parsedBody?.tasks ?? []) as InitiativeSpawnTaskInput[]
       const selected = tasks.filter((t) => t.selected)

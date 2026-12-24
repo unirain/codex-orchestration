@@ -273,6 +273,41 @@ export interface InitiativeApproval {
 
 export type DocApprovalStatus = 'valid' | 'stale' | 'unapproved'
 
+export const PLAN_BUNDLE_DOC_PATH = '__plan_bundle__'
+
+export interface PlanBundleEntry {
+  path: string
+  sha256: string
+  bytes: number
+}
+
+export interface PlanBundleSummary {
+  sha256: string | null
+  entries: PlanBundleEntry[]
+  approvalStatus: DocApprovalStatus
+  latestApproval?: InitiativeApproval | null
+  legacyApproval?: InitiativeApproval | null
+  requiresReapproval?: boolean
+  error?: string | null
+}
+
+export interface ApprovalChainEntry {
+  present: boolean
+  sha256: string | null
+  status: DocApprovalStatus
+  approvalId: string | null
+  error?: string | null
+}
+
+export interface DocTreeNode {
+  name: string
+  path: string
+  kind: 'dir' | 'file'
+  approvalStatus?: DocApprovalStatus
+  inPlanBundle?: boolean
+  children?: DocTreeNode[]
+}
+
 export interface InitiativeDoc {
   filename: string
   path: string
@@ -281,6 +316,8 @@ export interface InitiativeDoc {
   content: string
   approvalStatus: DocApprovalStatus
   latestApproval?: InitiativeApproval | null
+  approvalTarget?: '__plan_bundle__' | 'doc' | string
+  inPlanBundle?: boolean
 }
 
 export interface ProposedTicket {
@@ -327,7 +364,16 @@ export interface InitiativeDetailResponse {
   repo: string
   initiative: InitiativeDetailInfo
   docs: InitiativeDoc[]
+  docTree?: DocTreeNode[]
   approvals: InitiativeApproval[]
+  intentSha256?: string | null
+  specSha256?: string | null
+  planBundleSha256?: string | null
+  planBundle?: PlanBundleSummary | null
+  approvalChain?: Record<string, ApprovalChainEntry>
+  chainValid?: boolean
+  staleDocs?: string[]
+  unapprovedDocs?: string[]
   proposedTickets?: ProposedTicket[]
   tickets: InitiativeLinkedTicket[]
   turns: InitiativeTurn[]
@@ -350,6 +396,7 @@ export interface InitiativeApproveResponse {
   slug: string
   stage: string
   approval: InitiativeApproval
+  planBundleSha256?: string | null
   proposedTickets?: ProposedTicket[]
 }
 
@@ -365,7 +412,11 @@ export interface InitiativeSpawnResponse {
   initiativeId: string
   slug: string
   approvalId: string
+  docPath?: string
   docSha256: string
+  planBundleSha256?: string
+  handoffRevision?: string
+  handoffManifestSha256?: string
   stage: string
   tickets: Array<{
     ticketId: string
