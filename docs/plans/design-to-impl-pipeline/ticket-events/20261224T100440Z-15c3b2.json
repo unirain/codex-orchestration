@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "id": "20261224T100440Z-15c3b2",
+  "ticket": "design-to-impl-pipeline",
+  "type": "verification",
+  "at": "2026-12-24T10:04:40Z",
+  "seq": 1798106680357323000,
+  "branch": "work/design-to-impl-mvp2",
+  "data": {
+    "stage": "test",
+    "verdict": "pass",
+    "scope": "full",
+    "tier": "strict",
+    "task": "",
+    "evaluator_mode": "isolated-subagent",
+    "commit": "e15d3fb9e60a8e13086ba425cf74f2ff0494afab",
+    "report": "/Users/lim/workspace/code/unirain/codex-orchestration/.codex/tickets/reviews/design-to-impl-pipeline-test-e15d3fb9.md",
+    "note": "Independent outer-loop test PASS: web build+51 Vitest, 257/257 executed backend tests (+real Docker), 4/4 new black-box outer-loop tests, 2/2 Continuous Evals (100%), and 6 live desktop/mobile Chrome UI checks green",
+    "mandate_docs": [
+      {
+        "path": "docs/plans/design-to-impl-pipeline/intent.md",
+        "sha256": "8fb9bb19490054e29cb5b48313b282aaa9aea467a517a38a3501f6184389624d"
+      },
+      {
+        "path": "docs/plans/design-to-impl-pipeline/spec.md",
+        "sha256": "8ed4a8d181251a54ee1cab13cb185280a704340203e20fc6046492b8cb64d28f"
+      },
+      {
+        "path": "docs/plans/design-to-impl-pipeline/plan.md",
+        "sha256": "e3a8aa168007d2166804c860ec7f095668be7a36394352bf2f35d0e3055d00cd"
+      }
+    ]
+  }
+}
