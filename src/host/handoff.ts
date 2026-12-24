@@ -478,6 +478,8 @@ export interface FreezeHandoffInput {
   initiativeId: string
   slug: string
   chain: ApprovalChain
+  /** Unapproved upstream doc paths explicitly waived by verified human stage waivers (never stale docs). */
+  waivedDocs?: readonly string[]
   planApprovalId: string
   spawnId: string
   confirmedTasks: Array<{ title: string; scope: string; deliverableId?: string; taskIds?: string[] }>
@@ -693,7 +695,15 @@ function stale(message: string): never {
  */
 export function freezeHandoffSnapshot(input: FreezeHandoffInput): FrozenHandoff {
   const { chain } = input
-  if (!chain.chainValid || !chain.plan.sha256) stale('approval chain is not valid; snapshot refused')
+  const waivedSet = new Set(input.waivedDocs ?? [])
+  const chainAcceptable =
+    chain.chainValid ||
+    (waivedSet.size > 0 &&
+      chain.plan.present &&
+      chain.plan.status === 'valid' &&
+      chain.staleDocs.length === 0 &&
+      chain.unapprovedDocs.every((d) => waivedSet.has(d)))
+  if (!chainAcceptable || !chain.plan.sha256) stale('approval chain is not valid; snapshot refused')
   const slug = validateSlug(input.slug)
   const secrets = input.secrets ?? []
   const realRepo = realpathSync(input.repoDir)
@@ -704,6 +714,7 @@ export function freezeHandoffSnapshot(input: FreezeHandoffInput): FrozenHandoff 
   const sources: Array<{ path: string; sha256: string }> = []
   for (const doc of [chain.intent, chain.spec]) {
     if (!doc.present) continue
+    if (doc.status === 'unapproved' && waivedSet.has(doc.docPath)) continue
     if (doc.status !== 'valid' || !doc.sha256) stale(`${doc.docPath} is not approved`)
     sources.push({ path: doc.docPath, sha256: doc.sha256 })
   }

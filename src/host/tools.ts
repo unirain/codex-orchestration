@@ -254,20 +254,27 @@ export class RoleHandlers {
     }
     if (ctx.role === 'design' && ctx.tool !== 'initiative_reply') {
       const value = this.designFs(ctx, args)
+      const isDocWriteOk =
+        ctx.tool === 'initiative_write_doc' &&
+        value &&
+        typeof value === 'object' &&
+        (value as { ok?: unknown }).ok === true
+      if (isDocWriteOk && args.stage !== undefined) {
+        store.atomic(() => {
+          this.validate(ctx)
+          const nextStage = this.hooks.updateDesignStage?.(ctx.initiativeId!, args.stage as InitiativeStage)
+          if (nextStage) (value as Record<string, unknown>).stage = nextStage
+        })
+      }
+      // Run post-write structural evaluation (spawnSync python3) outside SQLite write transaction.
+      if (isDocWriteOk && this.hooks.afterDocWrite) {
+        const structuralCheck = this.hooks.afterDocWrite(ctx.initiativeId!, String(args.filename))
+        if (structuralCheck !== undefined) {
+          ;(value as Record<string, unknown>).structuralCheck = structuralCheck
+        }
+      }
       return store.atomic(() => {
         this.validate(ctx)
-        if (ctx.tool === 'initiative_write_doc' && value && typeof value === 'object' && (value as { ok?: unknown }).ok === true) {
-          if (args.stage !== undefined) {
-            const nextStage = this.hooks.updateDesignStage?.(ctx.initiativeId!, args.stage as InitiativeStage)
-            if (nextStage) (value as Record<string, unknown>).stage = nextStage
-          }
-          if (this.hooks.afterDocWrite) {
-            const structuralCheck = this.hooks.afterDocWrite(ctx.initiativeId!, String(args.filename))
-            if (structuralCheck !== undefined) {
-              ;(value as Record<string, unknown>).structuralCheck = structuralCheck
-            }
-          }
-        }
         return remember(value)
       })
     }

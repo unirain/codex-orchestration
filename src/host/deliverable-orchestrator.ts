@@ -47,6 +47,7 @@ import {
   PLAN_BUNDLE_DOC_PATH,
   STALE_GATE_PLAN_BUNDLE,
   type InitiativeDeliverable,
+  type InitiativeDeliverableStatus,
   type InitiativeEvalRecord,
   type InitiativeGate,
   type InitiativeRecord,
@@ -540,11 +541,102 @@ export function checkLocalWorktreeClean(
   }
 }
 
+export interface ExpectedUpstreamMerge {
+  deliverableId: string
+  ticketIds: string[]
+  prNumbers: number[]
+  commitShas: string[]
+  expectedWriteSet: string[]
+  allowedTestPaths: string[]
+}
+
+interface ParsedFirstParentCommit {
+  sha: string
+  parents: string[]
+  message: string
+  files: string[]
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function parseFirstParentCommits(raw: string): ParsedFirstParentCommit[] {
+  const records = raw.split('\x1e').filter((chunk) => chunk.trim().length > 0)
+  const commits: ParsedFirstParentCommit[] = []
+  for (const rec of records) {
+    const firstSep = rec.indexOf('\x1f')
+    if (firstSep < 0) continue
+    const secondSep = rec.indexOf('\x1f', firstSep + 1)
+    if (secondSep < 0) continue
+    const thirdSep = rec.indexOf('\x1f', secondSep + 1)
+    if (thirdSep < 0) continue
+    const sha = rec.slice(0, firstSep).trim()
+    const parents = rec
+      .slice(firstSep + 1, secondSep)
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean)
+    const message = rec.slice(secondSep + 1, thirdSep)
+    const files = dedupe(
+      rec
+        .slice(thirdSep + 1)
+        .split(/\r?\n/)
+        .map((s) => s.trim().replace(/\\/g, '/').replace(/^(?:\.\/)+/, ''))
+        .filter(Boolean),
+    )
+    if (SHA40_RE.test(sha)) {
+      commits.push({ sha, parents, message, files })
+    }
+  }
+  return commits
+}
+
+function matchCommitToExpectedUpstream(
+  commit: ParsedFirstParentCommit,
+  expectedUpstreams: readonly ExpectedUpstreamMerge[],
+): ExpectedUpstreamMerge | null {
+  const shaLow = commit.sha.toLowerCase()
+  const parentSet = new Set(commit.parents.map((p) => p.toLowerCase()))
+  for (const up of expectedUpstreams) {
+    if (
+      up.commitShas.some((c) => {
+        const low = c.trim().toLowerCase()
+        return Boolean(low) && (low === shaLow || parentSet.has(low))
+      })
+    ) {
+      return up
+    }
+    if (
+      up.prNumbers.some((pr) => {
+        if (!Number.isSafeInteger(pr) || pr <= 0) return false
+        const prRe = new RegExp(
+          `(?:merge pull request #${pr}\\b|\\(#${pr}\\)|\\bpr\\s*#${pr}\\b|/pull/${pr}\\b)`,
+          'i',
+        )
+        return prRe.test(commit.message)
+      })
+    ) {
+      return up
+    }
+    if (up.ticketIds.some((tid) => Boolean(tid) && commit.message.includes(tid))) {
+      return up
+    }
+    const delIdRe = new RegExp(`(?<![A-Za-z0-9_-])${escapeRegExp(up.deliverableId)}(?![A-Za-z0-9_-])`)
+    if (delIdRe.test(commit.message)) {
+      return up
+    }
+  }
+  return null
+}
+
 /**
  * 3-state remote `baseCommit` drift check (FR-011, AC-007):
  * 1. `no_drift`: actual base equals planned base (or non-git repo).
- * 2. `non_conflicting_drift`: base advanced, but changed files do not intersect `expectedWriteSet` or `protectedFiles`.
- * 3. `conflicting_drift`: base advanced and changed files intersect `expectedWriteSet` or `protectedFiles`.
+ * 2. `non_conflicting_drift`: base advanced, but changed files do not intersect `expectedWriteSet` or `protectedFiles`
+ *    (or overlapping `expectedWriteSet` changes belong strictly to verified merged upstream Deliverables' own write scope).
+ * 3. `conflicting_drift`: base advanced and external/unattributed changed files intersect `expectedWriteSet`
+ *    or any changed file intersects `protectedFiles`.
  */
 export function checkBaseDrift(
   repoDir: string,
@@ -553,6 +645,7 @@ export function checkBaseDrift(
     baseBranch?: string
     expectedWriteSet: readonly string[]
     protectedFiles: readonly string[]
+    expectedUpstreamMerges?: readonly ExpectedUpstreamMerge[]
     secrets?: readonly string[]
     gitPath?: string
   },
@@ -631,11 +724,13 @@ export function checkBaseDrift(
   }
 
   // Verify planned commit is reachable in diffGitDir (or fallback to repoDir).
+  let effectiveDiffGitDir = diffGitDir
   let diffRes = runIsolatedGit(diffGitDir, ['diff', '--name-only', '--no-renames', `${planned}..${actualBaseCommit}`], {
     gitPath: options.gitPath,
     maxBuffer: 8 * 1024 * 1024,
   })
   if (!diffRes.ok && diffGitDir !== repoDir) {
+    effectiveDiffGitDir = repoDir
     diffRes = runIsolatedGit(repoDir, ['diff', '--name-only', '--no-renames', `${planned}..${actualBaseCommit}`], {
       gitPath: options.gitPath,
       maxBuffer: 8 * 1024 * 1024,
@@ -668,10 +763,74 @@ export function checkBaseDrift(
     }
   }
 
-  const watchedPatterns = dedupe([...options.expectedWriteSet, ...options.protectedFiles])
-  const conflictingFiles = changedFiles.filter((file) =>
-    watchedPatterns.some((pat) => matchPathPattern(file, pat)),
+  const protectedConflicts = changedFiles.filter((file) =>
+    options.protectedFiles.some((pat) => matchPathPattern(file, pat)),
   )
+  const writeSetConflicts = changedFiles.filter((file) =>
+    options.expectedWriteSet.some((pat) => matchPathPattern(file, pat)),
+  )
+
+  let conflictingFiles = dedupe([...protectedConflicts, ...writeSetConflicts])
+  let attributedUpstreamIds: string[] = []
+
+  // When protectedFiles are untouched and write-set overlaps exist, exclude commits that belong
+  // strictly to verified already-merged upstream Deliverables of this initiative within their own write boundaries.
+  if (
+    protectedConflicts.length === 0 &&
+    writeSetConflicts.length > 0 &&
+    options.expectedUpstreamMerges &&
+    options.expectedUpstreamMerges.length > 0
+  ) {
+    const ancestorRes = runIsolatedGit(
+      effectiveDiffGitDir,
+      ['merge-base', '--is-ancestor', planned, actualBaseCommit],
+      { gitPath: options.gitPath },
+    )
+    if (ancestorRes.ok) {
+      const logRes = runIsolatedGit(
+        effectiveDiffGitDir,
+        [
+          '-c',
+          'core.quotepath=false',
+          'log',
+          '--first-parent',
+          '--reverse',
+          '--no-renames',
+          '--name-only',
+          '-m',
+          '--format=%x1e%H%x1f%P%x1f%B%x1f',
+          `${planned}..${actualBaseCommit}`,
+        ],
+        { gitPath: options.gitPath, maxBuffer: 8 * 1024 * 1024 },
+      )
+      if (logRes.ok) {
+        const commits = parseFirstParentCommits(logRes.stdout.toString('utf8'))
+        if (commits.length > 0) {
+          const unattributedFiles: string[] = []
+          const matchedIds = new Set<string>()
+          for (const commit of commits) {
+            const matched = matchCommitToExpectedUpstream(commit, options.expectedUpstreamMerges)
+            if (!matched) {
+              unattributedFiles.push(...commit.files)
+              continue
+            }
+            matchedIds.add(matched.deliverableId)
+            const allowedPatterns = dedupe([...matched.expectedWriteSet, ...matched.allowedTestPaths])
+            for (const file of commit.files) {
+              if (!allowedPatterns.some((pat) => matchPathPattern(file, pat))) {
+                unattributedFiles.push(file)
+              }
+            }
+          }
+          attributedUpstreamIds = [...matchedIds].sort()
+          const remainingConflicts = dedupe(unattributedFiles).filter((file) =>
+            options.expectedWriteSet.some((pat) => matchPathPattern(file, pat)),
+          )
+          conflictingFiles = remainingConflicts
+        }
+      }
+    }
+  }
 
   if (conflictingFiles.length > 0) {
     const sample = conflictingFiles.slice(0, 8).join(', ')
@@ -692,6 +851,10 @@ export function checkBaseDrift(
 
   const sample = changedFiles.slice(0, 6).join(', ')
   const extra = changedFiles.length > 6 ? ` (+${changedFiles.length - 6} more)` : ''
+  const upstreamNote =
+    attributedUpstreamIds.length > 0
+      ? ` (includes expected merged upstream ${attributedUpstreamIds.join(', ')})`
+      : ''
   return {
     state: 'non_conflicting_drift',
     plannedBaseCommit: planned,
@@ -700,7 +863,7 @@ export function checkBaseDrift(
     changedFiles,
     conflictingFiles: [],
     summary: sanitizeSummary(
-      `Base advanced from ${planned.slice(0, 12)} to ${actualBaseCommit.slice(0, 12)} (${changedFiles.length} non-conflicting file(s) changed${sample ? `: ${sample}${extra}` : ''})`,
+      `Base advanced from ${planned.slice(0, 12)} to ${actualBaseCommit.slice(0, 12)} (${changedFiles.length} non-conflicting file(s) changed${upstreamNote}${sample ? `: ${sample}${extra}` : ''})`,
       secrets,
     ),
   }
@@ -1427,12 +1590,35 @@ export class DeliverableOrchestrator {
             : `spec.md must be approved or explicitly waived by human (with verified Specification waiver headers in plan.md) before approving ${PLAN_BUNDLE_DOC_PATH}`,
         )
       }
-      // If intent.md also exists on disk, it cannot be stale/unapproved unless waived.
+      // Verify spec.md's intent waiver header when spec.md is present (consistent with spec approval & verifySpawnChain).
+      let intentWaiverCheck: ReturnType<typeof verifyWaiverHeader> | null = null
+      if (chain.spec.present) {
+        const specDoc = readInitiativeDoc(this.config.repoDir, init.slug, 'spec.md', {
+          expectedSlug: init.slug,
+          secrets,
+        })
+        intentWaiverCheck = verifyWaiverHeader('intent', specDoc.content, persistedStageWaivers)
+        if (intentWaiverCheck.isWaived && !intentWaiverCheck.valid) {
+          throw new OrchestrationError(
+            (intentWaiverCheck.errorCode ?? 'WAIVER_FORGED_OR_UNKNOWN') as OrchestrationErrorCode,
+            intentWaiverCheck.error ?? 'Invalid or forged intent waiver header in spec.md',
+          )
+        }
+      }
+
+      // If intent.md also exists on disk: stale ALWAYS fails closed; unapproved is allowed ONLY
+      // when spec.md carries a valid, DB-verified human `stage: intent` waiver header.
       if (chain.intent.present && chain.intent.status !== 'valid') {
-        throw new OrchestrationError(
-          'UPSTREAM_STAGE_REQUIRED',
-          `intent.md is present but ${chain.intent.status}; approve intent.md before approving ${PLAN_BUNDLE_DOC_PATH}`,
-        )
+        const intentWaived =
+          chain.intent.status === 'unapproved' &&
+          intentWaiverCheck?.isWaived === true &&
+          intentWaiverCheck.valid
+        if (!intentWaived) {
+          throw new OrchestrationError(
+            'UPSTREAM_STAGE_REQUIRED',
+            `intent.md is present but ${chain.intent.status}; approve intent.md before approving ${PLAN_BUNDLE_DOC_PATH}`,
+          )
+        }
       }
 
       // 2. Strict single-source plan-graph.ts parse (BR-002, never waivable).
@@ -1502,9 +1688,10 @@ export class DeliverableOrchestrator {
   /**
    * Verifies upstream chain freshness for `initiative-spawn`, honoring verified persisted stage waivers.
    */
-  verifySpawnChain(init: InitiativeRecord, chain: ApprovalChain): void {
+  verifySpawnChain(init: InitiativeRecord, chain: ApprovalChain): { waivedDocs: string[] } {
     const secrets = this.secrets()
     const persistedStageWaivers = this.stageWaivers(init.id).map(toWaiverIdentity)
+    const waivedDocs: string[] = []
 
     // Present intent.md / spec.md: stale docs ALWAYS fail closed; unapproved docs fail unless explicitly waived by a verified header.
     const planDoc = readInitiativeDoc(this.config.repoDir, init.slug, 'plan.md', {
@@ -1554,6 +1741,7 @@ export class DeliverableOrchestrator {
             `APPROVAL_REQUIRED: upstream ${doc.docPath} exists but has not been approved; approve it before spawning`,
           )
         }
+        waivedDocs.push(doc.docPath)
       }
     }
 
@@ -1570,6 +1758,8 @@ export class DeliverableOrchestrator {
         'intent.md is missing and no verified human stage waiver exists for intent',
       )
     }
+
+    return { waivedDocs }
   }
 
   /**
@@ -1654,6 +1844,97 @@ export class DeliverableOrchestrator {
       waivers: this.initiatives.listWaivers(initiativeId).map(toHandoffWaiverReceipt),
       evalReceipts: this.initiatives.listEvals(initiativeId).map(toHandoffEvalReceipt),
     }
+  }
+
+  private collectExpectedUpstreamMerges(
+    deliverable: InitiativeDeliverable,
+    allDeliverables: readonly InitiativeDeliverable[],
+    allGates: readonly InitiativeGate[],
+  ): ExpectedUpstreamMerge[] {
+    const delById = new Map(allDeliverables.map((d) => [d.deliverableId, d]))
+    const visited = new Set<string>([deliverable.deliverableId])
+    const queue: string[] = [deliverable.deliverableId]
+    const upstreamIds: string[] = []
+    while (queue.length > 0) {
+      const curId = queue.shift()!
+      const req = resolveDeliverableRequirements(curId, allDeliverables, allGates)
+      for (const upId of req.upstreamDeliverables) {
+        if (!visited.has(upId)) {
+          visited.add(upId)
+          upstreamIds.push(upId)
+          queue.push(upId)
+        }
+      }
+    }
+
+    const out: ExpectedUpstreamMerge[] = []
+    for (const upId of upstreamIds.sort()) {
+      const up = delById.get(upId)
+      if (!up || up.status !== 'merged') continue
+      const ticketIds = dedupe([up.ticketId, up.supersededByTicketId].filter((x): x is string => Boolean(x)))
+      const prNumbers = new Set<number>()
+      const commitShas = new Set<string>()
+      for (const tid of ticketIds) {
+        const ticket = this.domain.store.tickets.get(tid)
+        if (ticket) {
+          for (const f of ticket.follows ?? []) {
+            const m = /^github:.+\/pull\/(\d+)$/.exec(f.thread)
+            if (m) prNumbers.add(Number(m[1]))
+          }
+          const pulls = (ticket as { pulls?: Array<{ number?: number }> }).pulls
+          for (const p of pulls ?? []) {
+            if (typeof p?.number === 'number' && Number.isSafeInteger(p.number) && p.number > 0) {
+              prNumbers.add(p.number)
+            }
+          }
+          const deliveries = (ticket as { deliveries?: Array<{ pr?: number; commit?: string }> }).deliveries
+          for (const dlv of deliveries ?? []) {
+            if (typeof dlv?.pr === 'number' && Number.isSafeInteger(dlv.pr) && dlv.pr > 0) {
+              prNumbers.add(dlv.pr)
+            }
+            if (typeof dlv?.commit === 'string' && SHA40_RE.test(dlv.commit)) {
+              commitShas.add(dlv.commit.toLowerCase())
+            }
+          }
+        }
+        try {
+          const ops = this.domain.db
+            .prepare('SELECT commit_sha, pr FROM remote_ops WHERE ticket=?')
+            .all(tid) as Array<{ commit_sha?: string; pr?: number | null }>
+          for (const op of ops) {
+            if (typeof op.commit_sha === 'string' && SHA40_RE.test(op.commit_sha)) {
+              commitShas.add(op.commit_sha.toLowerCase())
+            }
+            if (typeof op.pr === 'number' && Number.isSafeInteger(op.pr) && op.pr > 0) {
+              prNumbers.add(op.pr)
+            }
+          }
+        } catch {
+          /* remote_ops table may not exist when Delivery is unconfigured */
+        }
+        try {
+          const tracked = this.domain.db
+            .prepare('SELECT number FROM tracked_pr WHERE ticket=?')
+            .all(tid) as Array<{ number?: number }>
+          for (const row of tracked) {
+            if (typeof row.number === 'number' && Number.isSafeInteger(row.number) && row.number > 0) {
+              prNumbers.add(row.number)
+            }
+          }
+        } catch {
+          /* tracked_pr table may not exist when Delivery is unconfigured */
+        }
+      }
+      out.push({
+        deliverableId: up.deliverableId,
+        ticketIds,
+        prNumbers: [...prNumbers].sort((a, b) => a - b),
+        commitShas: [...commitShas].sort(),
+        expectedWriteSet: [...up.expectedWriteSet],
+        allowedTestPaths: [...up.allowedTestPaths],
+      })
+    }
+    return out
   }
 
   private collectUpstreamReports(
@@ -1846,7 +2127,7 @@ export class DeliverableOrchestrator {
     if (!chain.plan.sha256 || chain.plan.sha256.toLowerCase() !== approval.sha256.toLowerCase()) {
       throw Error('APPROVAL_STALE: plan bundle was modified after approval; re-approval is required')
     }
-    this.verifySpawnChain(init, chain)
+    const { waivedDocs } = this.verifySpawnChain(init, chain)
 
     // Strict single-source plan-graph.ts parse (BR-002).
     const slugDir = this.slugDir(init.slug)
@@ -1941,6 +2222,7 @@ export class DeliverableOrchestrator {
       initiativeId: init.id,
       slug: init.slug,
       chain,
+      waivedDocs,
       planApprovalId: approval.id,
       spawnId: b.spawnId,
       deliverableId: singleWave1 ? singleWave1.node.id : null,
@@ -2441,6 +2723,7 @@ export class DeliverableOrchestrator {
         baseBranch: this.configuredBaseBranch(),
         expectedWriteSet: upstream.expectedWriteSet,
         protectedFiles: upstream.protectedFiles,
+        expectedUpstreamMerges: this.collectExpectedUpstreamMerges(upstream, allDeliverables, allGates),
         secrets,
         gitPath: this.gitPath,
       })
@@ -2530,6 +2813,9 @@ export class DeliverableOrchestrator {
     }
 
     if (input.action === 'retry_unlock') {
+      if (target.status === 'blocked_base_drift' && target.blockedReason?.startsWith('Design re-evaluation requested:')) {
+        this.initiatives.updateDeliverable(target.id, { blockedReason: null })
+      }
       const prog = this.reconcileInitiative(init.id)
       const updated = this.initiatives.getDeliverable(target.id)!
       const receipt = {
@@ -2547,9 +2833,13 @@ export class DeliverableOrchestrator {
 
     // action === 'reopen_design'
     const note = reason || `Operator requested returning ${target.deliverableId} to Design for re-evaluation`
-    const updated = this.initiatives.updateDeliverable(target.id, {
+    const reopenPatch: { status?: InitiativeDeliverableStatus; blockedReason: string } = {
       blockedReason: `Design re-evaluation requested: ${note}`,
-    })
+    }
+    if (target.status !== 'spawned' && target.status !== 'merged' && target.status !== 'superseded') {
+      reopenPatch.status = 'blocked_base_drift'
+    }
+    const updated = this.initiatives.updateDeliverable(target.id, reopenPatch)
     const receipt = {
       ok: true,
       id: input.id,
@@ -2664,6 +2954,15 @@ export class DeliverableOrchestrator {
     // Step 2: Evaluate all unspawned deliverables (`pending`, `waiting_dependency`, `waiting_gate`, `blocked_upstream`, `blocked_base_drift`).
     for (const d of deliverables) {
       if (d.status === 'spawned' || d.status === 'merged' || d.status === 'superseded') continue
+      // Preserve explicit operator pause for design re-evaluation until recovered (e.g. retry_unlock).
+      if (d.status === 'blocked_base_drift' && d.blockedReason?.startsWith('Design re-evaluation requested:')) {
+        blockedDeliverables.push({
+          deliverableId: d.deliverableId,
+          status: 'blocked_base_drift',
+          reason: d.blockedReason,
+        })
+        continue
+      }
       const { upstreamDeliverables, requiredGates } = resolveDeliverableRequirements(
         d.deliverableId,
         deliverables,
@@ -2728,16 +3027,6 @@ export class DeliverableOrchestrator {
       }
 
       // 2c. All upstream deliverables merged (or waived) AND all required GATEs approved!
-      // If user explicitly requested design re-evaluation, stay paused in blocked_base_drift until recovered.
-      if (d.status === 'blocked_base_drift' && d.blockedReason?.startsWith('Design re-evaluation requested:')) {
-        blockedDeliverables.push({
-          deliverableId: d.deliverableId,
-          status: 'blocked_base_drift',
-          reason: d.blockedReason,
-        })
-        continue
-      }
-
       // Run worktree cleanliness + 3-state base drift preflight before spawning!
       const worktree = checkLocalWorktreeClean(this.config.repoDir, {
         baseBranch: this.configuredBaseBranch(),
@@ -2778,6 +3067,7 @@ export class DeliverableOrchestrator {
         baseBranch: this.configuredBaseBranch(),
         expectedWriteSet: d.expectedWriteSet,
         protectedFiles: d.protectedFiles,
+        expectedUpstreamMerges: this.collectExpectedUpstreamMerges(d, deliverables, gates),
         secrets,
         gitPath: this.gitPath,
       })

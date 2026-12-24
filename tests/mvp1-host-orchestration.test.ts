@@ -2242,3 +2242,653 @@ test(
     assert.equal(tr2.models.evaluator, 'model-evaluator')
   },
 )
+
+test(
+  'Audit Rework #3: verifyDocApprovalGates allows __plan_bundle__ approval with persisted stage:intent waiver even when unapproved draft intent.md exists on disk (while stale intent.md still fails closed)',
+  { skip: !HAS_PYTHON3 },
+  async (t) => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'orch-mvp1-rework-intent-waiver-')))
+    chmodSync(root, 0o700)
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    const { repoDir, baseCommit } = setupRepoWithOrigin(root)
+    const stateDir = join(root, 'state')
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 })
+
+    const host = new Host(
+      {
+        actor: 'initiator',
+        repository: 'org/mvp1-waiver-draft',
+        repoDir,
+        provider: 'openai',
+        codex: '/bin/echo',
+        modelKeyEnv: 'MVP1_TEST_KEY',
+        image: 'unused:fixture',
+      },
+      stateDir,
+      { vendorRoot: VENDOR_SDLC_ROOT },
+    )
+    t.after(() => host.close())
+    await host.initialize()
+
+    const store = new InitiativeStore(host.domain.db)
+    const init = store.create({ title: 'Draft Intent Waived', slug: 'draft-intent-waived', stage: 'spec' })
+
+    // 1. Write an UNAPPROVED draft intent.md on disk
+    writeDoc(repoDir, init.slug, 'intent.md', validIntentMd(), { expectedSlug: init.slug })
+
+    // 2. Record a genuine persisted human stage waiver for 'intent'
+    const waiverRes: any = await host.command('initiative-waive', {
+      id: 'w-stage-intent-draft',
+      initiative: init.id,
+      kind: 'stage',
+      target: 'intent',
+      reason: 'Human sponsor waived draft intent.md and proceeded directly to spec',
+    })
+    assert.equal(waiverRes.ok, true)
+    const intentHeader = String(waiverRes.header)
+
+    // 3. Write spec.md with verified intent waiver header + valid 4-deliverable plan bundle
+    const specDoc = writeDoc(repoDir, init.slug, 'spec.md', validSpecMd(intentHeader), {
+      expectedSlug: init.slug,
+    })
+    const docs = writeFourDeliverableDocs(repoDir, init.slug, baseCommit, { skipIntent: true, skipSpec: true })
+
+    // Approve spec.md (with eval waiver) -> succeeds
+    await host.command('initiative-waive', {
+      id: 'w-eval-spec-draft',
+      initiative: init.id,
+      kind: 'eval',
+      target: 'spec.md',
+      targetSha256: specDoc.sha256,
+      reason: 'fixture eval waiver',
+    })
+    const specAppr: any = await host.command('initiative-approve', {
+      initiative: init.id,
+      docPath: 'spec.md',
+      sha256: specDoc.sha256,
+    })
+    assert.equal(specAppr.ok, true)
+
+    // 4. Approve __plan_bundle__ (with eval waiver) -> MUST SUCCEED despite unapproved draft intent.md on disk!
+    await host.command('initiative-waive', {
+      id: 'w-eval-plan-draft',
+      initiative: init.id,
+      kind: 'eval',
+      target: PLAN_BUNDLE_DOC_PATH,
+      targetSha256: docs.bundleSha,
+      reason: 'fixture eval waiver',
+    })
+    const planAppr: any = await host.command('initiative-approve', {
+      initiative: init.id,
+      docPath: PLAN_BUNDLE_DOC_PATH,
+      sha256: docs.bundleSha,
+    })
+    assert.equal(planAppr.ok, true)
+
+    // 5. Verify spawn ALSO succeeds consistently with verifySpawnChain!
+    const sp: any = await host.command('initiative-spawn', {
+      id: 'spawn-draft-intent-waived',
+      initiative: init.id,
+      approvalId: planAppr.approval.id,
+      deliverables: [{ deliverableId: 'D-001', selected: true }],
+    })
+    assert.equal(sp.ok, true)
+    assert.equal(sp.tickets.length, 1)
+
+    // 6. Contrast: if intent.md WAS previously approved and then edited (stale), __plan_bundle__ approval MUST still fail closed!
+    const staleInit = store.create({ title: 'Stale Intent Blocked', slug: 'stale-intent-blocked', stage: 'intent' })
+    const intentV1 = writeDoc(repoDir, staleInit.slug, 'intent.md', validIntentMd(), { expectedSlug: staleInit.slug })
+    await host.command('initiative-waive', {
+      id: 'w-stale-i-eval',
+      initiative: staleInit.id,
+      kind: 'eval',
+      target: 'intent.md',
+      targetSha256: intentV1.sha256,
+      reason: 'fixture eval waiver',
+    })
+    await host.command('initiative-approve', {
+      initiative: staleInit.id,
+      docPath: 'intent.md',
+      sha256: intentV1.sha256,
+    })
+    const staleStageWaiver: any = await host.command('initiative-waive', {
+      id: 'w-stale-stage-intent',
+      initiative: staleInit.id,
+      kind: 'stage',
+      target: 'intent',
+      reason: 'waiver cannot mask stale previously approved intent',
+    })
+    const staleSpec = writeDoc(repoDir, staleInit.slug, 'spec.md', validSpecMd(String(staleStageWaiver.header)), {
+      expectedSlug: staleInit.slug,
+    })
+    await host.command('initiative-waive', {
+      id: 'w-stale-s-eval',
+      initiative: staleInit.id,
+      kind: 'eval',
+      target: 'spec.md',
+      targetSha256: staleSpec.sha256,
+      reason: 'fixture eval waiver',
+    })
+    await host.command('initiative-approve', {
+      initiative: staleInit.id,
+      docPath: 'spec.md',
+      sha256: staleSpec.sha256,
+    })
+    // Now mutate intent.md so its status becomes `stale`
+    writeDoc(repoDir, staleInit.slug, 'intent.md', validIntentMd('\n<!-- stale edit -->\n'), {
+      expectedSlug: staleInit.slug,
+    })
+    const stalePlan = writeFourDeliverableDocs(repoDir, staleInit.slug, baseCommit, {
+      skipIntent: true,
+      skipSpec: true,
+    })
+    await host.command('initiative-waive', {
+      id: 'w-stale-p-eval',
+      initiative: staleInit.id,
+      kind: 'eval',
+      target: PLAN_BUNDLE_DOC_PATH,
+      targetSha256: stalePlan.bundleSha,
+      reason: 'fixture eval waiver',
+    })
+    await assert.rejects(
+      host.command('initiative-approve', {
+        initiative: staleInit.id,
+        docPath: PLAN_BUNDLE_DOC_PATH,
+        sha256: stalePlan.bundleSha,
+      }),
+      /UPSTREAM_STAGE_REQUIRED/,
+    )
+  },
+)
+
+test(
+  'Audit Rework #4: reconcileInitiative does NOT falsely block sequential D-001->D-002 sharing expectedWriteSet on D-001 merge, while STILL blocking external commits and protectedFiles touches',
+  { skip: !HAS_PYTHON3 },
+  async (t) => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'orch-mvp1-rework-seq-drift-')))
+    chmodSync(root, 0o700)
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    const { repoDir, originDir, baseCommit } = setupRepoWithOrigin(root)
+    const stateDir = join(root, 'state')
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 })
+
+    const writeSharedSeqDocs = (slug: string, baseRev: string) => {
+      const intent = writeDoc(repoDir, slug, 'intent.md', validIntentMd(), { expectedSlug: slug })
+      const spec = writeDoc(repoDir, slug, 'spec.md', validSpecMd(), { expectedSlug: slug })
+      const planMd = `# Feature Execution Plan: Sequential Shared File Pipeline
+
+ID: FEAT-001
+Type: Feature
+Status: Draft
+Version: 0.1
+Verification tier: strict
+Parent epic/enabler: None
+Requirements: FR-001, BR-001, AC-001
+Depends on: None
+Owner: Initiator
+Integration owner: Initiator
+Specification: [Spec](spec.md)
+Specification version: 0.1
+Repository: org/mvp1-seq-drift
+Base revision: ${baseRev}
+
+## Outcome and Scope
+Sequential D-001 -> D-002 both modifying shared runtime file src/shared.ts.
+
+## Current-System Findings
+Observed baseline in src/base.ts and src/protected.ts.
+
+## Implementation Strategy
+D-001 updates src/shared.ts first; D-002 extends src/shared.ts sequentially after D-001 merges.
+
+## Change-Impact Map
+Touches src/shared.ts, src/first.ts, and src/second.ts while protecting src/protected.ts.
+
+## Task Map and Dependencies
+
+### Deliverable Map
+
+| Deliverable | Tasks | Depends on | Gate after | Summary |
+|---|---|---|---|---|
+| \`D-001\` | \`TASK-001\` | None | None | First sequential change to src/shared.ts |
+| \`D-002\` | \`TASK-002\` | \`D-001\` | None | Second sequential change to src/shared.ts |
+
+## Data, API, Event, and Integration Work
+Sequential write set progression on src/shared.ts.
+
+## Security, Permissions, and Tenant Isolation
+src/protected.ts remains locked across all deliverables.
+
+## Agent, Harness, LLM, Tool, Memory, and HIL Work
+Host checks commit provenance on base drift.
+
+## UI and Experience Work
+No UI modifications in fixture.
+
+## Tests, Evals, and Evidence
+Covers Unit, Functional, Integration, Smoke, E2E, and Regression layers.
+
+## Integration, Rollout, and Rollback
+Merge D-001, then unlock and merge D-002.
+
+## Risks, Assumptions, and Human Checkpoints
+External base changes touching src/shared.ts or src/protected.ts block D-002.
+
+## Human Checkpoints
+None.
+
+## Completion Gate
+All deliverables merged.
+
+## Human Approval
+- Decision: Pending
+- Approver: Initiator
+- Approval evidence: Pending
+`
+      writeDoc(repoDir, slug, 'plan.md', planMd, { expectedSlug: slug })
+      writeDoc(
+        repoDir,
+        slug,
+        'plans/tasks/TASK-001-first.md',
+        makeTaskMd({
+          id: 'TASK-001',
+          title: 'First shared edit',
+          status: 'READY FOR AGENT',
+          dependsOn: 'None',
+          parallelGroup: 'wave-1',
+          worktree: 'wt-d1',
+          baseRevision: baseRev,
+          writeSet: '`src/shared.ts`, `src/first.ts`',
+          protectedFiles: '`src/protected.ts`',
+          commands: '`node --test tests/first.test.ts`',
+          testFiles: '`tests/first.test.ts`',
+          checkpoint: 'None',
+        }),
+        { expectedSlug: slug },
+      )
+      writeDoc(
+        repoDir,
+        slug,
+        'plans/tasks/TASK-002-second.md',
+        makeTaskMd({
+          id: 'TASK-002',
+          title: 'Second shared edit',
+          status: 'BLOCKED',
+          dependsOn: 'TASK-001',
+          parallelGroup: 'wave-2',
+          worktree: 'wt-d2',
+          baseRevision: baseRev,
+          writeSet: '`src/shared.ts`, `src/second.ts`',
+          protectedFiles: '`src/protected.ts`',
+          commands: '`node --test tests/second.test.ts`',
+          testFiles: '`tests/second.test.ts`',
+          checkpoint: 'None',
+        }),
+        { expectedSlug: slug },
+      )
+      const bundleSha = computePlanBundleSha256(repoDir, slug, { expectedSlug: slug })
+      return { intent, spec, bundleSha }
+    }
+
+    const host = new Host(
+      {
+        actor: 'initiator',
+        repository: 'org/mvp1-seq-drift',
+        repoDir,
+        provider: 'openai',
+        codex: '/bin/echo',
+        modelKeyEnv: 'MVP1_TEST_KEY',
+        image: 'unused:fixture',
+      },
+      stateDir,
+      { vendorRoot: VENDOR_SDLC_ROOT },
+    )
+    t.after(() => host.close())
+    await host.initialize()
+    const store = new InitiativeStore(host.domain.db)
+
+    // Case A: D-001 -> D-002 sharing src/shared.ts: D-001 merges PR #501 cleanly -> D-002 MUST unlock WITHOUT false blocked_base_drift!
+    const initA = store.create({ title: 'Seq Shared OK', slug: 'seq-shared-ok', stage: 'plan' })
+    const docsA = writeSharedSeqDocs(initA.slug, baseCommit)
+    const apprA = await approveFullChainWithEvalWaivers(host, initA.id, docsA, 'seq-a')
+    const spawnA: any = await host.command('initiative-spawn', {
+      id: 'seq-a-spawn',
+      initiative: initA.id,
+      approvalId: apprA.approval.id,
+      deliverables: [
+        { deliverableId: 'D-001', selected: true },
+        { deliverableId: 'D-002', selected: true },
+      ],
+    })
+    assert.equal(spawnA.tickets.length, 1)
+    assert.equal(spawnA.tickets[0].deliverableId, 'D-001')
+
+    // Simulate D-001's own PR #501 merging into origin/main touching shared file `src/shared.ts`
+    const d1MergeSha = pushRemoteCommitToBareOrigin(
+      root,
+      originDir,
+      'src/shared.ts',
+      'export const step1 = true\n',
+      'feat(runtime): implement D-001 shared foundation (#501)',
+    )
+    closeTicketPr(host, spawnA.tickets[0].ticketId, 501, 'merged')
+    const recA = host.deliverables.reconcileInitiative(initA.id)
+    assert.deepEqual(recA.mergedDeliverables, ['D-001'])
+    assert.equal(recA.blockedDeliverables.length, 0, 'D-001 own merged PR must NOT falsely block D-002')
+    assert.deepEqual(
+      recA.unlockedDeliverables.map((u) => u.deliverableId),
+      ['D-002'],
+    )
+    const showA: any = await host.command('initiative-show', { initiative: initA.id })
+    assert.equal(showA.deliverables.find((d: any) => d.deliverableId === 'D-002').status, 'spawned')
+
+    // Sync local repoDir so Case B starts cleanly at d1MergeSha
+    runGit(repoDir, 'fetch', 'origin')
+    runGit(repoDir, 'reset', '--hard', d1MergeSha)
+
+    // Case B: External non-initiative commit on origin touching `src/shared.ts` -> D-002 MUST STILL block with blocked_base_drift!
+    const initB = store.create({ title: 'Seq External Conflict', slug: 'seq-ext-conflict', stage: 'plan' })
+    const docsB = writeSharedSeqDocs(initB.slug, d1MergeSha)
+    const apprB = await approveFullChainWithEvalWaivers(host, initB.id, docsB, 'seq-b')
+    const spawnB: any = await host.command('initiative-spawn', {
+      id: 'seq-b-spawn',
+      initiative: initB.id,
+      approvalId: apprB.approval.id,
+      deliverables: [
+        { deliverableId: 'D-001', selected: true },
+        { deliverableId: 'D-002', selected: true },
+      ],
+    })
+    // First D-001 merges PR #502 cleanly
+    pushRemoteCommitToBareOrigin(
+      root,
+      originDir,
+      'src/shared.ts',
+      'export const step1 = 2\n',
+      'Merge pull request #502 from org/mvp1-seq-drift/work/d1',
+    )
+    // THEN an unrelated external hotfix ALSO touches src/shared.ts!
+    const extHotfixSha = pushRemoteCommitToBareOrigin(
+      root,
+      originDir,
+      'src/shared.ts',
+      'export const externalHotfix = true\n',
+      'hotfix: unrelated production patch to shared runtime',
+    )
+    closeTicketPr(host, spawnB.tickets[0].ticketId, 502, 'merged')
+    const recB = host.deliverables.reconcileInitiative(initB.id)
+    assert.equal(recB.unlockedDeliverables.length, 0)
+    assert.equal(
+      recB.blockedDeliverables.some((b) => b.deliverableId === 'D-002' && b.status === 'blocked_base_drift'),
+      true,
+      'External non-initiative commit touching D-002 expectedWriteSet MUST still trigger blocked_base_drift',
+    )
+
+    // Sync local repoDir so Case C starts cleanly at extHotfixSha
+    runGit(repoDir, 'fetch', 'origin')
+    runGit(repoDir, 'reset', '--hard', extHotfixSha)
+
+    // Case C: Even if D-001's own PR #503 touches D-002's `protectedFiles` (`src/protected.ts`), D-002 MUST STILL block!
+    const initC = store.create({ title: 'Seq Protected Conflict', slug: 'seq-prot-conflict', stage: 'plan' })
+    const docsC = writeSharedSeqDocs(initC.slug, extHotfixSha)
+    const apprC = await approveFullChainWithEvalWaivers(host, initC.id, docsC, 'seq-c')
+    const spawnC: any = await host.command('initiative-spawn', {
+      id: 'seq-c-spawn',
+      initiative: initC.id,
+      approvalId: apprC.approval.id,
+      deliverables: [
+        { deliverableId: 'D-001', selected: true },
+        { deliverableId: 'D-002', selected: true },
+      ],
+    })
+    pushRemoteCommitToBareOrigin(
+      root,
+      originDir,
+      'src/protected.ts',
+      'export const protectedVal = false\n',
+      'feat: D-001 accidentally modified protected file (#503)',
+    )
+    closeTicketPr(host, spawnC.tickets[0].ticketId, 503, 'merged')
+    const recC = host.deliverables.reconcileInitiative(initC.id)
+    assert.equal(recC.unlockedDeliverables.length, 0)
+    assert.equal(
+      recC.blockedDeliverables.some((b) => b.deliverableId === 'D-002' && b.status === 'blocked_base_drift'),
+      true,
+      'Touching protectedFiles MUST always trigger blocked_base_drift even from an upstream PR',
+    )
+  },
+)
+
+test(
+  'Audit Rework #6: fresh manual initiative-eval after human doc edit resets round numbering to Round 1/2 while keeping 2-round auto-revision cap',
+  async (t) => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'orch-mvp1-rework-eval-round-')))
+    chmodSync(root, 0o700)
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    const { repoDir } = setupRepoWithOrigin(root)
+    const stateDir = join(root, 'state')
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 })
+
+    const scenarioFile = join(root, 'scenario.json')
+    let scenarioSeq = 0
+    const writeScenario = (scen: Record<string, unknown>) =>
+      writeFileSync(scenarioFile, JSON.stringify({ scenarioId: ++scenarioSeq, ...scen }), 'utf8')
+    const codexBin = writeControlledCodexServer(
+      root,
+      `
+      const scenarioPath = ${JSON.stringify(scenarioFile)}
+      let seq = 0
+      let callSeq = 0
+      let lastScenarioId = 0
+      let evalTurnIndex = 0
+      const threads = new Map()
+      const pendingCalls = new Map()
+      function loadScenario() {
+        const parsed = JSON.parse(readFileSync(scenarioPath, 'utf8'))
+        if (parsed.scenarioId && parsed.scenarioId !== lastScenarioId) {
+          lastScenarioId = parsed.scenarioId
+          evalTurnIndex = 0
+        }
+        return parsed
+      }
+      function handleMessage(msg, send) {
+        const { id, method, params } = msg
+        if (method === 'initialize') {
+          send({ id, result: { userAgent: 'codex-orchestration/0.179.0 (mvp1-eval-round)' } })
+          return
+        }
+        if (method === 'thread/start') {
+          const tid = 'thr-' + (++seq)
+          const tools = Array.isArray(params.dynamicTools) ? params.dynamicTools.map((x) => x.name) : []
+          const role = tools.includes('initiative_submit_eval') ? 'evaluator' : tools.includes('initiative_reply') ? 'design' : 'main'
+          threads.set(tid, { role, turns: [] })
+          send({ id, result: { thread: { id: tid, status: { type: 'idle' } }, model: role + '-model' } })
+          return
+        }
+        if (method === 'thread/resume' || method === 'thread/read') {
+          const info = threads.get(params.threadId)
+          send({ id, result: { thread: { id: params.threadId, status: { type: 'idle' }, turns: info ? info.turns : [] }, model: 'resumed-model' } })
+          return
+        }
+        if (method === 'turn/start') {
+          const info = threads.get(params.threadId)
+          const turnId = 'turn-' + (++seq)
+          info?.turns.push({ id: turnId, status: 'completed', itemsView: 'full', items: [{ type: 'userMessage', clientId: params.clientUserMessageId }] })
+          send({ id, result: { turn: { id: turnId, status: 'inProgress' } } })
+          if (info?.role === 'design') {
+            const cid = 50000 + (++callSeq)
+            pendingCalls.set(cid, { role: 'design', step: 'reply', threadId: params.threadId, turnId })
+            send({
+              id: cid,
+              method: 'item/tool/call',
+              params: {
+                threadId: params.threadId,
+                turnId,
+                callId: 'rev-write-' + cid,
+                namespace: null,
+                tool: 'initiative_write_doc',
+                arguments: {
+                  filename: 'intent.md',
+                  content: ${JSON.stringify(validIntentMd())} + '\\n<!-- auto-revised seq=' + cid + ' -->\\n',
+                  stage: 'intent',
+                },
+              },
+            })
+            return
+          }
+          if (info?.role === 'evaluator') {
+            const scen = loadScenario()
+            const step = scen.evalSteps[evalTurnIndex++] || { verdict: 'READY', score: 92, needsHumanDecision: false, blockerClass: 'none', findings: [] }
+            const cid = 60000 + (++callSeq)
+            pendingCalls.set(cid, { role: 'evaluator', threadId: params.threadId, turnId })
+            send({
+              id: cid,
+              method: 'item/tool/call',
+              params: {
+                threadId: params.threadId,
+                turnId,
+                callId: 'eval-submit-' + cid,
+                namespace: null,
+                tool: 'initiative_submit_eval',
+                arguments: {
+                  verdict: step.verdict,
+                  score: step.score,
+                  dimensionScores: { clarity: step.score },
+                  findings: step.findings || [],
+                  needsHumanDecision: Boolean(step.needsHumanDecision),
+                  blockerClass: step.blockerClass || 'none',
+                  whatWasNotChecked: 'None',
+                  reportMarkdown: '# Report\\nVerdict: ' + step.verdict + '\\n',
+                },
+              },
+            })
+            return
+          }
+          send({ method: 'turn/completed', params: { threadId: params.threadId, turn: { id: turnId, status: 'completed' } } })
+          return
+        }
+        if (!method && pendingCalls.has(id)) {
+          const ctx = pendingCalls.get(id)
+          pendingCalls.delete(id)
+          if (ctx.role === 'design' && ctx.step === 'reply') {
+            const nextId = id + 1
+            pendingCalls.set(nextId, { role: 'design', step: 'done', threadId: ctx.threadId, turnId: ctx.turnId })
+            send({
+              id: nextId,
+              method: 'item/tool/call',
+              params: {
+                threadId: ctx.threadId,
+                turnId: ctx.turnId,
+                callId: 'rev-reply-' + nextId,
+                namespace: null,
+                tool: 'initiative_reply',
+                arguments: { text: 'Revised intent.md' },
+              },
+            })
+            return
+          }
+          send({ method: 'turn/completed', params: { threadId: ctx.threadId, turn: { id: ctx.turnId, status: 'completed' } } })
+        }
+      }
+      `,
+    )
+
+    const prevKey = process.env.MVP1_EVAL_KEY
+    process.env.MVP1_EVAL_KEY = 'sk-mvp1-eval-round-key'
+    t.after(() => {
+      if (prevKey === undefined) delete process.env.MVP1_EVAL_KEY
+      else process.env.MVP1_EVAL_KEY = prevKey
+    })
+
+    const host = new Host(
+      {
+        actor: 'initiator',
+        repository: 'org/mvp1-eval-round',
+        repoDir,
+        provider: 'openai',
+        codex: codexBin,
+        modelKeyEnv: 'MVP1_EVAL_KEY',
+        image: 'unused:fixture',
+      },
+      stateDir,
+      { evaluatorTimeoutMs: 2000, vendorRoot: VENDOR_SDLC_ROOT },
+    )
+    t.after(() => host.close())
+    await host.initialize()
+
+    const store = new InitiativeStore(host.domain.db)
+    const init = store.create({ title: 'Eval Round Reset', slug: 'eval-round-reset', stage: 'intent' })
+    writeDoc(repoDir, init.slug, 'intent.md', validIntentMd(), { expectedSlug: init.slug })
+
+    // Cycle 1: 2 rounds exhausting auto-revision cap (Round 1 NOT READY -> Design revises -> Round 2 NOT READY -> max_rounds_reached)
+    writeScenario({
+      evalSteps: [
+        {
+          kind: 'submit',
+          verdict: 'NOT READY',
+          score: 60,
+          needsHumanDecision: false,
+          blockerClass: 'doc_omission',
+          findings: [{ severity: 'BLOCKER', dimension: 'Scope', summary: 'Gap 1' }],
+        },
+        {
+          kind: 'submit',
+          verdict: 'NOT READY',
+          score: 65,
+          needsHumanDecision: false,
+          blockerClass: 'doc_omission',
+          findings: [{ severity: 'BLOCKER', dimension: 'Scope', summary: 'Gap 2' }],
+        },
+      ],
+      designDelayMs: 0,
+    })
+    const cycle1: any = await host.command('initiative-eval', {
+      id: 'eval-cycle-1',
+      initiative: init.id,
+      docPath: 'intent.md',
+      mode: 'run',
+    })
+    assert.equal(cycle1.status, 'max_rounds_reached')
+    assert.equal(cycle1.roundsUsed, 2)
+    assert.equal(cycle1.rounds[0].round, 1)
+    assert.equal(cycle1.rounds[1].round, 2)
+
+    // Human manually edits intent.md (new SHA-256) and triggers a fresh manual eval!
+    writeDoc(repoDir, init.slug, 'intent.md', validIntentMd('\n## Human Clarification\nAdded rollback target.\n'), {
+      expectedSlug: init.slug,
+    })
+    writeScenario({
+      evalSteps: [
+        {
+          kind: 'submit',
+          verdict: 'NOT READY',
+          score: 75,
+          needsHumanDecision: false,
+          blockerClass: 'doc_omission',
+          findings: [{ severity: 'BLOCKER', dimension: 'Clarity', summary: 'Minor omission' }],
+        },
+        {
+          kind: 'submit',
+          verdict: 'READY',
+          score: 95,
+          needsHumanDecision: false,
+          blockerClass: 'none',
+          findings: [],
+        },
+      ],
+      designDelayMs: 0,
+    })
+    const cycle2: any = await host.command('initiative-eval', {
+      id: 'eval-cycle-2',
+      initiative: init.id,
+      docPath: 'intent.md',
+      mode: 'run',
+    })
+    assert.equal(cycle2.status, 'ready')
+    assert.equal(cycle2.autoRevised, true)
+    assert.equal(cycle2.rounds.length, 2)
+    assert.equal(cycle2.rounds[0].round, 1, 'Fresh manual eval after human edit must start at Round 1/2, not Round 3/2')
+    assert.equal(cycle2.rounds[1].round, 2, 'Auto-revision in new cycle must be Round 2/2')
+    assert.equal(cycle2.roundsUsed, 2)
+  },
+)

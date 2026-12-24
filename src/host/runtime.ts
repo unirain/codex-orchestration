@@ -1047,7 +1047,21 @@ export class Host {
     let autoRevisionNoChange = false
     let finalRecord: InitiativeEvalRecord
 
-    const startRound = this.initiatives.countEvalRounds(init.id, currentTarget.docPath) + 1
+    // Scope eval round numbering per document revision cycle: when a fresh manual eval runs
+    // after doc edits (SHA-256 changed since the last non-infra eval) or after a passing READY eval,
+    // reset the cycle to Round 1/2 instead of climbing to Round 3/2+, while preserving the strict
+    // 2-round cap within an auto-revision loop (and round=0 for infra_error attempts).
+    const latestNonInfra =
+      this.initiatives
+        .listEvals(init.id, { docPath: currentTarget.docPath })
+        .find((e) => e.verdict !== 'infra_error') ?? null
+    const sameUnresolvedDoc =
+      latestNonInfra !== null &&
+      latestNonInfra.verdict !== 'READY' &&
+      latestNonInfra.targetSha256.toLowerCase() === currentTarget.targetSha256.toLowerCase()
+    let cycleRounds = sameUnresolvedDoc ? Math.min(latestNonInfra.round, MAX_EVAL_ROUNDS) : 0
+
+    const startRound = cycleRounds + 1
     finalRecord = await this.runSingleColdEvalRound({
       init,
       ...currentTarget,
@@ -1057,6 +1071,9 @@ export class Host {
       payloadHash,
     })
     rounds.push(finalRecord)
+    if (finalRecord.verdict !== 'infra_error') {
+      cycleRounds = finalRecord.round
+    }
 
     // Bounded auto-revision loop: ONLY when verdict === 'NOT READY', needsHumanDecision === false,
     // and non-infra eval round < MAX_EVAL_ROUNDS (2). Every re-eval spawns a brand-new cold evaluator thread.
@@ -1065,7 +1082,7 @@ export class Host {
       !this.stop &&
       finalRecord.verdict === 'NOT READY' &&
       !finalRecord.needsHumanDecision &&
-      finalRecord.round < MAX_EVAL_ROUNDS
+      cycleRounds < MAX_EVAL_ROUNDS
     ) {
       const revisionTurnId = key('eval-revise', init.id, currentTarget.docPath, finalRecord.id)
       const revisionPrompt = [
@@ -1096,7 +1113,7 @@ export class Host {
       }
       autoRevised = true
       currentTarget = nextTarget
-      const nextRound = this.initiatives.countEvalRounds(init.id, currentTarget.docPath) + 1
+      const nextRound = cycleRounds + 1
       finalRecord = await this.runSingleColdEvalRound({
         init,
         ...currentTarget,
@@ -1104,6 +1121,9 @@ export class Host {
         workType: input.workType,
       })
       rounds.push(finalRecord)
+      if (finalRecord.verdict !== 'infra_error') {
+        cycleRounds = finalRecord.round
+      }
     }
 
     const status =
@@ -1113,7 +1133,7 @@ export class Host {
           ? 'infra_error'
           : finalRecord.needsHumanDecision
             ? 'needs_human_decision'
-            : finalRecord.round >= MAX_EVAL_ROUNDS
+            : cycleRounds >= MAX_EVAL_ROUNDS
               ? 'max_rounds_reached'
               : 'not_ready'
 
@@ -1129,7 +1149,7 @@ export class Host {
       rounds,
       autoRevised,
       ...(autoRevisionNoChange ? { autoRevisionNoChange: true } : {}),
-      roundsUsed: this.initiatives.countEvalRounds(init.id, finalRecord.docPath),
+      roundsUsed: cycleRounds,
       maxRounds: MAX_EVAL_ROUNDS,
     }
     this.initiatives.saveActionReceipt('eval', init.id, input.id, payloadHash, receipt)
@@ -1870,6 +1890,13 @@ export class Host {
               ? (this.initiatives.latestEval(init.id, docPath, currentSha256) ?? null)
               : (this.initiatives.latestEval(init.id, docPath) ?? null))
           : (evals[0] ?? null)
+        const latestNonInfraForDoc = docPath
+          ? (evals.find(
+              (e) =>
+                e.verdict !== 'infra_error' &&
+                (!currentSha256 || e.targetSha256.toLowerCase() === currentSha256.toLowerCase()),
+            ) ?? null)
+          : null
         return {
           ok: true,
           initiativeId: init.id,
@@ -1878,7 +1905,7 @@ export class Host {
           currentSha256,
           latest,
           evals,
-          roundsUsed: docPath ? this.initiatives.countEvalRounds(init.id, docPath) : 0,
+          roundsUsed: latestNonInfraForDoc ? latestNonInfraForDoc.round : 0,
           maxRounds: MAX_EVAL_ROUNDS,
         }
       }
