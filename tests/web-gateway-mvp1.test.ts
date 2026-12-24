@@ -1401,3 +1401,143 @@ test('Multi-repo pool degrades Phase B/Phase A/legacy/runtime-unknown hosts smoo
   assert.equal(sibling.capabilities.mvp1, true)
   assert.equal(sibling.behindBaseCount, 3)
 })
+
+test('MVP-1 Gateway & RepoPool honor per-command timeout override on long initiative-eval and keep healthy Host connected (504 HOST_TIMEOUT, never state=error) on RPC timeout', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'orch-gw-mvp1-timeout-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+
+  const prevState = process.env.ORCH_STATE_ROOT
+  const prevKey = process.env.GW_MVP1_TEST_KEY
+  process.env.ORCH_STATE_ROOT = join(root, 'state')
+  process.env.GW_MVP1_TEST_KEY = 'sk-mvp1-timeout-secret-9988'
+  t.after(() => {
+    if (prevState === undefined) delete process.env.ORCH_STATE_ROOT
+    else process.env.ORCH_STATE_ROOT = prevState
+    if (prevKey === undefined) delete process.env.GW_MVP1_TEST_KEY
+    else process.env.GW_MVP1_TEST_KEY = prevKey
+  })
+
+  const cfgDir = join(root, 'cfg')
+  const repoDir = join(root, 'repo')
+  const distDir = join(root, 'dist')
+  mkdirSync(cfgDir, { recursive: true, mode: 0o700 })
+  mkdirSync(repoDir, { recursive: true })
+  mkdirSync(distDir, { recursive: true })
+  writeFileSync(join(distDir, 'index.html'), '<!doctype html><html><body>ok</body></html>')
+  initCleanGitRepo(repoDir)
+
+  const cfgFile = join(cfgDir, '01-timeout.json')
+  writeRepoConfig(cfgFile, 'org/timeout-repo', repoDir)
+  const cfg = loadConfig(cfgFile)
+  const hostState = instanceDir(cfg)
+  privateDir(hostState)
+
+  let evalDelayMs = 260
+  const stopHost = await serve(hostState, 'org/timeout-repo', async (action, body) => {
+    if (action === 'workbench-view') {
+      return {
+        version: 1,
+        stream: 's-timeout',
+        repo: 'org/timeout-repo',
+        instanceId: 'inst-timeout',
+        remoteWrites: false,
+        githubAccount: null,
+        sdlcSource: { source: 'vendor', root: 'vendor/sdlc-tickets', revision: '32e5f1c', available: true, error: null },
+        usageByRole: { main: 0, design: 0, worker: 0, evaluator: 0, researcher: 0, 'verifier-test': 0, 'verifier-check': 0 },
+        tokens: { main: 0, design: 0, worker: 0, evaluator: 0, researcher: 0, 'verifier-test': 0, 'verifier-check': 0 },
+        models: { main: null, design: null, worker: null, evaluator: null, researcher: null, 'verifier-test': null, 'verifier-check': null },
+        pendingGateCount: 0,
+        behindBaseCount: 0,
+        tickets: [],
+        activeInitiatives: [],
+        latestActivitySeq: 0,
+        latestChatSeq: 0,
+        faults: [],
+      }
+    }
+    if (action === 'initiatives-list') return { repo: 'org/timeout-repo', initiatives: [] }
+    if (action === 'workbench-activity') return { instanceId: 'inst-timeout', latestSeq: 0, items: [] }
+    if (action === 'chat-events') return []
+    if (action === 'initiative-eval') {
+      await delay(evalDelayMs)
+      return {
+        ok: true,
+        id: body.id,
+        initiativeId: body.initiative,
+        slug: 'slow-eval',
+        docPath: body.docPath,
+        targetSha256: 'a'.repeat(64),
+        status: 'ready',
+        eval: { id: 'ev-slow-1', verdict: 'READY', score: 92, round: 1 },
+        rounds: [],
+        autoRevised: false,
+        roundsUsed: 1,
+        maxRounds: 2,
+      }
+    }
+    throw Error('Unknown command: ' + action)
+  })
+  t.after(() => stopHost())
+
+  // Configure Gateway with a short per-command evalTimeoutMs (150ms) to verify BOTH timeout non-poisoning
+  // AND explicit RepoPool.command() timeout override succeeding beyond that ceiling!
+  const gw = await createWebGateway({
+    configPath: cfgDir,
+    distDir,
+    autoStartDefault: false,
+    keepDaemons: true,
+    activePollMs: 120,
+    idlePollMs: 500,
+    evalTimeoutMs: 150,
+  })
+  t.after(() => gw.close())
+  const { cookie, csrfToken } = await authenticate(gw.url, gw.launchToken)
+
+  const sseRes = await fetch(`${gw.url}/api/v1/stream?focus=org__timeout-repo`, { headers: { cookie } })
+  assert.equal(sseRes.status, 200)
+  const sse = makeSseReader(sseRes)
+  t.after(() => sseRes.body?.cancel().catch(() => {}))
+  await sse.readUntil(/event: repos\.snapshot/)
+
+  // 1. Slow POST /eval exceeds 150ms -> returns 504 HOST_TIMEOUT, NEVER poisons healthy Host into state='error'
+  const timedOutRes = await fetch(`${gw.url}/api/v1/repos/org__timeout-repo/initiatives/i1/eval`, {
+    method: 'POST',
+    headers: { cookie, 'x-csrf-token': csrfToken, 'content-type': 'application/json' },
+    body: JSON.stringify({ repository: 'org/timeout-repo', id: 'eval-timeout-1', docPath: 'spec.md' }),
+  })
+  assert.equal(timedOutRes.status, 504)
+  const timedOutJson = await timedOutRes.json()
+  assert.equal(timedOutJson.code, 'HOST_TIMEOUT')
+
+  const reposAfterTimeout = (
+    (await (await fetch(`${gw.url}/api/v1/repos`, { headers: { cookie } })).json()) as { repos: any[] }
+  ).repos
+  const repoAfterTimeout = reposAfterTimeout.find((r) => r.repository === 'org/timeout-repo')
+  assert.equal(repoAfterTimeout.state, 'connected', 'Healthy Host MUST stay connected after RPC timeout')
+  assert.equal(repoAfterTimeout.capabilities.mvp1, true)
+  assert.doesNotMatch(sse.buffer(), /"state":"error"/, 'Must NOT broadcast repo.state=error on timeout of healthy Host')
+
+  // 2. Subsequent fast workbench call works immediately on the same healthy Host without reconnect/restart
+  const wbAfterTimeout = await fetch(`${gw.url}/api/v1/repos/org__timeout-repo/workbench`, { headers: { cookie } })
+  assert.equal(wbAfterTimeout.status, 200)
+
+  // 3. Explicit per-command timeoutMs override on RepoPool.command() allows the 260ms eval to succeed!
+  const overrideRes = await gw.pool.command(
+    'org__timeout-repo',
+    'initiative-eval',
+    { repo: 'org/timeout-repo', id: 'eval-override-1', initiative: 'i1', docPath: 'spec.md', mode: 'run' },
+    { timeoutMs: 2_000 },
+  )
+  assert.equal(overrideRes.ok, true)
+  assert.equal(overrideRes.status, 'ready')
+
+  // 4. And when eval finishes within Gateway evalTimeoutMs (e.g. fast 40ms), POST /eval returns 200 cleanly!
+  evalDelayMs = 40
+  const okEvalRes = await fetch(`${gw.url}/api/v1/repos/org__timeout-repo/initiatives/i1/eval`, {
+    method: 'POST',
+    headers: { cookie, 'x-csrf-token': csrfToken, 'content-type': 'application/json' },
+    body: JSON.stringify({ repository: 'org/timeout-repo', id: 'eval-ok-2', docPath: 'spec.md' }),
+  })
+  assert.equal(okEvalRes.status, 200)
+  assert.equal((await okEvalRes.json()).status, 'ready')
+})

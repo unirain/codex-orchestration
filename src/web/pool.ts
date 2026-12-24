@@ -11,7 +11,14 @@ import {
   type DiscoveredBinding,
 } from '../host/config.ts'
 import { connectHost, connectOrStartHost, stopEndpoint, type LaunchOptions } from '../host/launch.ts'
-import { connect, HostRejection, invoke, type Endpoint } from '../host/server.ts'
+import {
+  connect,
+  HostRejection,
+  HostTimeoutError,
+  invoke,
+  LONG_INVOKE_TIMEOUT_MS,
+  type Endpoint,
+} from '../host/server.ts'
 import { computeCodeStamp } from '../host/version.ts'
 
 export type RepoState = 'stopped' | 'starting' | 'connected' | 'legacy' | 'error'
@@ -81,6 +88,19 @@ export interface RepoPoolOptions {
   activePollMs?: number
   idlePollMs?: number
   launchOptions?: LaunchOptions
+  commandTimeouts?: Record<string, number>
+}
+
+export interface CommandOptions {
+  notifyAfter?: boolean
+  autoStart?: boolean
+  timeoutMs?: number
+}
+
+export const DEFAULT_LONG_ACTION_TIMEOUT_MS = LONG_INVOKE_TIMEOUT_MS
+
+const DEFAULT_ACTION_TIMEOUTS: Record<string, number> = {
+  'initiative-eval': DEFAULT_LONG_ACTION_TIMEOUT_MS,
 }
 
 const FULL_CAPABILITIES: RepoCapabilities = {
@@ -207,6 +227,39 @@ function isUnknownHostCommand(message: string): boolean {
   return /unknown command|unknown operation/i.test(message)
 }
 
+function isInvokeTimeoutError(err: unknown): boolean {
+  if (err instanceof HostTimeoutError) return true
+  if (!err || typeof err !== 'object') return false
+  const e = err as { name?: unknown; code?: unknown; cause?: unknown }
+  if (e.name === 'TimeoutError' || e.name === 'AbortError') return true
+  if (
+    e.code === 'HOST_TIMEOUT' ||
+    e.code === 'ETIMEDOUT' ||
+    e.code === 'ABORT_ERR' ||
+    e.code === 'UND_ERR_HEADERS_TIMEOUT' ||
+    e.code === 'UND_ERR_BODY_TIMEOUT'
+  ) {
+    return true
+  }
+  if (e.cause && e.cause !== err) return isInvokeTimeoutError(e.cause)
+  return false
+}
+
+async function probeEndpointHealth(endpoint: Endpoint, expectedRepo: string): Promise<boolean> {
+  try {
+    const res = await fetch(endpoint.url + '/health', {
+      headers: { authorization: 'Bearer ' + endpoint.key },
+      redirect: 'error',
+      signal: AbortSignal.timeout(1500),
+    })
+    if (!res.ok) return false
+    const body = (await res.json()) as { repo?: unknown }
+    return body.repo === expectedRepo
+  } catch {
+    return false
+  }
+}
+
 const HOST_ERROR_STATUS: Record<string, number> = {
   // 400
   INVALID_PLAN_APPROVAL_TARGET: 400,
@@ -256,6 +309,8 @@ const HOST_ERROR_STATUS: Record<string, number> = {
   PYTHON_UNAVAILABLE: 503,
   SKILLS_SOURCE_UNAVAILABLE: 503,
   HOST_UNAVAILABLE: 503,
+  // 504
+  HOST_TIMEOUT: 504,
 }
 
 function buildMappedHostError(code: string, status: number, message: string): GatewayError {
@@ -1000,11 +1055,16 @@ export class RepoPool {
     }
   }
 
+  private resolveCommandTimeout(action: string, options?: CommandOptions): number | undefined {
+    const candidate = options?.timeoutMs ?? this.options.commandTimeouts?.[action] ?? DEFAULT_ACTION_TIMEOUTS[action]
+    return typeof candidate === 'number' && Number.isFinite(candidate) && candidate > 0 ? candidate : undefined
+  }
+
   async command(
     repoKey: string,
     action: string,
     body: Record<string, unknown> = {},
-    options: { notifyAfter?: boolean; autoStart?: boolean } = {},
+    options: CommandOptions = {},
   ): Promise<Record<string, unknown>> {
     const entry = this.requireEntry(repoKey)
     if (
@@ -1029,8 +1089,14 @@ export class RepoPool {
 
     const endpoint = await this.ensureEndpoint(entry, options.autoStart)
     this.assertActionSupported(entry, action, body)
+    const timeoutMs = this.resolveCommandTimeout(action, options)
     try {
-      const result = (await invoke(endpoint, action, body)) as Record<string, unknown>
+      const result = (await invoke(
+        endpoint,
+        action,
+        body,
+        timeoutMs !== undefined ? { timeoutMs } : undefined,
+      )) as Record<string, unknown>
       if (action === 'workbench-view') {
         this.applyWorkbenchView(entry, result)
         return this.enrichWorkbenchView(entry, result)
@@ -1048,7 +1114,7 @@ export class RepoPool {
     entry: RepoEntry,
     action: string,
     err: unknown,
-    retryArgs?: { body: Record<string, unknown>; options: { notifyAfter?: boolean; autoStart?: boolean } },
+    retryArgs?: { body: Record<string, unknown>; options: CommandOptions },
   ): Promise<Record<string, unknown>> {
     const extraSecrets = entry.endpoint?.key ? [entry.endpoint.key] : []
     if (err instanceof HostRejection) {
@@ -1086,6 +1152,21 @@ export class RepoPool {
       throw mapHostRejection(sanitizeMessage(err, entry.config, extraSecrets))
     }
 
+    // RPC timeout against a live, healthy Host MUST NOT poison entry.state into 'error'
+    // or discard entry.endpoint (long LLM turns like cold-context eval do not mean Host crashed).
+    if (isInvokeTimeoutError(err)) {
+      const alive = entry.endpoint
+        ? await probeEndpointHealth(entry.endpoint, entry.repository)
+        : Boolean(await connect(instanceDir(entry.config), entry.repository).catch(() => undefined))
+      if (alive) {
+        throw new GatewayError(
+          504,
+          'HOST_TIMEOUT',
+          sanitizeMessage(err, entry.config, extraSecrets),
+        )
+      }
+    }
+
     const oldUrl = entry.endpoint?.url
     const oldKey = entry.endpoint?.key
     const recovered = await connect(instanceDir(entry.config), entry.repository).catch(() => undefined)
@@ -1094,7 +1175,13 @@ export class RepoPool {
       this.emitRepoState(entry)
       if (retryArgs) {
         this.assertActionSupported(entry, action, retryArgs.body)
-        const result = (await invoke(recovered, action, retryArgs.body)) as Record<string, unknown>
+        const timeoutMs = this.resolveCommandTimeout(action, retryArgs.options)
+        const result = (await invoke(
+          recovered,
+          action,
+          retryArgs.body,
+          timeoutMs !== undefined ? { timeoutMs } : undefined,
+        )) as Record<string, unknown>
         if (action === 'workbench-view') {
           this.applyWorkbenchView(entry, result)
           return this.enrichWorkbenchView(entry, result)

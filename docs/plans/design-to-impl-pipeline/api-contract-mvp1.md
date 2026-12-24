@@ -90,6 +90,7 @@ Every Host error message begins with `<CODE>:` so `mapHostRejection(message)` in
 | `PYTHON_UNAVAILABLE` | `503` | `python3` unavailable for host-run `evaluate_*.py` (fail-closed; operator may install python3 or record explicit `structure` waiver) |
 | `SKILLS_SOURCE_UNAVAILABLE` | `503` | Locked `vendor/sdlc-tickets` submodule uninitialized or trusted `designSkillsDir` unavailable |
 | `HOST_UNAVAILABLE` | `503` | Repository host is stopped or unreachable |
+| `HOST_TIMEOUT` | `504` | Long-running RPC exceeded configured timeout while Host `/health` remains healthy (Host stays `connected`, never poisoned into `error`) |
 
 ---
 
@@ -372,6 +373,7 @@ export interface BaseDriftResult {
 ### 5.6 `POST /api/v1/repos/{repo}/initiatives/{id}/eval` → Host `initiative-eval`
 - **Mutating (`POST`)** for triggering cold-context `readiness-eval` (CSRF + same-origin + `body.repository` + client idempotency key `id`).
   *(Note: passive read of evaluation history is available via `GET /initiatives/{id}` — Gateway may also expose `GET /api/v1/repos/{repo}/initiatives/{id}/eval?docPath=...` forwarding `mode: 'read'`.)*
+- **Timeout & Health Preservation**: Uses a dedicated long-running RPC and Gateway socket timeout budget (`1_200_000 ms` / 20 minutes by default, covering up to 2 rounds × 5-minute cold-context evaluator + format repair + Design auto-revision; configurable via Gateway/Pool options). If the RPC times out while the Host `/health` probe remains healthy, Gateway returns HTTP `504` `{ code: "HOST_TIMEOUT", error: "..." }` and keeps the repo `connected` (never poisoning a healthy Host into `state = 'error'`).
 - **Gateway Request Body (`POST`)**:
 ```ts
 {

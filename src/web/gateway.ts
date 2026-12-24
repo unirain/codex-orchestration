@@ -8,7 +8,12 @@ import { sanitizeSummary } from '../host/activity.ts'
 import type { Config } from '../host/config.ts'
 import type { LaunchOptions } from '../host/launch.ts'
 import { isSameOriginRequest, isValidLoopbackHost, WebAuth } from './auth.ts'
-import { GatewayError, RepoPool, type SseClientState } from './pool.ts'
+import {
+  DEFAULT_LONG_ACTION_TIMEOUT_MS,
+  GatewayError,
+  RepoPool,
+  type SseClientState,
+} from './pool.ts'
 import { pickLocalDirectory, probeProjectSetup, type PickDirectoryResult } from './project.ts'
 
 export interface WebGatewayOptions {
@@ -25,6 +30,8 @@ export interface WebGatewayOptions {
   tokenTtlMs?: number
   sessionTtlMs?: number
   launchOptions?: LaunchOptions
+  commandTimeouts?: Record<string, number>
+  evalTimeoutMs?: number
   pickDirectory?: () => Promise<PickDirectoryResult>
 }
 
@@ -259,6 +266,7 @@ export async function createWebGateway(options: WebGatewayOptions = {}): Promise
     activePollMs: options.activePollMs,
     idlePollMs: options.idlePollMs,
     launchOptions: options.launchOptions,
+    commandTimeouts: options.commandTimeouts,
   })
   const distDir = options.distDir ?? DEFAULT_DIST_DIR
   const activeSseResponses = new Set<ServerResponse>()
@@ -762,7 +770,13 @@ export async function createWebGateway(options: WebGatewayOptions = {}): Promise
               return
             }
             if (op === 'eval') {
-              req.setTimeout(130_000)
+              const evalTimeoutMs =
+                options.evalTimeoutMs ??
+                options.commandTimeouts?.['initiative-eval'] ??
+                DEFAULT_LONG_ACTION_TIMEOUT_MS
+              const socketTimeoutMs = evalTimeoutMs + 10_000
+              req.setTimeout(socketTimeoutMs)
+              res.setTimeout(socketTimeoutMs)
               const result = await pool.command(
                 repoKey,
                 'initiative-eval',
@@ -775,7 +789,7 @@ export async function createWebGateway(options: WebGatewayOptions = {}): Promise
                   ...(body.autoRevise !== undefined ? { autoRevise: body.autoRevise } : {}),
                   mode: 'run',
                 },
-                { notifyAfter: true, autoStart: true },
+                { notifyAfter: true, autoStart: true, timeoutMs: evalTimeoutMs },
               )
               sendJson(res, 200, result)
               return
