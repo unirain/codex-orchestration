@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "id": "20261225T073539Z-139917",
+  "ticket": "fix-live-ux-bugs",
+  "type": "created",
+  "at": "2026-12-25T07:35:39Z",
+  "seq": 1798184139098118000,
+  "branch": "fix/live-ux-bugs",
+  "data": {
+    "kind": "fix",
+    "title": "Fix live ENOENT red fault, stale doc cache, unified composer target, and Design prompt copy",
+    "parent": "design-to-impl-pipeline",
+    "goal": "Return structured NOT_FOUND for benign ENOENT/ENOTDIR/EISDIR read lookups instead of host_faults, auto-refresh initiativeDetail on SSE updates and open clicks, unify initiative follow-up into the main Composer with target chip, and suppress CLI 'reply Approve' phrasing in Design replies."
+  }
+}
