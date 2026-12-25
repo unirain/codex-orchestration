@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "id": "20261225T021345Z-5f15f3",
+  "ticket": "design-to-impl-pipeline",
+  "type": "integrated",
+  "at": "2026-12-25T02:13:45Z",
+  "seq": 1798164825929930000,
+  "branch": "master",
+  "data": {
+    "branch": "work/design-to-impl-mvp0",
+    "into": "master",
+    "commit": "5340a273465a86e3bd37b1a63034c5784cc27e36"
+  }
+}
