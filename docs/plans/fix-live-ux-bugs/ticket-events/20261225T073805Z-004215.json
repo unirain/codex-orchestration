@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "id": "20261225T073805Z-004215",
+  "ticket": "fix-live-ux-bugs",
+  "type": "test_lock",
+  "at": "2026-12-25T07:38:05Z",
+  "seq": 1798184285469527000,
+  "branch": "fix/live-ux-bugs",
+  "data": {
+    "action": "lock",
+    "reason": "",
+    "repro_tests": [
+      "tests/fix-live-ux-bugs.test.ts",
+      "web/src/FixLiveUxBugs.test.tsx"
+    ]
+  }
+}
