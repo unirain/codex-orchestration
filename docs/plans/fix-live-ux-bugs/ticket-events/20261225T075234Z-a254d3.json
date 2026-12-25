@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "id": "20261225T075234Z-a254d3",
+  "ticket": "fix-live-ux-bugs",
+  "type": "integrated",
+  "at": "2026-12-25T07:52:34Z",
+  "seq": 1798185154737545000,
+  "branch": "master",
+  "data": {
+    "branch": "fix/live-ux-bugs",
+    "into": "master",
+    "commit": "7277d5dae558fcc668a154a08dc0c2be725706d5"
+  }
+}

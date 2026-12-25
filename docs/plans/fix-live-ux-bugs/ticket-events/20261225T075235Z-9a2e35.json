@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20261225T075235Z-9a2e35",
+  "ticket": "fix-live-ux-bugs",
+  "type": "phase",
+  "at": "2026-12-25T07:52:35Z",
+  "seq": 1798185155235601000,
+  "branch": "master",
+  "data": {
+    "phase": "Done",
+    "reason": "User requested one-shot fix and landing on master; independent pure read-only verifier PASS (fix-live-ux-bugs-check-1a4d3589.md); --force used solely due to pre-existing unrelated .agents/ edits on master."
+  }
+}
