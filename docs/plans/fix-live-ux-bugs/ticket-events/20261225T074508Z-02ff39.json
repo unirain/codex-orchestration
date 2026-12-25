@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20261225T074508Z-02ff39",
+  "ticket": "fix-live-ux-bugs",
+  "type": "phase",
+  "at": "2026-12-25T07:45:08Z",
+  "seq": 1798184708825013000,
+  "branch": "fix/live-ux-bugs",
+  "data": {
+    "phase": "Verifying",
+    "reason": "Green fixes committed; entering pure read-only verification"
+  }
+}

@@ -1,12 +1,28 @@
 import React, { useEffect, useRef, useState } from 'react'
-import type { DirectedReplyTarget } from '../state/useWorkbenchStore.ts'
+import type { DirectedReplyTarget, InitiativeComposerTarget } from '../state/useWorkbenchStore.ts'
 import type { RepoSummary } from '../types.ts'
-import { loadComposerDraft, saveComposerDraft } from '../utils/storage.ts'
+import {
+  loadComposerDraft,
+  loadInitiativeDraft,
+  saveComposerDraft,
+  saveInitiativeDraft,
+} from '../utils/storage.ts'
+
+export interface AvailableInitiativeOption {
+  id: string
+  slug: string
+  title: string
+  archived: boolean
+}
 
 export interface ComposerProps {
   activeRepo: RepoSummary | null
   directedTarget: DirectedReplyTarget | null
   onCancelDirected: () => void
+  initiativeTarget?: InitiativeComposerTarget | null
+  availableInitiative?: AvailableInitiativeOption | null
+  onSelectInitiativeTarget?: (initiativeId: string) => void
+  onClearInitiativeTarget?: () => void
   onSend: (text: string, clearInput: () => void, answerMode?: 'continue' | 'save') => Promise<void>
 }
 
@@ -14,23 +30,45 @@ export const Composer: React.FC<ComposerProps> = React.memo(function Composer({
   activeRepo,
   directedTarget,
   onCancelDirected,
+  initiativeTarget = null,
+  availableInitiative = null,
+  onSelectInitiativeTarget,
+  onClearInitiativeTarget,
   onSend,
 }) {
   const repoKey = activeRepo?.repoKey ?? ''
-  const [text, setText] = useState<string>(() => (repoKey ? loadComposerDraft(repoKey) : ''))
+  const isDirectedActive = Boolean(directedTarget && directedTarget.repoKey === repoKey)
+  const isInitiativeActive = Boolean(
+    !isDirectedActive && initiativeTarget && initiativeTarget.repoKey === repoKey,
+  )
+  const activeInitId = isInitiativeActive ? initiativeTarget!.initiativeId : ''
+  const draftContextKey = isDirectedActive
+    ? `directed::${repoKey}::${directedTarget!.ticketId}`
+    : isInitiativeActive
+      ? `init::${repoKey}::${activeInitId}`
+      : `repo::${repoKey}`
+
+  const loadDraftForCurrentContext = () => {
+    if (!repoKey || isDirectedActive) return ''
+    if (isInitiativeActive && activeInitId) return loadInitiativeDraft(repoKey, activeInitId)
+    return loadComposerDraft(repoKey)
+  }
+
+  const [text, setText] = useState<string>(() => loadDraftForCurrentContext())
   const [answerMode, setAnswerMode] = useState<'continue' | 'save'>('continue')
   const [sending, setSending] = useState(false)
   const isComposingRef = useRef(false)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
-  const prevRepoKeyRef = useRef<string>(repoKey)
+  const prevContextKeyRef = useRef<string>(draftContextKey)
 
   useEffect(() => {
-    if (prevRepoKeyRef.current !== repoKey) {
-      prevRepoKeyRef.current = repoKey
-      setText(repoKey ? loadComposerDraft(repoKey) : '')
+    if (prevContextKeyRef.current !== draftContextKey) {
+      prevContextKeyRef.current = draftContextKey
+      setText(loadDraftForCurrentContext())
       isComposingRef.current = false
     }
-  }, [repoKey])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draftContextKey])
 
   useEffect(() => {
     if (directedTarget) {
@@ -39,12 +77,13 @@ export const Composer: React.FC<ComposerProps> = React.memo(function Composer({
     }
   }, [directedTarget])
 
-  const isDirectedActive = Boolean(directedTarget && directedTarget.repoKey === repoKey)
-
   const handleChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const val = e.target.value
     setText(val)
-    if (repoKey && !isDirectedActive) {
+    if (!repoKey || isDirectedActive) return
+    if (isInitiativeActive && activeInitId) {
+      saveInitiativeDraft(repoKey, activeInitId, val)
+    } else {
       saveComposerDraft(repoKey, val)
     }
   }
@@ -55,7 +94,10 @@ export const Composer: React.FC<ComposerProps> = React.memo(function Composer({
     setSending(true)
     const clearFn = () => {
       setText('')
-      if (repoKey && !isDirectedActive) {
+      if (!repoKey || isDirectedActive) return
+      if (isInitiativeActive && activeInitId) {
+        saveInitiativeDraft(repoKey, activeInitId, '')
+      } else {
         saveComposerDraft(repoKey, '')
       }
     }
@@ -65,10 +107,17 @@ export const Composer: React.FC<ComposerProps> = React.memo(function Composer({
   }
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Escape' && isDirectedActive) {
-      e.preventDefault()
-      onCancelDirected()
-      return
+    if (e.key === 'Escape') {
+      if (isDirectedActive) {
+        e.preventDefault()
+        onCancelDirected()
+        return
+      }
+      if (isInitiativeActive && onClearInitiativeTarget) {
+        e.preventDefault()
+        onClearInitiativeTarget()
+        return
+      }
     }
     if (e.key === 'Enter' && !e.shiftKey) {
       const nativeComposing = Boolean((e.nativeEvent as KeyboardEvent).isComposing)
@@ -92,10 +141,22 @@ export const Composer: React.FC<ComposerProps> = React.memo(function Composer({
       hintText = `发送将按需拉起 ${shortTarget} 后台`
     } else if (activeRepo.legacy) {
       hintText = `兼容模式 · 目标 ${shortTarget}`
+    } else if (isInitiativeActive && initiativeTarget) {
+      hintText = `主题直发 · ${initiativeTarget.slug}`
     } else {
       hintText = `目标 ${shortTarget}`
     }
   }
+
+  const canRetarget = Boolean(
+    activeRepo &&
+      !activeRepo.legacy &&
+      !isDirectedActive &&
+      !isInitiativeActive &&
+      availableInitiative &&
+      !availableInitiative.archived &&
+      onSelectInitiativeTarget,
+  )
 
   return (
     <div className="composer-area">
@@ -139,17 +200,43 @@ export const Composer: React.FC<ComposerProps> = React.memo(function Composer({
           </div>
         )}
 
+        {isInitiativeActive && initiativeTarget && (
+          <div className="directed-strip initiative-strip" data-testid="composer-initiative-strip">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
+              <span style={{ fontWeight: 600 }}>
+                主题直发 · 「{initiativeTarget.title}」
+              </span>
+              <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-2)' }}>
+                docs/initiatives/{initiativeTarget.slug}/
+              </span>
+            </div>
+            {onClearInitiativeTarget && (
+              <button
+                type="button"
+                className="flat-btn subtle"
+                style={{ height: 24, padding: '0 8px' }}
+                onClick={onClearInitiativeTarget}
+                data-testid="composer-initiative-exit"
+              >
+                切回主路由 (Esc)
+              </button>
+            )}
+          </div>
+        )}
+
         <div className="composer">
           <textarea
             ref={textareaRef}
             data-testid="composer-input"
-            aria-label="对话输入框"
+            aria-label={isInitiativeActive ? '主题对话输入框' : '对话输入框'}
             value={text}
             disabled={!activeRepo}
             placeholder={
               isDirectedActive
                 ? `输入给 ${directedTarget?.ticketId} 的定向答复…`
-                : '输入任务指令或问题，Enter 发送，Shift+Enter 换行…'
+                : isInitiativeActive && initiativeTarget
+                  ? `在主题「${initiativeTarget.title}」内继续补充需求或回答问题，Enter 发送，Esc 切回主路由…`
+                  : '输入任务指令或问题，Enter 发送，Shift+Enter 换行…'
             }
             onChange={handleChange}
             onCompositionStart={() => {
@@ -161,9 +248,21 @@ export const Composer: React.FC<ComposerProps> = React.memo(function Composer({
             onKeyDown={handleKeyDown}
           />
           <div className="composer-bar">
-            <span className="mono" style={{ fontSize: 11.5 }}>
-              {hintText}
-            </span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
+              <span className="mono" style={{ fontSize: 11.5 }}>
+                {hintText}
+              </span>
+              {canRetarget && availableInitiative && onSelectInitiativeTarget && (
+                <button
+                  type="button"
+                  className="composer-retarget-btn"
+                  onClick={() => onSelectInitiativeTarget(availableInitiative.id)}
+                  data-testid="composer-initiative-retarget"
+                >
+                  直发至主题「{availableInitiative.title.slice(0, 18)}」
+                </button>
+              )}
+            </div>
             <button
               type="button"
               className="flat-btn primary"
@@ -172,7 +271,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(function Composer({
               onClick={triggerSend}
               data-testid="send-btn"
             >
-              {sending ? '发送中…' : isDirectedActive ? '提交答复' : '发送'}
+              {sending ? '发送中…' : isDirectedActive ? '提交答复' : isInitiativeActive ? '发送至主题' : '发送'}
             </button>
           </div>
         </div>

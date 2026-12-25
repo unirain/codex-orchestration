@@ -20,7 +20,6 @@ import {
 } from '../types.ts'
 import { formatClockTime } from '../utils/id.ts'
 import { renderSafeMarkdown } from '../utils/markdown.ts'
-import { loadInitiativeDraft, saveInitiativeDraft } from '../utils/storage.ts'
 
 export interface DocumentsPanelProps {
   activeRepo: RepoSummary | null
@@ -39,7 +38,7 @@ export interface DocumentsPanelProps {
   onApproveDoc: (initiativeId: string, docPath: string, sha256: string) => Promise<void>
   onOpenSpawnModal: () => void
   onArchiveInitiative: (initiativeId: string) => Promise<void>
-  onSendFollowup: (initiativeId: string, text: string, clearInput: () => void) => Promise<void>
+  onSendFollowup?: (initiativeId: string, text: string, clearInput: () => void) => Promise<void>
   onOpenTicket: (ticketId: string) => void
   onRunEval?: (
     initiativeId: string,
@@ -271,7 +270,6 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = React.memo(
     onApproveDoc,
     onOpenSpawnModal,
     onArchiveInitiative,
-    onSendFollowup,
     onOpenTicket,
     onRunEval,
     onOpenWaiverModal,
@@ -287,9 +285,6 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = React.memo(
     const initSlug = detail?.initiative.slug ?? initiativeSummary?.slug ?? ''
 
     const [subView, setSubView] = useState<DocSubView>('docs')
-    const [followupText, setFollowupText] = useState(() =>
-      repoKey && initId ? loadInitiativeDraft(repoKey, initId) : '',
-    )
     const [collapsedDirs, setCollapsedDirs] = useState<Record<string, boolean>>({})
     const [evalDrawerOpen, setEvalDrawerOpen] = useState(false)
     const [selectedEvalId, setSelectedEvalId] = useState<string | null>(null)
@@ -300,15 +295,12 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = React.memo(
     const [selectedRevisionId, setSelectedRevisionId] = useState<string | null>(null)
     const [approving, setApproving] = useState(false)
     const [archiving, setArchiving] = useState(false)
-    const [sendingFollowup, setSendingFollowup] = useState(false)
-    const isComposingRef = useRef(false)
     const prevKeyRef = useRef(`${repoKey}::${initId}`)
 
     useEffect(() => {
       const nextKey = `${repoKey}::${initId}`
       if (prevKeyRef.current !== nextKey) {
         prevKeyRef.current = nextKey
-        setFollowupText(repoKey && initId ? loadInitiativeDraft(repoKey, initId) : '')
         setCollapsedDirs({})
         setSubView('docs')
         setEvalDrawerOpen(false)
@@ -318,7 +310,6 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = React.memo(
         setExpandedReportId(null)
         setGateNoteById({})
         setSelectedRevisionId(null)
-        isComposingRef.current = false
       }
     }, [repoKey, initId])
 
@@ -707,19 +698,6 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = React.memo(
       } finally {
         setArchiving(false)
       }
-    }
-
-    const triggerFollowupSend = () => {
-      const trimmed = followupText.trim()
-      if (!trimmed || !initId || sendingFollowup || isArchived) return
-      setSendingFollowup(true)
-      const clearFn = () => {
-        setFollowupText('')
-        if (repoKey && initId) saveInitiativeDraft(repoKey, initId, '')
-      }
-      void onSendFollowup(initId, trimmed, clearFn).finally(() => {
-        setSendingFollowup(false)
-      })
     }
 
     const toggleDir = (dirPath: string) => {
@@ -2215,51 +2193,6 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = React.memo(
               )}
             </div>
           )}
-        </div>
-
-        <div className="init-msg-box">
-          <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end' }}>
-            <textarea
-              value={followupText}
-              disabled={isArchived || sendingFollowup}
-              placeholder={
-                isArchived
-                  ? '该主题已归档，无法继续发送探索消息'
-                  : '在当前主题内继续补充需求或讨论…'
-              }
-              aria-label="主题续接消息输入框"
-              data-testid="initiative-followup-input"
-              onChange={(e) => {
-                const v = e.target.value
-                setFollowupText(v)
-                if (repoKey && initId) saveInitiativeDraft(repoKey, initId, v)
-              }}
-              onCompositionStart={() => {
-                isComposingRef.current = true
-              }}
-              onCompositionEnd={() => {
-                isComposingRef.current = false
-              }}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
-                  const nativeComposing = Boolean((e.nativeEvent as KeyboardEvent).isComposing)
-                  if (isComposingRef.current || nativeComposing || e.keyCode === 229) return
-                  e.preventDefault()
-                  triggerFollowupSend()
-                }
-              }}
-            />
-            <button
-              type="button"
-              className="flat-btn primary"
-              style={{ height: 30, flexShrink: 0 }}
-              disabled={isArchived || sendingFollowup || !followupText.trim()}
-              onClick={triggerFollowupSend}
-              data-testid="initiative-followup-send"
-            >
-              {sendingFollowup ? '发送中…' : '发送至主题'}
-            </button>
-          </div>
         </div>
       </div>
     )

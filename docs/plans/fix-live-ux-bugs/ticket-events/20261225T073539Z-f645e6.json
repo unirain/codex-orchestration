@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20261225T073539Z-f645e6",
+  "ticket": "fix-live-ux-bugs",
+  "type": "phase",
+  "at": "2026-12-25T07:35:39Z",
+  "seq": 1798184139098369000,
+  "branch": "fix/live-ux-bugs",
+  "data": {
+    "phase": "Executing",
+    "reason": "created"
+  }
+}

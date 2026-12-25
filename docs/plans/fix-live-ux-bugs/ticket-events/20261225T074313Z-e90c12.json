@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20261225T074313Z-e90c12",
+  "ticket": "fix-live-ux-bugs",
+  "type": "test_lock",
+  "at": "2026-12-25T07:43:13Z",
+  "seq": 1798184593188279000,
+  "branch": "fix/live-ux-bugs",
+  "data": {
+    "action": "unlock",
+    "reason": "User explicitly requested removing duplicate right-panel initiative chat box and unifying into main Composer; updating PhaseB/Mvp1 input selectors to composer-input while preserving all assertions, plus fixing fixture schema fields in new repro tests"
+  }
+}

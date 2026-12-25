@@ -427,6 +427,19 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
             activeRepo={store.activeRepo}
             directedTarget={store.directedTarget}
             onCancelDirected={store.cancelDirectedReply}
+            initiativeTarget={store.initiativeTarget}
+            availableInitiative={
+              store.activeInitiativeSummary
+                ? {
+                    id: store.activeInitiativeSummary.id,
+                    slug: store.activeInitiativeSummary.slug,
+                    title: store.activeInitiativeSummary.title,
+                    archived: store.activeInitiativeSummary.stage === 'archived',
+                  }
+                : null
+            }
+            onSelectInitiativeTarget={store.targetInitiativeInComposer}
+            onClearInitiativeTarget={store.clearInitiativeTarget}
             onSend={store.sendMessage}
           />
         </main>

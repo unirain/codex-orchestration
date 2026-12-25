@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "id": "20261225T073539Z-3227d9",
+  "ticket": "fix-live-ux-bugs",
+  "type": "branch",
+  "at": "2026-12-25T07:35:39Z",
+  "seq": 1798184139482454000,
+  "branch": "fix/live-ux-bugs",
+  "data": {
+    "branch": "fix/live-ux-bugs",
+    "base": "master",
+    "tasks": [],
+    "purpose": "Fix live UX bugs discovered during user dogfooding"
+  }
+}
