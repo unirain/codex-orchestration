@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "id": "20261224T105446Z-684a6e",
+  "ticket": "design-to-impl-pipeline",
+  "type": "verification",
+  "at": "2026-12-24T10:54:46Z",
+  "seq": 1798109686513301000,
+  "branch": "work/design-to-impl-mvp2",
+  "data": {
+    "stage": "test",
+    "verdict": "pass",
+    "scope": "full",
+    "tier": "strict",
+    "task": "",
+    "evaluator_mode": "isolated-subagent",
+    "commit": "60e26d7511f87ec7e06deb75b1403160f77477b3",
+    "report": "/Users/lim/workspace/code/unirain/codex-orchestration/.codex/tickets/reviews/design-to-impl-pipeline-test-60e26d75.md",
+    "note": "Round 2 independent outer-loop test PASS (da8d19d rework audited): 11/11 rework+outer-loop, 268/268 executed backend (+real Docker), 51/51 web Vitest, web build, 2/2 Continuous Evals (100% incl. concurrent Docker stress), 0 UI changes, role-boundary exit 0",
+    "mandate_docs": [
+      {
+        "path": "docs/plans/design-to-impl-pipeline/intent.md",
+        "sha256": "8fb9bb19490054e29cb5b48313b282aaa9aea467a517a38a3501f6184389624d"
+      },
+      {
+        "path": "docs/plans/design-to-impl-pipeline/spec.md",
+        "sha256": "8ed4a8d181251a54ee1cab13cb185280a704340203e20fc6046492b8cb64d28f"
+      },
+      {
+        "path": "docs/plans/design-to-impl-pipeline/plan.md",
+        "sha256": "e3a8aa168007d2166804c860ec7f095668be7a36394352bf2f35d0e3055d00cd"
+      }
+    ]
+  }
+}

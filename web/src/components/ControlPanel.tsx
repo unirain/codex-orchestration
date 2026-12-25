@@ -8,6 +8,7 @@ import {
   type DebugTraceSummary,
   type RepoSummary,
   type Role,
+  type RoleLatencyMetrics,
   type TicketStage,
   type TraceResponse,
   type WorkbenchTicket,
@@ -25,8 +26,10 @@ export interface ControlPanelProps {
   debugTraces?: DebugTraceSummary[]
   debugTraceDetails?: Record<string, DebugTraceDetail>
   usageByRole?: Partial<Record<Role, number>>
+  latencyByRole?: Partial<Record<Role, RoleLatencyMetrics>>
   canUseInitiatives?: boolean
   canUseMvp1?: boolean
+  canUseMvp2?: boolean
   traceByKey?: Record<string, TraceResponse>
   onPause: (ticketId: string) => void
   onResume: (ticketId: string) => void
@@ -37,6 +40,7 @@ export interface ControlPanelProps {
   onLoadActivityDetail: (seq: number) => Promise<ActivityDetailEntry | null>
   onStartDirected: (ticketId: string) => void
   onOpenInitiative?: (initiativeIdOrSlug: string) => void
+  onOpenTicket?: (ticketId: string) => void
   onLoadTrace?: (query: { ticket?: string; initiative?: string }) => Promise<TraceResponse | null>
   repoActionBusy?: boolean
   onRestartRepo?: (repoKey: string) => void
@@ -91,6 +95,7 @@ export const ControlPanel: React.FC<ControlPanelProps> = React.memo(function Con
   debugTraces = [],
   debugTraceDetails = {},
   usageByRole = {},
+  latencyByRole = {},
   onPause,
   onResume,
   onRetry,
@@ -101,8 +106,10 @@ export const ControlPanel: React.FC<ControlPanelProps> = React.memo(function Con
   onStartDirected,
   canUseInitiatives = false,
   canUseMvp1 = false,
+  canUseMvp2 = false,
   traceByKey = {},
   onOpenInitiative,
+  onOpenTicket,
   onLoadTrace,
   repoActionBusy = false,
   onRestartRepo,
@@ -115,7 +122,21 @@ export const ControlPanel: React.FC<ControlPanelProps> = React.memo(function Con
   const [modelDrafts, setModelDrafts] = useState<Partial<Record<Role, string>>>({})
 
   const roleLatencyMs = useMemo(() => {
-    const totals: Partial<Record<Role, { ms: number; count: number }>> = {}
+    const totals: Partial<Record<Role, { ms: number; avgMs: number | null; count: number }>> = {}
+    const authoritative = workbench?.latencyByRole ?? latencyByRole
+    if (authoritative && Object.keys(authoritative).length > 0) {
+      for (const r of ALL_ROLES) {
+        const m = authoritative[r]
+        if (m && (m.count > 0 || m.totalDurationMs > 0)) {
+          totals[r] = {
+            ms: m.totalDurationMs,
+            avgMs: m.avgDurationMs,
+            count: m.count,
+          }
+        }
+      }
+      if (Object.keys(totals).length > 0) return totals
+    }
     const seenTurnIds = new Set<string>()
     for (const det of Object.values(debugTraceDetails)) {
       for (const turn of det.turns ?? []) {
@@ -123,9 +144,10 @@ export const ControlPanel: React.FC<ControlPanelProps> = React.memo(function Con
         seenTurnIds.add(turn.id)
         const r = turn.role as Role
         if (!ALL_ROLES.includes(r) || typeof turn.durationMs !== 'number') continue
-        const cur = totals[r] ?? { ms: 0, count: 0 }
+        const cur = totals[r] ?? { ms: 0, avgMs: null, count: 0 }
         cur.ms += turn.durationMs
         cur.count += 1
+        cur.avgMs = cur.count > 0 ? Math.round(cur.ms / cur.count) : null
         totals[r] = cur
       }
     }
@@ -140,15 +162,16 @@ export const ControlPanel: React.FC<ControlPanelProps> = React.memo(function Con
         }
         if (roles.size === 1) {
           const [only] = [...roles]
-          const cur = totals[only] ?? { ms: 0, count: 0 }
+          const cur = totals[only] ?? { ms: 0, avgMs: null, count: 0 }
           cur.ms += tr.durationMs
           cur.count += 1
+          cur.avgMs = cur.count > 0 ? Math.round(cur.ms / cur.count) : null
           totals[only] = cur
         }
       }
     }
     return totals
-  }, [debugTraceDetails, debugTraces])
+  }, [debugTraceDetails, debugTraces, latencyByRole, workbench?.latencyByRole])
 
   const ticketActivities = useMemo(() => {
     if (!ticket) return activities.slice(-20)
@@ -276,16 +299,72 @@ export const ControlPanel: React.FC<ControlPanelProps> = React.memo(function Con
             )}
           </div>
           <div className="kv-k">并发槽位</div>
-          <div className="mono" data-testid="slots-summary">
-            {slots
-              ? `编码 ${slots.worker.occupied}/${slots.worker.limit} (常规 ${slots.worker.standardLimit}) · 探索 ${slots.design.active}/${slots.design.limit}${
-                  slots.evaluator ? ` · 评测 ${slots.evaluator.active}/${slots.evaluator.limit}` : ''
-                }${
-                  slots.researcher ? ` · 调研 ${slots.researcher.active}/${slots.researcher.limit}` : ''
-                }${
-                  slots.verifier ? ` · 验证 ${slots.verifier.active}/${slots.verifier.limit}` : ''
-                }`
-              : '兼容模式未上报槽位'}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <div className="mono" data-testid="slots-summary">
+              {slots
+                ? `编码 ${slots.worker.occupied}/${slots.worker.limit} (常规 ${slots.worker.standardLimit}) · 探索 ${slots.design.active}/${slots.design.limit}${
+                    slots.evaluator ? ` · 评测 ${slots.evaluator.active}/${slots.evaluator.limit}` : ''
+                  }${
+                    slots.researcher ? ` · 调研 ${slots.researcher.active}/${slots.researcher.limit}` : ''
+                  }${
+                    slots.verifier ? ` · 验证 ${slots.verifier.active}/${slots.verifier.limit}` : ''
+                  }`
+                : '兼容模式未上报槽位'}
+            </div>
+            {slots && (
+              <div className="slot-gauges-wrap" data-testid="auxiliary-slots-gauges">
+                <div className="slot-group">
+                  <span className="slot-group-label">编码 Worker 槽位（3+1）</span>
+                  <div className="slot-gauge-row" data-testid="gauge-worker">
+                    <span className="mono">Worker</span>
+                    <span className="slot-gauge-bar">
+                      <span
+                        className="slot-gauge-fill accent"
+                        style={{
+                          width: `${Math.min(100, Math.round((slots.worker.occupied / Math.max(1, slots.worker.limit)) * 100))}%`,
+                        }}
+                      />
+                    </span>
+                    <span className="mono">
+                      {slots.worker.occupied}/{slots.worker.limit}
+                    </span>
+                  </div>
+                </div>
+                <div className="slot-group">
+                  <span className="slot-group-label">辅助并发配额（独立于编码 3+1 槽）</span>
+                  <div className="slot-aux-grid">
+                    <div
+                      className={`slot-aux-chip ${!canUseMvp2 ? 'muted' : ''}`}
+                      data-testid="gauge-researcher"
+                      title="Repo Researcher 独立配额（上限 2，不占用编码 Worker 槽位）"
+                    >
+                      <span className="mono">Researcher</span>
+                      <span className="mono strong">
+                        {slots.researcher
+                          ? `${slots.researcher.active}/${slots.researcher.limit}`
+                          : canUseMvp2
+                            ? '0/2'
+                            : '需 MVP-2'}
+                      </span>
+                    </div>
+                    <div
+                      className={`slot-aux-chip ${!canUseMvp2 ? 'muted' : ''}`}
+                      data-testid="gauge-verifier"
+                      title="两段式独立 Verifier 独立配额（上限 1，不占用编码 Worker 槽位）"
+                    >
+                      <span className="mono">Verifier</span>
+                      <span className="mono strong">
+                        {slots.verifier
+                          ? `${slots.verifier.active}/${slots.verifier.limit}`
+                          : canUseMvp2
+                            ? '0/1'
+                            : '需 MVP-2'}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
 
           {sdlcSource && (
@@ -359,7 +438,9 @@ export const ControlPanel: React.FC<ControlPanelProps> = React.memo(function Con
                     <span className="mono role-model-name">{ROLE_LABELS[role]}</span>
                     <span className="mono role-model-stats" data-testid={`role-tokens-${role}`}>
                       {formatTokens(roleTok, true)} tok
-                      {lat ? ` · ${formatMs(lat.ms, true)}` : ''}
+                      {lat
+                        ? ` · ${lat.avgMs !== null ? `avg ${formatMs(lat.avgMs, true)}` : formatMs(lat.ms, true)} (${lat.count})`
+                        : ''}
                     </span>
                   </div>
                   <div className="role-model-controls">
@@ -433,6 +514,28 @@ export const ControlPanel: React.FC<ControlPanelProps> = React.memo(function Con
                     {ticket.deliverableId}
                   </span>
                 )}
+                {ticket.revisionId && (
+                  <span className="count-pill mono" data-testid="ticket-revision-badge">
+                    {ticket.revisionId}
+                  </span>
+                )}
+                {ticket.verification && (
+                  <span
+                    className={`count-pill mono ${
+                      ticket.verification.verdict === 'pass' ||
+                      ticket.verification.verdict === 'pass-with-followups'
+                        ? 'green'
+                        : ticket.verification.verdict === 'fail-drift' ||
+                            ticket.verification.verdict === 'infra_error'
+                          ? 'red'
+                          : 'amber'
+                    }`}
+                    data-testid="ticket-verify-badge"
+                  >
+                    Verifier: {ticket.verification.verdict} ({ticket.verification.round}/
+                    {ticket.verification.maxRounds})
+                  </span>
+                )}
                 {ticket.behindBase && (
                   <span className="count-pill amber" data-testid="ticket-behind-base-badge">
                     ⚠ 基线落后 (behindBase)
@@ -444,6 +547,33 @@ export const ControlPanel: React.FC<ControlPanelProps> = React.memo(function Con
                   </span>
                 )}
               </div>
+              {(ticket.supersededByTicketId || ticket.supersedesTicketId) && (
+                <>
+                  <div className="kv-k">替代链</div>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                    {ticket.supersedesTicketId && (
+                      <button
+                        type="button"
+                        className="count-pill mono"
+                        onClick={() => onOpenTicket?.(ticket.supersedesTicketId!)}
+                        data-testid="ctrl-supersedes-link"
+                      >
+                        替代旧单 {ticket.supersedesTicketId} →
+                      </button>
+                    )}
+                    {ticket.supersededByTicketId && (
+                      <button
+                        type="button"
+                        className="count-pill amber mono"
+                        onClick={() => onOpenTicket?.(ticket.supersededByTicketId!)}
+                        data-testid="ctrl-superseded-by-link"
+                      >
+                        已被替换 → {ticket.supersededByTicketId}
+                      </button>
+                    )}
+                  </div>
+                </>
+              )}
               <div className="kv-k">Mandate</div>
               <div style={{ wordBreak: 'break-word' }}>{formatMandate(ticket.mandate)}</div>
               {(ticket.initiativeId || ticket.initiativeSlug) && (

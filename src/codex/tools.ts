@@ -102,6 +102,108 @@ const initiativeEvalStructureTool = tool(
   ['target'],
 )
 
+const initiativeResearchTool = tool(
+  'initiative_research',
+  'Dispatch a short-lived read-only Repo Researcher to inspect cross-module repository code and return a bounded fact evidence pack (<=32 KiB) with file:line citations.',
+  {
+    question: string,
+    paths: { type: 'array', items: string },
+    forceHostReadonly: boolean,
+  },
+  ['question'],
+)
+
+const researcherExecReadonlyTool = tool(
+  'researcher_exec_readonly',
+  'Execute a bounded read-only inspection command inside the zero-network sanitized repository container (--read-only --network=none, max 30s, output capped at 64 KiB redacted). Available only in container mode.',
+  {
+    command: string,
+    timeoutMs: integer,
+  },
+  ['command'],
+)
+
+const orchestratorRequestVerifyTool = tool(
+  'orchestrator_request_verify',
+  'Request asynchronous two-stage independent verification (Stage 1 isolated test container + Stage 2 cold read-only check) on the current clean HEAD commit. Fails closed with DIRTY_WORKTREE if uncommitted/untracked changes exist. Returns { runId, status } immediately; end this turn and wait for the host verification verdict.',
+  {
+    summary: string,
+  },
+  [],
+)
+
+const verifierBlockerSchema = {
+  type: 'object',
+  properties: {
+    severity: { enum: ['BLOCKER', 'IMPORTANT', 'NIT'] },
+    summary: string,
+    file: string,
+    evidence: string,
+    recommendation: string,
+  },
+  required: ['severity', 'summary'],
+  additionalProperties: false,
+}
+
+const verifierDriftSchema = {
+  type: 'object',
+  properties: {
+    kind: { enum: ['protected_file', 'spec_drift', 'plan_drift', 'decision_drift', 'scope_creep'] },
+    summary: string,
+    file: string,
+    pattern: string,
+    evidence: string,
+  },
+  required: ['kind', 'summary'],
+  additionalProperties: false,
+}
+
+const verifierSubmitTestTool = tool(
+  'verifier_submit_test',
+  'Submit the structured Stage 1 independent outer-loop test result, commands run, summary, blockers, missing test gaps, and added/modified test files.',
+  {
+    status: { enum: ['pass', 'fail'] },
+    commandsRun: { type: 'array', items: string },
+    summary: string,
+    blockers: { type: 'array', items: verifierBlockerSchema },
+    missingTestGaps: { type: 'array', items: string },
+    addedTestFiles: { type: 'array', items: string },
+  },
+  ['status', 'commandsRun', 'summary', 'blockers', 'missingTestGaps', 'addedTestFiles'],
+)
+
+const verifierReadHandoffTool = tool(
+  'verifier_read_handoff',
+  'Read a file from the ticket frozen read-only /handoff/ snapshot (default manifest.json; capped at 64 KiB redacted).',
+  {
+    path: string,
+  },
+  [],
+)
+
+const verifierReadDiffTool = tool(
+  'verifier_read_diff',
+  'Read the read-only 3-dot merge-base diff (targetBaseRef...HEAD) of the ticket worktree, optionally scoped to a relative file path or stat summary (capped at 64 KiB redacted).',
+  {
+    path: string,
+    statOnly: boolean,
+  },
+  [],
+)
+
+const verifierSubmitCheckTool = tool(
+  'verifier_submit_check',
+  'Submit the structured Stage 2 cold read-only implementation-check verdict, blockers, drift items, whatWasNotChecked, and optional full markdown audit report.',
+  {
+    verdict: { enum: ['pass', 'pass-with-followups', 'fail-rework', 'fail-drift'] },
+    blockers: { type: 'array', items: verifierBlockerSchema },
+    driftItems: { type: 'array', items: verifierDriftSchema },
+    whatWasNotChecked: string,
+    reportMarkdown: string,
+  },
+  ['verdict', 'blockers', 'driftItems', 'whatWasNotChecked'],
+)
+
 const initiativeSubmitEvalTool = tool(
   'initiative_submit_eval',
   'Submit the structured cold-context readiness evaluation verdict, score, dimension scores, findings, and human-decision classification for the target document.',
@@ -164,6 +266,7 @@ export const roleTools: Record<Role, ToolSpec[]> = {
       { text: string, stage: designStage }, ['text']),
     initiativeReadSkillTool,
     initiativeEvalStructureTool,
+    initiativeResearchTool,
   ],
   worker: [
     tool('orchestrator_report', 'Report progress, outcome or a concrete question within the assigned mandate.',
@@ -177,6 +280,7 @@ export const roleTools: Record<Role, ToolSpec[]> = {
     tool('orchestrator_test', 'Start a supervised background test in this ticket workspace.',
       { command: string }, ['command']),
     orchestratorExecutionReportTool,
+    orchestratorRequestVerifyTool,
   ],
   evaluator: [
     initiativeListFilesTool,
@@ -186,8 +290,24 @@ export const roleTools: Record<Role, ToolSpec[]> = {
     initiativeReadSkillTool,
     initiativeSubmitEvalTool,
   ],
-  // MVP-2 roles remain empty placeholders until TASK-012 wires their handlers.
-  researcher: [],
-  'verifier-test': [],
-  'verifier-check': [],
+  researcher: [
+    initiativeListFilesTool,
+    initiativeReadFileTool,
+    initiativeSearchTool,
+    initiativeGitInfoTool,
+    researcherExecReadonlyTool,
+  ],
+  'verifier-test': [
+    verifierSubmitTestTool,
+  ],
+  'verifier-check': [
+    initiativeListFilesTool,
+    initiativeReadFileTool,
+    initiativeSearchTool,
+    initiativeGitInfoTool,
+    initiativeReadSkillTool,
+    verifierReadHandoffTool,
+    verifierReadDiffTool,
+    verifierSubmitCheckTool,
+  ],
 }

@@ -6,6 +6,7 @@ import {
   type InitiativeDetailResponse,
   type RepoSummary,
   type Role,
+  type RoleLatencyMetrics,
   type TraceResponse,
   type WorkbenchView,
 } from '../types.ts'
@@ -27,6 +28,7 @@ export interface TracePanelProps {
   activeRepo: RepoSummary | null
   workbench?: WorkbenchView | null
   usageByRole?: Partial<Record<Role, number>>
+  latencyByRole?: Partial<Record<Role, RoleLatencyMetrics>>
   activeInitiativeDetail?: InitiativeDetailResponse | null
   traceByKey?: Record<string, TraceResponse>
   traces: DebugTraceSummary[]
@@ -59,6 +61,7 @@ export const TracePanel: React.FC<TracePanelProps> = React.memo(function TracePa
   activeRepo,
   workbench = null,
   usageByRole = {},
+  latencyByRole = {},
   activeInitiativeDetail = null,
   traceByKey = {},
   traces,
@@ -143,11 +146,89 @@ export const TracePanel: React.FC<TracePanelProps> = React.memo(function TracePa
     return out
   }, [detail])
 
+  const roleLatencyMerged = useMemo(() => {
+    const out: Partial<Record<Role, RoleLatencyMetrics>> = {}
+    for (const r of ALL_ROLES) {
+      const m = workbench?.latencyByRole?.[r] ?? latencyByRole[r]
+      if (m && (m.count > 0 || m.totalDurationMs > 0)) {
+        out[r] = m
+      }
+    }
+    return out
+  }, [latencyByRole, workbench?.latencyByRole])
+
   const linkedInitId = detail?.summary.initiative?.id ?? activeInitiativeDetail?.initiative.id ?? null
   const linkedInitTrace = linkedInitId ? traceByKey[`init:${linkedInitId}`] : undefined
   const linkedEvals = linkedInitTrace?.evals ?? activeInitiativeDetail?.evals ?? []
   const linkedWaivers = linkedInitTrace?.waivers ?? activeInitiativeDetail?.waivers ?? []
+  const linkedRevisions = linkedInitTrace?.revisions ?? activeInitiativeDetail?.revisions ?? []
+  const linkedIntegrationBranch =
+    linkedInitTrace?.integrationBranch ?? activeInitiativeDetail?.integrationBranch ?? null
   const sdlcSource = linkedInitTrace?.sdlcSource ?? workbench?.sdlcSource ?? activeInitiativeDetail?.sdlcSource
+
+  const supersedeChains = useMemo(() => {
+    const seen = new Set<string>()
+    const chains: Array<{
+      oldTicketId: string
+      newTicketId: string
+      deliverableId?: string | null
+      oldRevisionId?: string | null
+      newRevisionId?: string | null
+    }> = []
+    const addLink = (
+      oldTicketId: string,
+      newTicketId: string,
+      deliverableId?: string | null,
+      oldRevisionId?: string | null,
+      newRevisionId?: string | null,
+    ) => {
+      const k = `${oldTicketId}->${newTicketId}`
+      if (seen.has(k)) return
+      seen.add(k)
+      chains.push({ oldTicketId, newTicketId, deliverableId, oldRevisionId, newRevisionId })
+    }
+    const wbTickets = workbench?.tickets ?? []
+    const wbById = new Map(wbTickets.map((t) => [t.id, t]))
+    for (const t of wbTickets) {
+      if (t.supersededByTicketId) {
+        const rep = wbById.get(t.supersededByTicketId)
+        addLink(t.id, t.supersededByTicketId, t.deliverableId, t.revisionId, rep?.revisionId)
+      }
+      if (t.supersedesTicketId) {
+        const old = wbById.get(t.supersedesTicketId)
+        addLink(t.supersedesTicketId, t.id, t.deliverableId, old?.revisionId, t.revisionId)
+      }
+    }
+    for (const lt of activeInitiativeDetail?.tickets ?? []) {
+      if (lt.supersededByTicketId) {
+        addLink(lt.ticketId, lt.supersededByTicketId, lt.deliverableId, lt.revisionId, null)
+      }
+      if (lt.supersedesTicketId) {
+        addLink(lt.supersedesTicketId, lt.ticketId, lt.deliverableId, null, lt.revisionId)
+      }
+    }
+    for (const trTicket of linkedInitTrace?.tickets ?? []) {
+      if (trTicket.deliverable?.supersededByTicketId) {
+        addLink(
+          trTicket.id,
+          trTicket.deliverable.supersededByTicketId,
+          trTicket.deliverable.deliverableId,
+          trTicket.deliverable.revisionId,
+          null,
+        )
+      }
+      if (trTicket.supersedesTicketId) {
+        addLink(
+          trTicket.supersedesTicketId,
+          trTicket.id,
+          trTicket.deliverable?.deliverableId,
+          null,
+          trTicket.deliverable?.revisionId,
+        )
+      }
+    }
+    return chains
+  }, [activeInitiativeDetail?.tickets, linkedInitTrace?.tickets, workbench?.tickets])
 
   const maxToolDuration = useMemo(() => {
     if (!detail) return 1
@@ -274,7 +355,14 @@ export const TracePanel: React.FC<TracePanelProps> = React.memo(function TracePa
             </div>
           </div>
 
-          {(workbench?.usageByRole || Object.keys(usageByRole).length > 0 || sdlcSource || linkedEvals.length > 0 || linkedWaivers.length > 0) && (
+          {(workbench?.usageByRole ||
+            Object.keys(usageByRole).length > 0 ||
+            Object.keys(roleLatencyMerged).length > 0 ||
+            sdlcSource ||
+            linkedEvals.length > 0 ||
+            linkedWaivers.length > 0 ||
+            linkedRevisions.length > 0 ||
+            supersedeChains.length > 0) && (
             <div className="trace-telemetry-box" data-testid="trace-role-telemetry">
               <div className="trace-telemetry-head">
                 <button
@@ -316,21 +404,98 @@ export const TracePanel: React.FC<TracePanelProps> = React.memo(function TracePa
               {telemetryOpen && (
                 <>
                   <div className="trace-role-chips">
-                    {ALL_ROLES.map((role) => (
-                      <span
-                        key={role}
-                        className="count-pill mono"
-                        data-testid={`trace-role-chip-${role}`}
-                        title={`${role}: model=${workbench?.models?.[role] ?? 'default'}`}
-                      >
-                        {role}: {formatTokens(roleUsageMerged[role], true)}
-                        {workbench?.models?.[role] ? ` (${workbench.models[role]})` : ''}
-                      </span>
-                    ))}
+                    {ALL_ROLES.map((role) => {
+                      const lat = roleLatencyMerged[role]
+                      return (
+                        <span
+                          key={role}
+                          className="count-pill mono"
+                          data-testid={`trace-role-chip-${role}`}
+                          title={`${role}: model=${workbench?.models?.[role] ?? 'default'}${lat ? `, turns=${lat.count}, total=${formatMs(lat.totalDurationMs)}` : ''}`}
+                        >
+                          {role}: {formatTokens(roleUsageMerged[role], true)}
+                          {lat
+                            ? ` · ${lat.avgDurationMs !== null ? formatMs(lat.avgDurationMs, true) : formatMs(lat.totalDurationMs, true)}`
+                            : ''}
+                          {workbench?.models?.[role] ? ` (${workbench.models[role]})` : ''}
+                        </span>
+                      )
+                    })}
                   </div>
 
-                  {(linkedEvals.length > 0 || linkedWaivers.length > 0) && (
+                  {(linkedEvals.length > 0 ||
+                    linkedWaivers.length > 0 ||
+                    linkedRevisions.length > 0 ||
+                    (linkedIntegrationBranch && linkedIntegrationBranch.mode !== 'none') ||
+                    supersedeChains.length > 0) && (
                     <div className="trace-audit-strip" data-testid="trace-eval-waiver-section">
+                      {linkedRevisions.length > 0 && (
+                        <div className="trace-audit-item mono" data-testid="trace-revisions-strip">
+                          <span className="count-pill accent">revisions</span>
+                          {linkedRevisions.map((rev) => (
+                            <span
+                              key={rev.id}
+                              className={`count-pill ${
+                                rev.status === 'approved'
+                                  ? 'green'
+                                  : rev.status === 'draft'
+                                    ? 'amber'
+                                    : ''
+                              }`}
+                            >
+                              {rev.revisionId} ({rev.status})
+                            </span>
+                          ))}
+                          {linkedIntegrationBranch && linkedIntegrationBranch.mode !== 'none' && (
+                            <span className="count-pill accent">
+                              branch: {linkedIntegrationBranch.branch} ({linkedIntegrationBranch.mode})
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      {supersedeChains.length > 0 && (
+                        <div
+                          className="trace-audit-item mono"
+                          data-testid="trace-supersede-chain"
+                        >
+                          <span className="count-pill amber">替代链</span>
+                          {supersedeChains.map((ch) => (
+                            <span
+                              key={`${ch.oldTicketId}->${ch.newTicketId}`}
+                              className="trace-chain-link-group"
+                            >
+                              {ch.deliverableId && <span className="dim-meta">{ch.deliverableId}</span>}
+                              {onOpenTicket ? (
+                                <button
+                                  type="button"
+                                  className="trace-link-btn mono"
+                                  onClick={() => onOpenTicket(ch.oldTicketId)}
+                                  data-testid={`trace-chain-old-${ch.oldTicketId}`}
+                                >
+                                  {ch.oldTicketId}
+                                  {ch.oldRevisionId ? `(${ch.oldRevisionId})` : ''}
+                                </button>
+                              ) : (
+                                <span>{ch.oldTicketId}</span>
+                              )}
+                              <span>→</span>
+                              {onOpenTicket ? (
+                                <button
+                                  type="button"
+                                  className="trace-link-btn mono"
+                                  onClick={() => onOpenTicket(ch.newTicketId)}
+                                  data-testid={`trace-chain-new-${ch.newTicketId}`}
+                                >
+                                  {ch.newTicketId}
+                                  {ch.newRevisionId ? `(${ch.newRevisionId})` : ''}
+                                </button>
+                              ) : (
+                                <span>{ch.newTicketId}</span>
+                              )}
+                            </span>
+                          ))}
+                        </div>
+                      )}
                       {linkedEvals.slice(0, 3).map((ev) => (
                         <div key={ev.id} className="trace-audit-item mono">
                           <span
@@ -561,18 +726,43 @@ export const TracePanel: React.FC<TracePanelProps> = React.memo(function TracePa
                             打开主题 {detail.summary.initiative.slug} →
                           </button>
                         )}
-                        {detail.summary.ticketIds.map((tid) =>
-                          onOpenTicket ? (
-                            <button
-                              key={tid}
-                              type="button"
-                              className="trace-link-btn"
-                              onClick={() => onOpenTicket(tid)}
-                            >
-                              打开工单 {tid} →
-                            </button>
-                          ) : null,
-                        )}
+                        {detail.summary.ticketIds.map((tid) => {
+                          const tInfo = workbench?.tickets.find((t) => t.id === tid)
+                          return (
+                            <React.Fragment key={tid}>
+                              {onOpenTicket ? (
+                                <button
+                                  type="button"
+                                  className="trace-link-btn"
+                                  onClick={() => onOpenTicket(tid)}
+                                >
+                                  打开工单 {tid}
+                                  {tInfo?.revisionId ? ` (${tInfo.revisionId})` : ''} →
+                                </button>
+                              ) : null}
+                              {tInfo?.supersededByTicketId && onOpenTicket && (
+                                <button
+                                  type="button"
+                                  className="count-pill amber mono"
+                                  onClick={() => onOpenTicket(tInfo.supersededByTicketId!)}
+                                  data-testid={`trace-detail-superseded-by-${tid}`}
+                                >
+                                  已被替代 → {tInfo.supersededByTicketId}
+                                </button>
+                              )}
+                              {tInfo?.supersedesTicketId && onOpenTicket && (
+                                <button
+                                  type="button"
+                                  className="count-pill mono"
+                                  onClick={() => onOpenTicket(tInfo.supersedesTicketId!)}
+                                  data-testid={`trace-detail-supersedes-${tid}`}
+                                >
+                                  替代旧单 {tInfo.supersedesTicketId} →
+                                </button>
+                              )}
+                            </React.Fragment>
+                          )
+                        })}
                       </div>
                     )}
                   </div>

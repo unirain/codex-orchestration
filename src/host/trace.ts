@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import type { TokenUsageBreakdown } from '../codex/session.ts'
-import type { Role } from '../codex/tools.ts'
+import { ROLES, type Role } from '../codex/tools.ts'
 import { key } from '../core/ids.ts'
 import type { Domain } from '../domain.ts'
 import type { Config } from './config.ts'
@@ -297,7 +297,19 @@ function inferToolFromReceipt(
     }
     return { tool: 'orchestrator_route', inferredRequest: null }
   }
-  if (role === 'design' || role === 'evaluator') {
+  if (role === 'design' || role === 'evaluator' || role === 'researcher' || role === 'verifier-check') {
+    if ('evidence' in obj && 'mode' in obj && typeof obj.runId === 'string') {
+      return { tool: 'initiative_research', inferredRequest: null }
+    }
+    if ('exitCode' in obj && 'stdout' in obj) {
+      return { tool: 'researcher_exec_readonly', inferredRequest: null }
+    }
+    if (typeof obj.checkSubmitted === 'boolean' || ('verdict' in obj && 'driftItems' in obj)) {
+      return { tool: 'verifier_submit_check', inferredRequest: null }
+    }
+    if ('baseRef' in obj && 'diff' in obj) {
+      return { tool: 'verifier_read_diff', inferredRequest: { baseRef: obj.baseRef, ...(obj.path ? { path: obj.path } : {}) } }
+    }
     if (Array.isArray(obj.files)) {
       return { tool: 'initiative_list_files', inferredRequest: null }
     }
@@ -315,7 +327,7 @@ function inferToolFromReceipt(
     }
     if (typeof obj.path === 'string' && typeof obj.content === 'string') {
       return {
-        tool: 'initiative_read_file',
+        tool: role === 'verifier-check' ? 'verifier_read_handoff' : 'initiative_read_file',
         inferredRequest: {
           path: obj.path,
           ...(typeof obj.startLine === 'number' ? { startLine: obj.startLine } : {}),
@@ -343,7 +355,13 @@ function inferToolFromReceipt(
     }
     return { tool: 'initiative_tool', inferredRequest: null }
   }
+  if (role === 'verifier-test') {
+    return { tool: 'verifier_submit_test', inferredRequest: null }
+  }
   // worker
+  if (typeof obj.runId === 'string' && typeof obj.status === 'string' && !('run' in obj)) {
+    return { tool: 'orchestrator_request_verify', inferredRequest: null }
+  }
   if (typeof obj.reportId === 'string' && typeof obj.recorded === 'boolean') {
     return { tool: 'orchestrator_execution_report', inferredRequest: null }
   }
@@ -1635,10 +1653,37 @@ export class TraceRecorder {
     }
   }
 
+  latencyByRole(): Record<Role, { count: number; totalDurationMs: number; avgDurationMs: number | null }> {
+    const out = Object.fromEntries(
+      ROLES.map((r) => [r, { count: 0, totalDurationMs: 0, avgDurationMs: null as number | null }]),
+    ) as Record<Role, { count: number; totalDurationMs: number; avgDurationMs: number | null }>
+    const rows = this.db
+      .prepare(
+        `SELECT role, COUNT(*) AS cnt, COALESCE(SUM(durationMs), 0) AS totalMs
+         FROM host_trace_spans
+         WHERE kind='turn' AND durationMs IS NOT NULL
+         GROUP BY role`,
+      )
+      .all() as Array<{ role: string; cnt: number; totalMs: number }>
+    for (const row of rows) {
+      if ((ROLES as readonly string[]).includes(row.role)) {
+        const count = Number(row.cnt)
+        const totalDurationMs = Number(row.totalMs)
+        out[row.role as Role] = {
+          count,
+          totalDurationMs,
+          avgDurationMs: count > 0 ? Math.round(totalDurationMs / count) : null,
+        }
+      }
+    }
+    return out
+  }
+
   listTraces(limit = 50): {
     repo: string
     provider: string
     usageByRole: Record<Role, number>
+    latencyByRole: Record<Role, { count: number; totalDurationMs: number; avgDurationMs: number | null }>
     traces: QuestionTraceSummary[]
   } {
     const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)))
@@ -1668,6 +1713,7 @@ export class TraceRecorder {
       repo: this.config.repository,
       provider: this.config.provider,
       usageByRole: this.supervision.usageByRoles(),
+      latencyByRole: this.latencyByRole(),
       traces: summaries.slice(0, safeLimit),
     }
   }

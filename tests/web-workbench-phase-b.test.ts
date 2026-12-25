@@ -570,8 +570,8 @@ None.
   assert.equal(dAudit.sandbox, 'read-only')
   assert.equal(dAudit.webSearch, 'disabled')
   assert.deepEqual(dAudit.environments, [])
-  assert.equal(dAudit.tools.length, 8)
-  assert.equal(dAudit.tools.some((tool: any) => tool.name === 'initiative_research'), false)
+  assert.equal(dAudit.tools.length, 9)
+  assert.equal(dAudit.tools.includes('initiative_research'), true)
   assert.equal(dAudit.cwd, join(hostState, 'design-cwd'))
   assert.equal(dAudit.env.HOME, join(hostState, 'design-service'))
   assert.equal(dAudit.env.CODEX_HOME, join(hostState, 'design-service'))
@@ -905,7 +905,7 @@ test('AC-009 & AC-010: real v3->v4 upgrade with 0600 backup, design restart reco
   d3.db.exec('PRAGMA user_version=3')
   d3.close()
 
-  // 2. Boot upgraded Host -> verify .v3-*.backup (0600), PRAGMA user_version=5, and lossless domain_* rows
+  // 2. Boot upgraded Host -> verify .v3-*.backup (0600), PRAGMA user_version=6, and lossless domain_* rows
   const hostB = new Host(cfgB, instB)
   await hostB.initialize()
 
@@ -913,7 +913,7 @@ test('AC-009 & AC-010: real v3->v4 upgrade with 0600 backup, design restart reco
   assert.equal(backups.length, 1)
   assert.equal(statSync(join(instB, backups[0])).mode & 0o777, 0o600)
   assert.equal(hostB.domain.db.prepare('PRAGMA user_version').get()!.user_version, formatVersion)
-  assert.equal(formatVersion, 5)
+  assert.equal(formatVersion, 6)
   assert.equal(hostB.domain.store.tickets.get(existingTicketId)?.mandate.scope, 'Preserve across v3->v4')
 
   const backupDb = new DatabaseSync(join(instB, backups[0]), { readOnly: true })

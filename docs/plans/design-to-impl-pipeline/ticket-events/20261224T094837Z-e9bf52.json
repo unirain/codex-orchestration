@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "id": "20261224T094837Z-e9bf52",
+  "ticket": "design-to-impl-pipeline",
+  "type": "task",
+  "at": "2026-12-24T09:48:37Z",
+  "seq": 1798105717965753000,
+  "branch": "work/design-to-impl-mvp2",
+  "data": {
+    "task": "TASK-015",
+    "status": "Done",
+    "commit": "",
+    "note": "Added AC-008..AC-012 E2E suite (incl. real Docker), AI-005 continuous eval (100% pass across mvp1+mvp2), acceptance-mvp2.md, and README.md; 257/257 backend + 51/51 web green"
+  }
+}

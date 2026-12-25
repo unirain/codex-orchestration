@@ -4,11 +4,15 @@ import {
   type AddProjectModalState,
   type ConflictModalState,
   type GrantModalState,
+  type IntegrationBranchModalState,
   type RecoveryModalState,
   type RemoveProjectModalState,
+  type RevisionModalState,
   type SpawnDeliverableDraft,
   type SpawnModalState,
   type SpawnSubmissionPayload,
+  type SupersedeModalState,
+  type VerifyWaiverModalState,
   type WaiverModalState,
 } from '../state/useWorkbenchStore.ts'
 import {
@@ -20,6 +24,7 @@ import {
   type InitiativeSpawnTaskInput,
   type InitiativeWaiverKind,
   type RepoSummary,
+  type RevisionDraftStage,
 } from '../types.ts'
 
 export interface GrantModalProps {
@@ -1448,6 +1453,760 @@ const DeliverableRecoveryModalBody: React.FC<DeliverableRecoveryModalProps> = ({
 export const DeliverableRecoveryModal: React.FC<DeliverableRecoveryModalProps> = (props) => {
   if (!props.modal.open || !props.modal.deliverable) return null
   return <DeliverableRecoveryModalBody key={props.modal.idempotencyId} {...props} />
+}
+
+// ================= MVP-2 MODALS =================
+
+export interface RevisionActionModalProps {
+  modal: RevisionModalState
+  onClose: () => void
+  onSubmit: (input: { draftStage?: RevisionDraftStage; reason?: string }) => void
+}
+
+const RevisionActionModalBody: React.FC<RevisionActionModalProps> = ({
+  modal,
+  onClose,
+  onSubmit,
+}) => {
+  const [draftStage, setDraftStage] = useState<RevisionDraftStage>(modal.defaultDraftStage)
+  const [reason, setReason] = useState<string>(modal.defaultReason)
+  const isComposingRef = useRef(false)
+
+  const isCreate = modal.mode === 'create'
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault()
+    if (modal.submitting) return
+    onSubmit({
+      ...(isCreate ? { draftStage } : {}),
+      ...(reason.trim() ? { reason: reason.trim() } : {}),
+    })
+  }
+
+  return (
+    <div
+      className="backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="revision-modal-title"
+      data-testid="revision-modal"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !modal.submitting) onClose()
+      }}
+    >
+      <form className="modal" style={{ maxWidth: 480 }} onSubmit={handleSubmit}>
+        <div className="m-head">
+          <span id="revision-modal-title">
+            {isCreate
+              ? `发起新设计修订草稿（基于 ${modal.activeRevisionId ?? 'rev-1'}）`
+              : `取消修订草稿并原子还原（${modal.draftRevisionId ?? 'draft'}）`}
+          </span>
+          <button
+            type="button"
+            className="icon-btn"
+            disabled={modal.submitting}
+            onClick={onClose}
+            aria-label="关闭弹窗"
+          >
+            ✕
+          </button>
+        </div>
+
+        <div className="m-body">
+          {isCreate ? (
+            <>
+              <div className="doc-banner warn" data-testid="revision-create-notice">
+                <div>
+                  发起新修订草稿后，宿主将<strong>立即冻结</strong>旧版{' '}
+                  <code className="mono">{modal.activeRevisionId ?? 'rev-1'}</code>{' '}
+                  尚未派发下游交付单元的自动解锁（<code className="mono">downstreamFrozen = true</code>）。
+                  所有已派发且在途（运行中/已暂停）的工单仍保持旧版快照与 Mandate 100% 不可变。
+                </div>
+              </div>
+
+              {modal.error && (
+                <div className="doc-banner danger" data-testid="revision-modal-error">
+                  {modal.error}
+                </div>
+              )}
+
+              <div className="form-field">
+                <label htmlFor="revision-draft-stage-select">起草起始阶段 (draftStage)</label>
+                <select
+                  id="revision-draft-stage-select"
+                  value={draftStage}
+                  disabled={modal.submitting}
+                  data-testid="revision-draft-stage-select"
+                  onChange={(e) => setDraftStage(e.target.value as RevisionDraftStage)}
+                >
+                  <option value="spec">spec（修改技术规格与接口设计）</option>
+                  <option value="plan">plan（调整实施拆解与交付图谱）</option>
+                  <option value="intent">intent（调整核心意图与边界）</option>
+                  <option value="awaiting_approval">awaiting_approval（仅待重审重批）</option>
+                </select>
+              </div>
+
+              <div className="form-field">
+                <label htmlFor="revision-reason-input">修订说明（可选，记录修订审计链）</label>
+                <textarea
+                  id="revision-reason-input"
+                  value={reason}
+                  disabled={modal.submitting}
+                  placeholder="例如：根据 Verifier 漂移核查结论，将受保护面接口调整纳入 rev-2 规格…"
+                  data-testid="revision-reason-input"
+                  onChange={(e) => setReason(e.target.value)}
+                  onCompositionStart={() => {
+                    isComposingRef.current = true
+                  }}
+                  onCompositionEnd={() => {
+                    isComposingRef.current = false
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                      const nativeComposing = Boolean((e.nativeEvent as KeyboardEvent).isComposing)
+                      if (isComposingRef.current || nativeComposing || e.keyCode === 229) return
+                      e.preventDefault()
+                      onSubmit({
+                        draftStage,
+                        ...(reason.trim() ? { reason: reason.trim() } : {}),
+                      })
+                    }
+                  }}
+                  className="modal-textarea"
+                />
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="doc-banner danger" data-testid="revision-cancel-notice">
+                <div>
+                  确认放弃未批准草稿 <strong className="mono">{modal.draftRevisionId}</strong>？
+                  宿主将从冻结的 <code className="mono">{modal.activeRevisionId ?? 'rev-1'}</code>{' '}
+                  快照<strong>按字节原子还原</strong> <code className="mono">docs/initiatives/{modal.slug}/</code>{' '}
+                  下的全部文档（删除仅属草稿的新增文件），并立即解除下游解锁冻结。
+                </div>
+              </div>
+
+              {modal.error && (
+                <div className="doc-banner danger" data-testid="revision-modal-error">
+                  {modal.error}
+                </div>
+              )}
+
+              <div className="form-field">
+                <label htmlFor="revision-cancel-reason-input">放弃原因（可选）</label>
+                <textarea
+                  id="revision-cancel-reason-input"
+                  value={reason}
+                  disabled={modal.submitting}
+                  placeholder="例如：暂维持 rev-1 原方案完成当前里程碑…"
+                  data-testid="revision-reason-input"
+                  onChange={(e) => setReason(e.target.value)}
+                  onCompositionStart={() => {
+                    isComposingRef.current = true
+                  }}
+                  onCompositionEnd={() => {
+                    isComposingRef.current = false
+                  }}
+                  className="modal-textarea"
+                />
+              </div>
+            </>
+          )}
+        </div>
+
+        <div className="m-foot">
+          <button
+            type="button"
+            className="flat-btn"
+            disabled={modal.submitting}
+            onClick={onClose}
+            data-testid="revision-cancel-btn"
+          >
+            取消
+          </button>
+          <button
+            type="submit"
+            className={`flat-btn ${isCreate ? 'primary' : 'danger'}`}
+            disabled={modal.submitting}
+            data-testid="revision-confirm-btn"
+          >
+            {modal.submitting
+              ? isCreate
+                ? '创建修订草稿中…'
+                : '原子还原中…'
+              : isCreate
+                ? '确认发起新修订草稿'
+                : '确认放弃草稿并原子还原'}
+          </button>
+        </div>
+      </form>
+    </div>
+  )
+}
+
+export const RevisionActionModal: React.FC<RevisionActionModalProps> = (props) => {
+  if (!props.modal.open) return null
+  return <RevisionActionModalBody key={props.modal.idempotencyId} {...props} />
+}
+
+export interface SupersedeTicketModalProps {
+  modal: SupersedeModalState
+  onClose: () => void
+  onConfirm: (input: { reason: string; includePriorPatch: boolean }) => void
+}
+
+const SupersedeTicketModalBody: React.FC<SupersedeTicketModalProps> = ({
+  modal,
+  onClose,
+  onConfirm,
+}) => {
+  const [reason, setReason] = useState('')
+  const [includePriorPatch, setIncludePriorPatch] = useState(true)
+  const isComposingRef = useRef(false)
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!reason.trim() || modal.submitting) return
+    onConfirm({ reason: reason.trim(), includePriorPatch })
+  }
+
+  return (
+    <div
+      className="backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="supersede-modal-title"
+      data-testid="supersede-modal"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !modal.submitting) onClose()
+      }}
+    >
+      <form className="modal" style={{ maxWidth: 500 }} onSubmit={handleSubmit}>
+        <div className="m-head">
+          <span id="supersede-modal-title">显式替换旧单建新单 · 二次确认</span>
+          <button
+            type="button"
+            className="icon-btn"
+            disabled={modal.submitting}
+            onClick={onClose}
+            aria-label="关闭弹窗"
+          >
+            ✕
+          </button>
+        </div>
+
+        <div className="m-body">
+          <div className="doc-banner warn" data-testid="supersede-pr-notice">
+            <div>
+              <strong>重要安全承诺（BR-005 / SEC-005）：</strong>
+              旧工单 <code className="mono">{modal.ticketId}</code> 将严格按{' '}
+              <code className="mono">stop</code> 语义终止并记录 <code className="mono">supersededBy</code>{' '}
+              替代链；<strong>既有远端 GitHub PR 与远端分支绝不会自动关闭或删除</strong>，保留由你在 GitHub 自行核对关闭。
+            </div>
+          </div>
+
+          <div className="kv">
+            <div className="kv-k">旧工单</div>
+            <div className="mono">
+              <strong>{modal.ticketId}</strong> · {modal.ticketTitle}
+            </div>
+            {modal.deliverableId && (
+              <>
+                <div className="kv-k">交付单元</div>
+                <div className="mono">{modal.deliverableId}</div>
+              </>
+            )}
+            <div className="kv-k">修订切换</div>
+            <div className="mono">
+              {modal.oldRevisionId ?? 'rev-1'} → <strong>{modal.targetRevisionId}</strong>
+            </div>
+          </div>
+
+          {modal.error && (
+            <div className="doc-banner danger" data-testid="supersede-modal-error">
+              {modal.error}
+            </div>
+          )}
+
+          <label className="mvp2-check-row" data-testid="supersede-prior-patch-label">
+            <input
+              type="checkbox"
+              checked={includePriorPatch}
+              disabled={modal.submitting}
+              data-testid="supersede-include-patch-checkbox"
+              onChange={(e) => setIncludePriorPatch(e.target.checked)}
+            />
+            <div>
+              <div style={{ fontWeight: 500, fontSize: 12.5 }}>
+                附带旧单脱敏只读改动参考（<code className="mono">/handoff/prior-attempt/patch.diff</code>）
+              </div>
+              <div style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
+                导出旧工作区脱敏 diff（上限 256 KiB、权限 0600）以只读方式挂入新单供参考，绝不修改旧单分支。
+              </div>
+            </div>
+          </label>
+
+          <div className="form-field">
+            <label htmlFor="supersede-reason-input">替换理由（必填，记录替代审计链）*</label>
+            <textarea
+              id="supersede-reason-input"
+              value={reason}
+              disabled={modal.submitting}
+              placeholder={`例如：采用 ${modal.targetRevisionId} 新接口契约重新实施，旧 PR 保留人工关闭`}
+              data-testid="supersede-reason-input"
+              onChange={(e) => setReason(e.target.value)}
+              onCompositionStart={() => {
+                isComposingRef.current = true
+              }}
+              onCompositionEnd={() => {
+                isComposingRef.current = false
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                  const nativeComposing = Boolean((e.nativeEvent as KeyboardEvent).isComposing)
+                  if (isComposingRef.current || nativeComposing || e.keyCode === 229) return
+                  e.preventDefault()
+                  if (reason.trim()) {
+                    onConfirm({ reason: reason.trim(), includePriorPatch })
+                  }
+                }
+              }}
+              className="modal-textarea"
+            />
+          </div>
+        </div>
+
+        <div className="m-foot">
+          <button
+            type="button"
+            className="flat-btn"
+            disabled={modal.submitting}
+            onClick={onClose}
+            data-testid="supersede-cancel-btn"
+          >
+            取消
+          </button>
+          <button
+            type="submit"
+            className="flat-btn primary"
+            disabled={modal.submitting || !reason.trim()}
+            data-testid="supersede-confirm-btn"
+          >
+            {modal.submitting ? '终止旧单并建新单中…' : `确认终止旧单并按 ${modal.targetRevisionId} 建新单`}
+          </button>
+        </div>
+      </form>
+    </div>
+  )
+}
+
+export const SupersedeTicketModal: React.FC<SupersedeTicketModalProps> = (props) => {
+  if (!props.modal.open) return null
+  return <SupersedeTicketModalBody key={props.modal.idempotencyId} {...props} />
+}
+
+export interface IntegrationBranchModalProps {
+  modal: IntegrationBranchModalState
+  onClose: () => void
+  onConfirm: (input: {
+    action: 'create' | 'attach' | 'disable'
+    branch?: string
+    baseCommit?: string
+  }) => void
+}
+
+const IntegrationBranchModalBody: React.FC<IntegrationBranchModalProps> = ({
+  modal,
+  onClose,
+  onConfirm,
+}) => {
+  const defaultBranch = modal.currentBranch || `initiative/${modal.slug}`
+  const [action, setAction] = useState<'create' | 'attach' | 'disable'>(
+    modal.currentMode !== 'none' ? 'attach' : 'create',
+  )
+  const [branch, setBranch] = useState(defaultBranch)
+  const [baseCommit, setBaseCommit] = useState('')
+  const [confirmedTriple, setConfirmedTriple] = useState(false)
+
+  const trimmedBranch = branch.trim()
+  const missingGrantForCreate = action === 'create' && !modal.remoteWrites
+  const missingAccount = action !== 'disable' && !modal.githubAccount
+  const canConfirm =
+    !modal.submitting &&
+    (action === 'disable'
+      ? true
+      : !missingGrantForCreate &&
+        !missingAccount &&
+        Boolean(trimmedBranch) &&
+        confirmedTriple)
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!canConfirm) return
+    onConfirm({
+      action,
+      ...(action !== 'disable' ? { branch: trimmedBranch } : {}),
+      ...(action === 'create' && baseCommit.trim() ? { baseCommit: baseCommit.trim() } : {}),
+    })
+  }
+
+  return (
+    <div
+      className="backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="ib-modal-title"
+      data-testid="integration-branch-modal"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !modal.submitting) onClose()
+      }}
+    >
+      <form className="modal" style={{ maxWidth: 520 }} onSubmit={handleSubmit}>
+        <div className="m-head">
+          <span id="ib-modal-title">远端集成分支模式 · 二次确认</span>
+          <button
+            type="button"
+            className="icon-btn"
+            disabled={modal.submitting}
+            onClick={onClose}
+            aria-label="关闭弹窗"
+          >
+            ✕
+          </button>
+        </div>
+
+        <div className="m-body">
+          <div style={{ fontSize: 12.5, color: 'var(--text-2)' }}>
+            开启后，子交付单元向集成分支提独立 PR；全部合入且通过门禁后，宿主自动解锁收口发布工单{' '}
+            <code className="mono">D-RELEASE</code> 向默认分支提最终发布 PR。
+          </div>
+
+          <div className="ib-mode-tabs" role="radiogroup" aria-label="集成分支操作模式">
+            <button
+              type="button"
+              className={`file-chip ${action === 'create' ? 'active' : ''}`}
+              disabled={modal.submitting}
+              onClick={() => {
+                setAction('create')
+                setConfirmedTriple(false)
+              }}
+              data-testid="ib-mode-create"
+            >
+              创建远端集成分支
+            </button>
+            <button
+              type="button"
+              className={`file-chip ${action === 'attach' ? 'active' : ''}`}
+              disabled={modal.submitting}
+              onClick={() => {
+                setAction('attach')
+                setConfirmedTriple(false)
+              }}
+              data-testid="ib-mode-attach"
+            >
+              绑定预建远端分支
+            </button>
+            {modal.currentMode !== 'none' && (
+              <button
+                type="button"
+                className={`file-chip ${action === 'disable' ? 'active' : ''}`}
+                disabled={modal.submitting}
+                onClick={() => setAction('disable')}
+                data-testid="ib-mode-disable"
+              >
+                停用集成分支
+              </button>
+            )}
+          </div>
+
+          {missingGrantForCreate && (
+            <div className="doc-banner danger" data-testid="ib-no-grant-warning">
+              <div>
+                <strong>未开启有效远端写入授权（grant）：</strong>
+                当前仓库 <code className="mono">{modal.repository}</code> 的{' '}
+                <code className="mono">remoteWrites = false</code>，已禁用宿主创建远端集成分支（保证零远端写操作）。
+                请先在顶部栏完成 <code className="mono">grant</code> 核验授权，或切换为「绑定预建远端分支」。
+              </div>
+            </div>
+          )}
+
+          {missingAccount && (
+            <div className="doc-banner danger" data-testid="ib-no-account-warning">
+              <div>
+                <strong>未配置专用 GitHub 账号：</strong>
+                当前仓库缺少专用 <code className="mono">gh</code> 账号配置（<code className="mono">GITHUB_NOT_CONFIGURED</code>），无法执行远端集成分支确认。
+              </div>
+            </div>
+          )}
+
+          {modal.error && (
+            <div className="doc-banner danger" data-testid="ib-modal-error">
+              {modal.error}
+            </div>
+          )}
+
+          {action === 'disable' ? (
+            <div className="doc-banner warn">
+              <div>
+                确认停用当前集成分支 <code className="mono">{modal.currentBranch}</code>？
+                停用仅解除宿主配置（<strong>不会删除远端分支</strong>），后续未派发子工单将直接向默认分支提 PR。
+              </div>
+            </div>
+          ) : (
+            <>
+              <div className="form-field">
+                <label htmlFor="ib-branch-input">目标集成分支名称 *</label>
+                <input
+                  id="ib-branch-input"
+                  type="text"
+                  value={branch}
+                  disabled={modal.submitting}
+                  placeholder={`initiative/${modal.slug}`}
+                  data-testid="ib-branch-input"
+                  onChange={(e) => {
+                    setBranch(e.target.value)
+                    setConfirmedTriple(false)
+                  }}
+                />
+              </div>
+
+              {action === 'create' && (
+                <div className="form-field">
+                  <label htmlFor="ib-base-commit-input">基准提交 SHA（可选，40 位十六进制；留空取远端默认分支 HEAD）</label>
+                  <input
+                    id="ib-base-commit-input"
+                    type="text"
+                    value={baseCommit}
+                    disabled={modal.submitting}
+                    placeholder="可选 40-char commit SHA"
+                    data-testid="ib-base-commit-input"
+                    onChange={(e) => setBaseCommit(e.target.value)}
+                  />
+                </div>
+              )}
+
+              <div className="ib-confirm-box" data-testid="ib-confirm-summary">
+                <div className="ib-confirm-title">
+                  {action === 'create'
+                    ? '远端写操作二次确认载荷（BR-008 / SEC-005）'
+                    : '远端分支绑定确认载荷'}
+                </div>
+                <div className="kv">
+                  <div className="kv-k">完整仓库名</div>
+                  <div className="mono" data-testid="ib-confirm-repo">
+                    <strong>{modal.repository}</strong>
+                  </div>
+                  <div className="kv-k">专用账号</div>
+                  <div className="mono" data-testid="ib-confirm-account">
+                    <strong>{modal.githubAccount || '未配置'}</strong>
+                  </div>
+                  <div className="kv-k">目标分支</div>
+                  <div className="mono" data-testid="ib-confirm-branch">
+                    <strong>{trimmedBranch || '（请填写分支名）'}</strong>
+                  </div>
+                  <div className="kv-k">写入授权</div>
+                  <div>
+                    <span className={`count-pill ${modal.remoteWrites ? 'green' : 'red'}`}>
+                      {modal.remoteWrites ? 'grant 已开启' : 'grant 未开启'}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <label className="mvp2-check-row">
+                <input
+                  type="checkbox"
+                  checked={confirmedTriple}
+                  disabled={modal.submitting || missingGrantForCreate || missingAccount || !trimmedBranch}
+                  data-testid="ib-double-confirm-checkbox"
+                  onChange={(e) => setConfirmedTriple(e.target.checked)}
+                />
+                <span style={{ fontSize: 12.5 }}>
+                  我已核对完整仓库名 <code className="mono">{modal.repository}</code>、专用账号{' '}
+                  <code className="mono">{modal.githubAccount || '—'}</code> 与目标分支{' '}
+                  <code className="mono">{trimmedBranch || '—'}</code>，确认
+                  {action === 'create' ? '由宿主创建远端集成分支' : '绑定该预建远端分支'}。
+                </span>
+              </label>
+            </>
+          )}
+        </div>
+
+        <div className="m-foot">
+          <button
+            type="button"
+            className="flat-btn"
+            disabled={modal.submitting}
+            onClick={onClose}
+            data-testid="ib-cancel-btn"
+          >
+            取消
+          </button>
+          <button
+            type="submit"
+            className={`flat-btn ${action === 'disable' ? 'danger' : 'primary'}`}
+            disabled={!canConfirm}
+            data-testid="ib-confirm-btn"
+          >
+            {modal.submitting
+              ? '执行中…'
+              : action === 'create'
+                ? '确认创建远端集成分支'
+                : action === 'attach'
+                  ? '确认绑定预建分支'
+                  : '确认停用集成分支'}
+          </button>
+        </div>
+      </form>
+    </div>
+  )
+}
+
+export const IntegrationBranchModal: React.FC<IntegrationBranchModalProps> = (props) => {
+  if (!props.modal.open) return null
+  return <IntegrationBranchModalBody key={props.modal.idempotencyId} {...props} />
+}
+
+export interface VerifyWaiverModalProps {
+  modal: VerifyWaiverModalState
+  onClose: () => void
+  onConfirm: (reason: string) => void
+}
+
+const VerifyWaiverModalBody: React.FC<VerifyWaiverModalProps> = ({
+  modal,
+  onClose,
+  onConfirm,
+}) => {
+  const [reason, setReason] = useState('')
+  const isComposingRef = useRef(false)
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!reason.trim() || modal.submitting) return
+    onConfirm(reason.trim())
+  }
+
+  return (
+    <div
+      className="backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="verify-waiver-title"
+      data-testid="verify-waiver-modal"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !modal.submitting) onClose()
+      }}
+    >
+      <form className="modal" style={{ maxWidth: 480 }} onSubmit={handleSubmit}>
+        <div className="m-head">
+          <span id="verify-waiver-title">显式豁免两段式独立验证 · 审计签核</span>
+          <button
+            type="button"
+            className="icon-btn"
+            disabled={modal.submitting}
+            onClick={onClose}
+            aria-label="关闭弹窗"
+          >
+            ✕
+          </button>
+        </div>
+
+        <div className="m-body">
+          <div className="doc-banner warn">
+            <div>
+              豁免仅绑定当前提交指纹（<code className="mono">commit / tree / bundleSha256</code>），
+              任何新提交均会自动使豁免失效；豁免记录永久写入 SQLite 审计表，模型绝不可自行豁免。
+            </div>
+          </div>
+
+          <div className="kv">
+            <div className="kv-k">目标工单</div>
+            <div className="mono">
+              <strong>{modal.ticketId}</strong>
+            </div>
+            {modal.commit && (
+              <>
+                <div className="kv-k">Commit</div>
+                <div className="mono">{modal.commit.slice(0, 12)}</div>
+              </>
+            )}
+            {modal.tree && (
+              <>
+                <div className="kv-k">Tree</div>
+                <div className="mono">{modal.tree.slice(0, 12)}</div>
+              </>
+            )}
+            {modal.bundleSha256 && (
+              <>
+                <div className="kv-k">Plan Bundle</div>
+                <div className="mono">{modal.bundleSha256.slice(0, 12)}</div>
+              </>
+            )}
+          </div>
+
+          {modal.error && (
+            <div className="doc-banner danger" data-testid="verify-waiver-error">
+              {modal.error}
+            </div>
+          )}
+
+          <div className="form-field">
+            <label htmlFor="verify-waiver-reason-input">人工豁免理由（必填，记录审计）*</label>
+            <textarea
+              id="verify-waiver-reason-input"
+              value={reason}
+              disabled={modal.submitting}
+              placeholder="例如：本机 Docker 暂不可用，发起人已在本地人工复核 diff 与测试结果，确认放行…"
+              data-testid="verify-waiver-reason-input"
+              onChange={(e) => setReason(e.target.value)}
+              onCompositionStart={() => {
+                isComposingRef.current = true
+              }}
+              onCompositionEnd={() => {
+                isComposingRef.current = false
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                  const nativeComposing = Boolean((e.nativeEvent as KeyboardEvent).isComposing)
+                  if (isComposingRef.current || nativeComposing || e.keyCode === 229) return
+                  e.preventDefault()
+                  if (reason.trim()) onConfirm(reason.trim())
+                }
+              }}
+              className="modal-textarea"
+            />
+          </div>
+        </div>
+
+        <div className="m-foot">
+          <button
+            type="button"
+            className="flat-btn"
+            disabled={modal.submitting}
+            onClick={onClose}
+            data-testid="verify-waiver-cancel-btn"
+          >
+            取消
+          </button>
+          <button
+            type="submit"
+            className="flat-btn primary"
+            disabled={modal.submitting || !reason.trim()}
+            data-testid="verify-waiver-confirm-btn"
+          >
+            {modal.submitting ? '写入豁免记录中…' : '确认显式豁免验证'}
+          </button>
+        </div>
+      </form>
+    </div>
+  )
+}
+
+export const VerifyWaiverModal: React.FC<VerifyWaiverModalProps> = (props) => {
+  if (!props.modal.open) return null
+  return <VerifyWaiverModalBody key={props.modal.idempotencyId} {...props} />
 }
 
 export interface AddProjectModalProps {

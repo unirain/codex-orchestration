@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "id": "20261224T085040Z-4b53da",
+  "ticket": "design-to-impl-pipeline",
+  "type": "task",
+  "at": "2026-12-24T08:50:40Z",
+  "seq": 1798102240302843000,
+  "branch": "work/design-to-impl-mvp2",
+  "data": {
+    "task": "TASK-012",
+    "status": "Done",
+    "commit": "",
+    "note": "Wired MVP-2 tools, revisions, Verifier, Researcher, integration branch, recovery, tests, and froze api-contract-mvp2.md"
+  }
+}

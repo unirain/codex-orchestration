@@ -176,7 +176,7 @@ test('errors inside onActivity callback do not break RPC connection or turn comp
   assert.deepEqual(events.map(e=>e.type),['started','usage','completed'])
 })
 
-test('MVP-1 7-role catalog exposes only wired tools and keeps MVP-2 tools hidden from online models', () => {
+test('MVP-2 7-role catalog exposes all authorized role tools and enforces strict per-role boundaries', () => {
   assert.deepEqual(ROLES, [
     'main',
     'design',
@@ -199,8 +199,8 @@ test('MVP-1 7-role catalog exposes only wired tools and keeps MVP-2 tools hidden
     'initiative_reply',
     'initiative_read_skill',
     'initiative_eval_structure',
+    'initiative_research',
   ])
-  assert.equal(designNames.includes('initiative_research'), false)
 
   const workerNames = roleTools.worker.map((t) => t.name)
   assert.deepEqual(workerNames, [
@@ -210,8 +210,8 @@ test('MVP-1 7-role catalog exposes only wired tools and keeps MVP-2 tools hidden
     'orchestrator_deliver',
     'orchestrator_test',
     'orchestrator_execution_report',
+    'orchestrator_request_verify',
   ])
-  assert.equal(workerNames.includes('orchestrator_request_verify'), false)
 
   const evalNames = roleTools.evaluator.map((t) => t.name)
   assert.deepEqual(evalNames, [
@@ -225,9 +225,35 @@ test('MVP-1 7-role catalog exposes only wired tools and keeps MVP-2 tools hidden
   assert.equal(evalNames.includes('initiative_write_doc'), false)
   assert.equal(evalNames.includes('initiative_reply'), false)
 
-  assert.deepEqual(roleTools.researcher, [])
-  assert.deepEqual(roleTools['verifier-test'], [])
-  assert.deepEqual(roleTools['verifier-check'], [])
+  const researcherNames = roleTools.researcher.map((t) => t.name)
+  assert.deepEqual(researcherNames, [
+    'initiative_list_files',
+    'initiative_read_file',
+    'initiative_search',
+    'initiative_git_info',
+    'researcher_exec_readonly',
+  ])
+  assert.equal(researcherNames.includes('initiative_write_doc'), false)
+  assert.equal(researcherNames.includes('initiative_reply'), false)
+
+  assert.deepEqual(
+    roleTools['verifier-test'].map((t) => t.name),
+    ['verifier_submit_test'],
+  )
+
+  const verifierCheckNames = roleTools['verifier-check'].map((t) => t.name)
+  assert.deepEqual(verifierCheckNames, [
+    'initiative_list_files',
+    'initiative_read_file',
+    'initiative_search',
+    'initiative_git_info',
+    'initiative_read_skill',
+    'verifier_read_handoff',
+    'verifier_read_diff',
+    'verifier_submit_check',
+  ])
+  assert.equal(verifierCheckNames.includes('initiative_write_doc'), false)
+  assert.equal(verifierCheckNames.includes('orchestrator_deliver'), false)
 })
 
 test('all 5 hostOnly roles enforce tested App Server versions, read-only zero built-in tools, and reject externallySandboxed & ticketId', async (t) => {
@@ -305,17 +331,17 @@ test('evaluator supports strict options.tools subsetting, optional initiativeId,
   const writeTool = roleTools.design.find((d) => d.name === 'initiative_write_doc')!
   const subset = roleTools.evaluator.filter((d) => d.name === 'initiative_read_file' || d.name === 'initiative_submit_eval')
 
-  // Reject unauthorized tool at construction for evaluator & empty MVP-2 roles
+  // Reject unauthorized cross-role tools at construction for all roles
   await assert.rejects(
     CodexSession.connect({ ...opts, role: 'evaluator', tools: [...subset, writeTool] }),
     /Tool unavailable to this role/,
   )
   await assert.rejects(
-    CodexSession.connect({ ...opts, role: 'researcher', tools: [roleTools.design[0]] }),
+    CodexSession.connect({ ...opts, role: 'researcher', tools: [writeTool] }),
     /Tool unavailable to this role/,
   )
   await assert.rejects(
-    CodexSession.connect({ ...opts, role: 'verifier-check', tools: [roleTools.evaluator[0]] }),
+    CodexSession.connect({ ...opts, role: 'verifier-check', tools: [writeTool] }),
     /Tool unavailable to this role/,
   )
   await assert.rejects(
@@ -327,7 +353,7 @@ test('evaluator supports strict options.tools subsetting, optional initiativeId,
       ...opts,
       role: 'design',
       initiativeId: 'init-1',
-      tools: [{ name: 'initiative_research', description: 'unwired', inputSchema: { type: 'object' } }],
+      tools: [{ name: 'orchestrator_deliver', description: 'foreign', inputSchema: { type: 'object' } }],
     }),
     /Tool unavailable to this role/,
   )
@@ -336,7 +362,7 @@ test('evaluator supports strict options.tools subsetting, optional initiativeId,
       ...opts,
       role: 'worker',
       ticketId: 't-1',
-      tools: [{ name: 'orchestrator_request_verify', description: 'unwired', inputSchema: { type: 'object' } }],
+      tools: [{ name: 'verifier_submit_check', description: 'foreign', inputSchema: { type: 'object' } }],
     }),
     /Tool unavailable to this role/,
   )
@@ -402,6 +428,9 @@ test('verifier-test requires ticketId, rejects initiativeId, and supports extern
   const thread = (await session.readThread()) as { specs: any; turnPolicy: any }
   assert.equal(thread.specs.sandbox, 'workspace-write')
   assert.deepEqual(thread.specs.config, {})
-  assert.deepEqual(thread.specs.dynamicTools, [])
+  assert.deepEqual(
+    thread.specs.dynamicTools.map((d: any) => d.name),
+    ['verifier_submit_test'],
+  )
   assert.deepEqual(thread.turnPolicy, { type: 'externalSandbox', networkAccess: 'enabled' })
 })

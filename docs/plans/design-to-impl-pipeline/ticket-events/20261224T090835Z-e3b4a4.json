@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "id": "20261224T090835Z-e3b4a4",
+  "ticket": "design-to-impl-pipeline",
+  "type": "task",
+  "at": "2026-12-24T09:08:35Z",
+  "seq": 1798103315206382000,
+  "branch": "work/design-to-impl-mvp2-gateway",
+  "data": {
+    "task": "TASK-013",
+    "status": "Done",
+    "commit": "",
+    "note": "Implemented MVP-2 Web Gateway routes, capabilities.mvp2 detection, error mappings, timeouts, SSE gauges/deltas, and tests/web-gateway-mvp2.test.ts (252 pass, 0 fail)."
+  }
+}

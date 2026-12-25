@@ -33,6 +33,8 @@ export interface RepoCapabilities {
   initiatives: boolean
   /** True when the connected single-repo host supports MVP-1 SDLC & Deliverable/GATE commands. */
   mvp1: boolean
+  /** True when the connected single-repo host supports MVP-2 Revisions, Two-Stage Verifier, Researcher, and Integration Branch commands. */
+  mvp2: boolean
 }
 
 export interface RepoSummary {
@@ -51,6 +53,8 @@ export interface RepoSummary {
   behindBaseCount: number
   attentionCount: number
   faultCount: number
+  researcherActive: number
+  verifierActive: number
   staleCode?: boolean
   lastError?: string
   legacyReason?: string
@@ -95,12 +99,16 @@ export interface CommandOptions {
   notifyAfter?: boolean
   autoStart?: boolean
   timeoutMs?: number
+  mutating?: boolean
 }
 
 export const DEFAULT_LONG_ACTION_TIMEOUT_MS = LONG_INVOKE_TIMEOUT_MS
+export const DEFAULT_INTEGRATION_BRANCH_TIMEOUT_MS = 60_000
+export const DEFAULT_VERIFY_WAIT_TIMEOUT_MS = 1_500_000
 
 const DEFAULT_ACTION_TIMEOUTS: Record<string, number> = {
   'initiative-eval': DEFAULT_LONG_ACTION_TIMEOUT_MS,
+  'initiative-integration-branch': DEFAULT_INTEGRATION_BRANCH_TIMEOUT_MS,
 }
 
 const FULL_CAPABILITIES: RepoCapabilities = {
@@ -112,6 +120,19 @@ const FULL_CAPABILITIES: RepoCapabilities = {
   grantCheck: true,
   initiatives: true,
   mvp1: true,
+  mvp2: true,
+}
+
+const MVP1_CAPABILITIES: RepoCapabilities = {
+  workbenchView: true,
+  activity: true,
+  changes: true,
+  review: true,
+  retry: true,
+  grantCheck: true,
+  initiatives: true,
+  mvp1: true,
+  mvp2: false,
 }
 
 const PHASE_B_CAPABILITIES: RepoCapabilities = {
@@ -123,6 +144,7 @@ const PHASE_B_CAPABILITIES: RepoCapabilities = {
   grantCheck: true,
   initiatives: true,
   mvp1: false,
+  mvp2: false,
 }
 
 const PHASE_A_CAPABILITIES: RepoCapabilities = {
@@ -134,6 +156,7 @@ const PHASE_A_CAPABILITIES: RepoCapabilities = {
   grantCheck: true,
   initiatives: false,
   mvp1: false,
+  mvp2: false,
 }
 
 const LEGACY_CAPABILITIES: RepoCapabilities = {
@@ -145,9 +168,12 @@ const LEGACY_CAPABILITIES: RepoCapabilities = {
   grantCheck: false,
   initiatives: false,
   mvp1: false,
+  mvp2: false,
 }
 
 const MVP1_LEGACY_ERROR = 'Connected host does not support MVP-1 SDLC orchestration commands'
+const MVP2_LEGACY_ERROR =
+  'Connected host does not support MVP-2 revision/verification/integration-branch commands'
 
 const WORKBENCH_ONLY_ACTIONS = new Set([
   'workbench-view',
@@ -173,6 +199,14 @@ const MVP1_ACTIONS = new Set([
   'initiative-eval',
   'initiative-gate-approve',
   'initiative-deliverable-recover',
+])
+
+const MVP2_ACTIONS = new Set([
+  'initiative-revision-create',
+  'initiative-revision-cancel',
+  'initiative-ticket-supersede',
+  'initiative-integration-branch',
+  'ticket-verify',
 ])
 
 const MVP1_ONLY_ROLES = new Set([
@@ -201,6 +235,8 @@ interface RepoEntry {
   behindBaseCount: number
   attentionCount: number
   faultCount: number
+  researcherActive: number
+  verifierActive: number
   staleCode: boolean
   lastError?: string
   legacyReason?: string
@@ -216,6 +252,12 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 function hasMvp1WorkbenchFields(view: Record<string, unknown>): boolean {
   return isPlainObject(view.usageByRole) && isPlainObject(view.sdlcSource)
+}
+
+function hasMvp2WorkbenchFields(view: Record<string, unknown>): boolean {
+  if (!isPlainObject(view.latencyByRole)) return false
+  if (!isPlainObject(view.slots)) return false
+  return isPlainObject(view.slots.researcher) && isPlainObject(view.slots.verifier)
 }
 
 function toNonNegativeInt(value: unknown): number | null {
@@ -277,9 +319,20 @@ const HOST_ERROR_STATUS: Record<string, number> = {
   REPO_MISMATCH: 400,
   TICKET_ENDED: 400,
   NOT_RETRYABLE: 400,
+  INVALID_ARGUMENT: 400,
+  INVALID_BRANCH_NAME: 400,
+  INVALID_BASE_COMMIT: 400,
+  INVALID_BASE_REF: 400,
+  ILLEGAL_DRAFT_STAGE_TRANSITION: 400,
+  UNSAFE_PATH: 400,
   // 403
   WAIVER_FORGED_OR_UNKNOWN: 403,
   WAIVER_HASH_MISMATCH: 403,
+  GRANT_REQUIRED: 403,
+  CONFIRMATION_REQUIRED: 403,
+  SYMLINK_ESCAPE: 403,
+  VERIFIER_SECURITY_VIOLATION: 403,
+  COLD_CONTEXT_REUSE_VIOLATION: 403,
   // 404
   INITIATIVE_NOT_FOUND: 404,
   DOC_NOT_FOUND: 404,
@@ -287,6 +340,8 @@ const HOST_ERROR_STATUS: Record<string, number> = {
   DELIVERABLE_NOT_FOUND: 404,
   TICKET_NOT_FOUND: 404,
   TRACE_NOT_FOUND: 404,
+  REVISION_NOT_FOUND: 404,
+  BRANCH_NOT_FOUND: 404,
   // 409
   DOC_HASH_MISMATCH: 409,
   APPROVAL_REQUIRED: 409,
@@ -303,12 +358,23 @@ const HOST_ERROR_STATUS: Record<string, number> = {
   RECOVERY_IN_PROGRESS: 409,
   IDEMPOTENCY_CONFLICT: 409,
   INITIATIVE_ARCHIVED: 409,
+  DRAFT_REVISION_ALREADY_EXISTS: 409,
+  NO_ACTIVE_DRAFT_REVISION: 409,
+  REVISION_PRECONDITION_FAILED: 409,
+  TICKET_ALREADY_MERGED: 409,
+  BRANCH_ALREADY_EXISTS: 409,
+  VERIFICATION_REQUIRED: 409,
+  COMMIT_MISMATCH: 409,
+  SNAPSHOT_UNAVAILABLE: 409,
+  SNAPSHOT_CORRUPTED: 409,
   // 422
   LEGACY_HOST: 422,
+  GITHUB_NOT_CONFIGURED: 422,
   // 503
   PYTHON_UNAVAILABLE: 503,
   SKILLS_SOURCE_UNAVAILABLE: 503,
   HOST_UNAVAILABLE: 503,
+  DOCKER_UNAVAILABLE: 503,
   // 504
   HOST_TIMEOUT: 504,
 }
@@ -451,6 +517,8 @@ export class RepoPool {
       behindBaseCount: entry.behindBaseCount,
       attentionCount: entry.attentionCount,
       faultCount: entry.faultCount,
+      researcherActive: entry.researcherActive,
+      verifierActive: entry.verifierActive,
       ...(entry.staleCode ? { staleCode: true } : {}),
       ...(entry.lastError ? { lastError: entry.lastError } : {}),
       ...(entry.legacyReason ? { legacyReason: entry.legacyReason } : {}),
@@ -689,6 +757,8 @@ export class RepoPool {
       behindBaseCount: 0,
       attentionCount: 0,
       faultCount: 0,
+      researcherActive: 0,
+      verifierActive: 0,
       staleCode: false,
       lastPolledAt: 0,
     }
@@ -703,11 +773,27 @@ export class RepoPool {
 
   private isViewBusy(view: Record<string, unknown>): boolean {
     const tickets = Array.isArray(view.tickets) ? (view.tickets as Array<Record<string, unknown>>) : []
-    if (tickets.some((t) => t.status === 'running' || t.status === 'queued')) return true
+    if (
+      tickets.some(
+        (t) =>
+          t.status === 'running' ||
+          t.status === 'queued' ||
+          (isPlainObject(t.verification) &&
+            (t.verification.activeJobStatus === 'running' || t.verification.activeJobStatus === 'queued')),
+      )
+    ) {
+      return true
+    }
     const inits = Array.isArray(view.activeInitiatives)
       ? (view.activeInitiatives as Array<Record<string, unknown>>)
       : []
     if (inits.some((i) => i.running === true)) return true
+    const slots = isPlainObject(view.slots) ? view.slots : undefined
+    const researcherActive =
+      slots && isPlainObject(slots.researcher) ? (toNonNegativeInt(slots.researcher.active) ?? 0) : 0
+    const verifierActive =
+      slots && isPlainObject(slots.verifier) ? (toNonNegativeInt(slots.verifier.active) ?? 0) : 0
+    if (researcherActive > 0 || verifierActive > 0) return true
     return false
   }
 
@@ -746,9 +832,12 @@ export class RepoPool {
         }
       }
       const supportsMvp1 = supportsInitiatives && hasMvp1WorkbenchFields(view)
+      const supportsMvp2 = supportsMvp1 && hasMvp2WorkbenchFields(view)
       entry.capabilities = supportsInitiatives
         ? supportsMvp1
-          ? { ...FULL_CAPABILITIES }
+          ? supportsMvp2
+            ? { ...FULL_CAPABILITIES }
+            : { ...MVP1_CAPABILITIES }
           : { ...PHASE_B_CAPABILITIES }
         : { ...PHASE_A_CAPABILITIES }
       entry.lastError = undefined
@@ -796,6 +885,8 @@ export class RepoPool {
     const prevBehindBaseCount = entry.behindBaseCount
     const prevAttentionCount = entry.attentionCount
     const prevFaultCount = entry.faultCount
+    const prevResearcherActive = entry.researcherActive
+    const prevVerifierActive = entry.verifierActive
     const prevStaleCode = entry.staleCode
 
     entry.instanceId = nextInstance
@@ -820,6 +911,13 @@ export class RepoPool {
         : activeInits.reduce((acc, i) => acc + (toNonNegativeInt(i.behindBaseCount) ?? 0), 0)
     entry.attentionCount = tickets.filter((t) => Boolean(t.question)).length
     entry.faultCount = Array.isArray(view.faults) ? view.faults.length : 0
+    const slots = isPlainObject(view.slots) ? view.slots : undefined
+    const researcherSlot = slots && isPlainObject(slots.researcher) ? slots.researcher : undefined
+    const verifierSlot = slots && isPlainObject(slots.verifier) ? slots.verifier : undefined
+    entry.researcherActive =
+      toNonNegativeInt(researcherSlot?.active) ?? toNonNegativeInt(view.researcherActive) ?? 0
+    entry.verifierActive =
+      toNonNegativeInt(verifierSlot?.active) ?? toNonNegativeInt(view.verifierActive) ?? 0
     const currentStamp = expectedStamp ?? this.getCurrentCodeStamp(false)
     const remoteStamp = typeof view.codeStamp === 'string' && view.codeStamp ? view.codeStamp : null
     entry.staleCode = !entry.legacy && remoteStamp !== currentStamp
@@ -832,7 +930,9 @@ export class RepoPool {
       entry.pendingGateCount !== prevPendingGateCount ||
       entry.behindBaseCount !== prevBehindBaseCount ||
       entry.attentionCount !== prevAttentionCount ||
-      entry.faultCount !== prevFaultCount
+      entry.faultCount !== prevFaultCount ||
+      entry.researcherActive !== prevResearcherActive ||
+      entry.verifierActive !== prevVerifierActive
     if (emitOnChange && summaryChanged && entry.state === 'connected') {
       this.emitRepoState(entry)
     }
@@ -848,6 +948,8 @@ export class RepoPool {
     entry.behindBaseCount = 0
     entry.attentionCount = tickets.filter((t) => Boolean(t.question)).length
     entry.faultCount = Array.isArray(view.faults) ? view.faults.length : 0
+    entry.researcherActive = 0
+    entry.verifierActive = 0
   }
 
   private async fetchLegacyView(entry: RepoEntry, endpoint: Endpoint): Promise<Record<string, unknown>> {
@@ -973,6 +1075,8 @@ export class RepoPool {
     entry.behindBaseCount = 0
     entry.attentionCount = 0
     entry.faultCount = 0
+    entry.researcherActive = 0
+    entry.verifierActive = 0
     entry.lastError = undefined
     entry.legacyReason = undefined
     for (const client of this.clients.values()) {
@@ -1019,7 +1123,15 @@ export class RepoPool {
     )
   }
 
-  private assertActionSupported(entry: RepoEntry, action: string, body: Record<string, unknown>) {
+  private assertActionSupported(
+    entry: RepoEntry,
+    action: string,
+    body: Record<string, unknown>,
+    options?: CommandOptions,
+  ) {
+    if (!entry.capabilities.mvp2 && MVP2_ACTIONS.has(action)) {
+      throw new GatewayError(422, 'LEGACY_HOST', MVP2_LEGACY_ERROR)
+    }
     if (!entry.capabilities.mvp1 && MVP1_ACTIONS.has(action)) {
       throw new GatewayError(422, 'LEGACY_HOST', MVP1_LEGACY_ERROR)
     }
@@ -1038,10 +1150,23 @@ export class RepoPool {
       (action === 'initiative-waive' ||
         action === 'initiative-gate-approve' ||
         action === 'initiative-deliverable-recover' ||
-        (action === 'initiative-eval' && body.mode !== 'read')) &&
+        (action === 'initiative-eval' && body.mode !== 'read') ||
+        action === 'initiative-revision-create' ||
+        action === 'initiative-revision-cancel' ||
+        action === 'initiative-ticket-supersede' ||
+        action === 'initiative-integration-branch' ||
+        (action === 'ticket-verify' && (options?.mutating || body.action !== 'status'))) &&
       (typeof body.id !== 'string' || !body.id.trim())
     ) {
       throw new GatewayError(400, 'BAD_REQUEST', 'Stable client idempotency key "id" is required')
+    }
+    if (
+      action === 'ticket-verify' &&
+      options?.mutating &&
+      body.action !== 'run' &&
+      body.action !== 'waive'
+    ) {
+      throw new GatewayError(400, 'INVALID_ARGUMENT', 'INVALID_ARGUMENT: ticket-verify POST action must be run or waive')
     }
   }
 
@@ -1055,8 +1180,16 @@ export class RepoPool {
     }
   }
 
-  private resolveCommandTimeout(action: string, options?: CommandOptions): number | undefined {
-    const candidate = options?.timeoutMs ?? this.options.commandTimeouts?.[action] ?? DEFAULT_ACTION_TIMEOUTS[action]
+  private resolveCommandTimeout(
+    action: string,
+    body: Record<string, unknown>,
+    options?: CommandOptions,
+  ): number | undefined {
+    const defaultTimeout =
+      action === 'ticket-verify' && body.action === 'run' && body.wait === true
+        ? DEFAULT_VERIFY_WAIT_TIMEOUT_MS
+        : DEFAULT_ACTION_TIMEOUTS[action]
+    const candidate = options?.timeoutMs ?? this.options.commandTimeouts?.[action] ?? defaultTimeout
     return typeof candidate === 'number' && Number.isFinite(candidate) && candidate > 0 ? candidate : undefined
   }
 
@@ -1088,8 +1221,8 @@ export class RepoPool {
     }
 
     const endpoint = await this.ensureEndpoint(entry, options.autoStart)
-    this.assertActionSupported(entry, action, body)
-    const timeoutMs = this.resolveCommandTimeout(action, options)
+    this.assertActionSupported(entry, action, body, options)
+    const timeoutMs = this.resolveCommandTimeout(action, body, options)
     try {
       const result = (await invoke(
         endpoint,
@@ -1118,8 +1251,13 @@ export class RepoPool {
   ): Promise<Record<string, unknown>> {
     const extraSecrets = entry.endpoint?.key ? [entry.endpoint.key] : []
     if (err instanceof HostRejection) {
+      if (isUnknownHostCommand(err.message) && MVP2_ACTIONS.has(action)) {
+        entry.capabilities = { ...entry.capabilities, mvp2: false }
+        this.emitRepoState(entry)
+        throw new GatewayError(422, 'LEGACY_HOST', MVP2_LEGACY_ERROR)
+      }
       if (isUnknownHostCommand(err.message) && MVP1_ACTIONS.has(action)) {
-        entry.capabilities = { ...entry.capabilities, mvp1: false }
+        entry.capabilities = { ...entry.capabilities, mvp1: false, mvp2: false }
         this.emitRepoState(entry)
         throw new GatewayError(422, 'LEGACY_HOST', MVP1_LEGACY_ERROR)
       }
@@ -1129,12 +1267,12 @@ export class RepoPool {
         typeof retryArgs?.body.role === 'string' &&
         MVP1_ONLY_ROLES.has(retryArgs.body.role)
       ) {
-        entry.capabilities = { ...entry.capabilities, mvp1: false }
+        entry.capabilities = { ...entry.capabilities, mvp1: false, mvp2: false }
         this.emitRepoState(entry)
         throw new GatewayError(422, 'LEGACY_HOST', MVP1_LEGACY_ERROR)
       }
       if (isUnknownHostCommand(err.message) && INITIATIVE_ACTIONS.has(action)) {
-        entry.capabilities = { ...entry.capabilities, initiatives: false, mvp1: false }
+        entry.capabilities = { ...entry.capabilities, initiatives: false, mvp1: false, mvp2: false }
         this.emitRepoState(entry)
         throw new GatewayError(422, 'LEGACY_HOST', 'Connected host does not support Phase B initiative commands')
       }
@@ -1174,8 +1312,8 @@ export class RepoPool {
       await this.attachEndpoint(entry, recovered)
       this.emitRepoState(entry)
       if (retryArgs) {
-        this.assertActionSupported(entry, action, retryArgs.body)
-        const timeoutMs = this.resolveCommandTimeout(action, retryArgs.options)
+        this.assertActionSupported(entry, action, retryArgs.body, retryArgs.options)
+        const timeoutMs = this.resolveCommandTimeout(action, retryArgs.body, retryArgs.options)
         const result = (await invoke(
           recovered,
           action,

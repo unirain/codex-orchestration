@@ -119,7 +119,7 @@ async function waitUntil(fn: () => boolean | Promise<boolean>, timeoutMs = 8000)
   throw new Error('Timed out waiting for condition')
 }
 
-test('CodexSession enforces 0.171.0, read-only, zero built-in tools, 8 design dynamicTools, and onActivity for design role', async (t) => {
+test('CodexSession enforces 0.171.0, read-only, zero built-in tools, 9 design dynamicTools, and onActivity for design role', async (t) => {
   const fixture = `
     const rl=require('node:readline').createInterface({input:process.stdin})
     const out=m=>process.stdout.write(JSON.stringify(m)+'\\n')
@@ -196,9 +196,10 @@ test('CodexSession enforces 0.171.0, read-only, zero built-in tools, 8 design dy
       'initiative_reply',
       'initiative_read_skill',
       'initiative_eval_structure',
+      'initiative_research',
     ],
   )
-  assert.equal(thread.specs.dynamicTools.some((d: any) => d.name === 'initiative_research'), false)
+  assert.equal(thread.specs.dynamicTools.some((d: any) => d.name === 'initiative_research'), true)
   const writeTool = thread.specs.dynamicTools.find((d: any) => d.name === 'initiative_write_doc')
   assert.equal('slug' in writeTool.inputSchema.properties, false)
 

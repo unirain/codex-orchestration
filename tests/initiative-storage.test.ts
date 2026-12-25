@@ -5,8 +5,10 @@ import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { openDomain, terminalTrigger } from '../src/domain.ts'
+import { ensureRevisionsSchema } from '../src/host/revisions.ts'
 import { Host } from '../src/host/runtime.ts'
 import { formatVersion, prepareStore } from '../src/host/storage.ts'
+import { ensureVerificationsSchema } from '../src/host/verifier.ts'
 import {
   assertDeliverableStatusTransition,
   canTransitionDeliverableStatus,
@@ -17,49 +19,48 @@ import {
   validateSlug,
 } from '../src/host/initiatives.ts'
 
-test('v4 Host database upgrades to v5 with 0600 backup, zero domain_* schema/row loss, idempotent v5 tables, and rejects v6', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'orch-init-upgrade-v5-'))
+test('v5 Host database upgrades to v6 with 0600 backup, zero domain_* schema/row loss, idempotent v6 tables, and rejects v7', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'orch-init-upgrade-v6-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const dbPath = join(dir, 'store.sqlite')
 
-  // Seed a realistic v4 database with domain_*, host_*, and MVP-0 host_initiative_* rows
+  // Seed a realistic v5 database with domain_*, host_*, and all MVP-0/MVP-1 host_initiative_* rows
   const d = openDomain(dbPath, { actorId: 'me', repository: 'org/demo' })
   d.db.exec(`
     CREATE TABLE IF NOT EXISTS host_settings(id TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS host_sessions(owner TEXT PRIMARY KEY, thread TEXT NOT NULL UNIQUE, model TEXT, source TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS host_turns(id TEXT PRIMARY KEY, owner TEXT NOT NULL, assignment TEXT NOT NULL, ids TEXT NOT NULL, text TEXT NOT NULL, turn TEXT, state TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 0, due INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS host_messages(id TEXT PRIMARY KEY, text TEXT NOT NULL, ticket TEXT, kind TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS host_initiatives(
-      id TEXT PRIMARY KEY, title TEXT NOT NULL, slug TEXT UNIQUE NOT NULL, stage TEXT NOT NULL,
-      threadId TEXT, model TEXT, requestedModel TEXT, createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL, archivedAt INTEGER
-    );
-    CREATE TABLE IF NOT EXISTS host_initiative_approvals(
-      id TEXT PRIMARY KEY, initiativeId TEXT NOT NULL, docPath TEXT NOT NULL, sha256 TEXT NOT NULL, approver TEXT NOT NULL, approvedAt INTEGER NOT NULL
-    );
   `)
-  d.engine.receive(terminalTrigger('trig-v4', 'Legacy v4 task', 'me'))
+  const v5Store = new InitiativeStore(d.db)
+  d.engine.receive(terminalTrigger('trig-v5', 'Legacy v5 task', 'me'))
   d.engine.evaluateDue()
-  const accepted = d.engine.decide('trig-v4', {
+  const accepted = d.engine.decide('trig-v5', {
     kind: 'accept',
     title: 'Legacy Ticket',
-    scope: 'Keep working across v5 upgrade',
+    scope: 'Keep working across v6 upgrade',
     reason: 'explicit',
-    evalId: d.engine.candidate('trig-v4')!.evalId,
+    evalId: d.engine.candidate('trig-v5')!.evalId,
   })
   assert.ok(accepted.ticketId)
   d.db.prepare("INSERT INTO host_settings VALUES('allow-write','yes')").run()
-  d.db.prepare("INSERT INTO host_sessions VALUES('main','th-v4','gpt-5.4','default')").run()
-  d.db
-    .prepare(
-      "INSERT INTO host_initiatives(id,title,slug,stage,threadId,model,requestedModel,createdAt,updatedAt,archivedAt) VALUES('init-v4','V4 Init','v4-init','plan','th-d4','gpt-5.4',NULL,100,200,NULL)",
-    )
-    .run()
-  d.db
-    .prepare(
-      "INSERT INTO host_initiative_approvals(id,initiativeId,docPath,sha256,approver,approvedAt) VALUES('app-v4','init-v4','intent.md',?,'me',150)",
-    )
-    .run('a'.repeat(64))
-  d.db.exec('PRAGMA user_version = 4')
+  d.db.prepare("INSERT INTO host_sessions VALUES('main','th-v5','gpt-5.4','default')").run()
+  const seededInit = v5Store.create({ id: 'init-v5', title: 'V5 Init', slug: 'v5-init', stage: 'plan' })
+  v5Store.recordApproval({
+    id: 'app-v5',
+    initiativeId: seededInit.id,
+    docPath: 'intent.md',
+    sha256: 'a'.repeat(64),
+    approver: 'me',
+  })
+  v5Store.createDeliverable({
+    initiativeId: seededInit.id,
+    deliverableId: 'D-001',
+    planBundleSha256: 'b'.repeat(64),
+    summary: 'Seeded deliverable',
+    tasks: ['TASK-001'],
+  })
+  d.db.exec('PRAGMA user_version = 5')
 
   const domainTablesBefore = d.db
     .prepare("SELECT name, sql FROM sqlite_master WHERE type='table' AND name LIKE 'domain_%' ORDER BY name")
@@ -70,19 +71,19 @@ test('v4 Host database upgrades to v5 with 0600 backup, zero domain_* schema/row
   const historyBefore = d.db.prepare('SELECT * FROM domain_history ORDER BY seq').all()
   d.close()
 
-  // Run prepareStore -> creates 0600 .v4-*.backup before Host opens
+  // Run prepareStore -> creates 0600 .v5-*.backup before Host opens
   const backup = prepareStore(dbPath)
-  assert.ok(backup, 'Expected pre-upgrade v4 backup')
-  assert.match(backup, /\.v4-.*\.backup$/)
+  assert.ok(backup, 'Expected pre-upgrade v5 backup')
+  assert.match(backup, /\.v5-.*\.backup$/)
   assert.equal(statSync(backup).mode & 0o777, 0o600)
 
   const backupDb = new DatabaseSync(backup, { readOnly: true })
-  assert.equal(backupDb.prepare('PRAGMA user_version').get()!.user_version, 4)
+  assert.equal(backupDb.prepare('PRAGMA user_version').get()!.user_version, 5)
   assert.deepEqual(backupDb.prepare('SELECT * FROM domain_ticket ORDER BY id').all(), ticketsBefore)
-  assert.equal(backupDb.prepare("SELECT slug FROM host_initiatives WHERE id='init-v4'").get()!.slug, 'v4-init')
+  assert.equal(backupDb.prepare("SELECT slug FROM host_initiatives WHERE id='init-v5'").get()!.slug, 'v5-init')
   backupDb.close()
 
-  // Open Host (sets PRAGMA user_version = 5) and initialize InitiativeStore
+  // Open Host (sets PRAGMA user_version = 6) and initialize v5 + v6 host schemas idempotently
   const host = new Host(
     {
       repoDir: dir,
@@ -96,29 +97,31 @@ test('v4 Host database upgrades to v5 with 0600 backup, zero domain_* schema/row
     dir,
   )
   const store = new InitiativeStore(host.domain.db)
-  // Re-instantiating InitiativeStore must be 100% idempotent
   const storeAgain = new InitiativeStore(host.domain.db)
-  assert.equal(formatVersion, 5)
-  assert.equal(host.domain.db.prepare('PRAGMA user_version').get()!.user_version, 5)
+  ensureRevisionsSchema(host.domain.db)
+  ensureRevisionsSchema(host.domain.db)
+  ensureVerificationsSchema(host.domain.db)
+  ensureVerificationsSchema(host.domain.db)
+  assert.equal(formatVersion, 6)
+  assert.equal(host.domain.db.prepare('PRAGMA user_version').get()!.user_version, 6)
 
-  // Verify all 5 v5 tables exist and v6 tables do not exist yet
+  // Verify all 5 v5 tables AND both v6 tables exist
   const tables = (
     host.domain.db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>
   ).map((r) => r.name)
-  for (const expectedV5Table of [
+  for (const expectedTable of [
     'host_initiative_waivers',
     'host_initiative_evals',
     'host_initiative_deliverables',
     'host_initiative_gates',
     'host_initiative_reports',
+    'host_initiative_revisions',
+    'host_ticket_verifications',
   ]) {
-    assert.ok(tables.includes(expectedV5Table), `Expected v5 table ${expectedV5Table}`)
-  }
-  for (const futureV6Table of ['host_initiative_revisions', 'host_ticket_verifications']) {
-    assert.ok(!tables.includes(futureV6Table), `v5 must not create v6 table ${futureV6Table}`)
+    assert.ok(tables.includes(expectedTable), `Expected v6 table ${expectedTable}`)
   }
 
-  // Verify domain_* tables and rows + pre-existing v4 host rows are 100% lossless and unaltered
+  // Verify domain_* tables and rows + pre-existing v5 host rows are 100% lossless and unaltered
   const domainTablesAfter = host.domain.db
     .prepare("SELECT name, sql FROM sqlite_master WHERE type='table' AND name LIKE 'domain_%' ORDER BY name")
     .all()
@@ -128,16 +131,17 @@ test('v4 Host database upgrades to v5 with 0600 backup, zero domain_* schema/row
   assert.deepEqual(host.domain.db.prepare('SELECT * FROM domain_decision ORDER BY id').all(), decisionsBefore)
   assert.deepEqual(host.domain.db.prepare('SELECT * FROM domain_history ORDER BY seq').all(), historyBefore)
   assert.equal(host.domain.db.prepare("SELECT value FROM host_settings WHERE id='allow-write'").get()!.value, 'yes')
-  assert.equal(store.get('init-v4')?.slug, 'v4-init')
-  assert.equal(storeAgain.latestApproval('init-v4', 'intent.md')?.id, 'app-v4')
+  assert.equal(store.get('init-v5')?.slug, 'v5-init')
+  assert.equal(storeAgain.latestApproval('init-v5', 'intent.md')?.id, 'app-v5')
+  assert.equal(storeAgain.getDeliverableByKey('init-v5', 'D-001')?.summary, 'Seeded deliverable')
   await host.close()
 
-  // Opening v5 again does not create another backup
+  // Opening v6 again does not create another backup
   assert.equal(prepareStore(dbPath), undefined)
 
-  // Opening formatVersion=6 database is explicitly rejected (no downgrade)
+  // Opening formatVersion=7 database is explicitly rejected (no downgrade)
   const future = new DatabaseSync(dbPath)
-  future.exec('PRAGMA user_version = 6')
+  future.exec('PRAGMA user_version = 7')
   future.close()
   assert.throws(() => prepareStore(dbPath), /newer/)
 })

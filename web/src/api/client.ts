@@ -17,12 +17,20 @@ import type {
   InitiativeEvalResponse,
   InitiativeGateApprovePayload,
   InitiativeGateApproveResponse,
+  InitiativeIntegrationBranchPayload,
+  InitiativeIntegrationBranchResponse,
   InitiativeMessageResponse,
   InitiativePlanPreviewResponse,
+  InitiativeRevisionCancelPayload,
+  InitiativeRevisionCancelResponse,
+  InitiativeRevisionCreatePayload,
+  InitiativeRevisionCreateResponse,
   InitiativeSpawnDeliverableInput,
   InitiativeSpawnResponse,
   InitiativeSpawnTaskInput,
   InitiativesListResponse,
+  InitiativeTicketSupersedePayload,
+  InitiativeTicketSupersedeResponse,
   InitiativeWaivePayload,
   InitiativeWaiveResponse,
   PickDirectoryResult,
@@ -37,6 +45,11 @@ import type {
   ReviewStrategy,
   Role,
   TicketChangesResponse,
+  TicketVerifyRunPayload,
+  TicketVerifyRunResponse,
+  TicketVerifyStatusResponse,
+  TicketVerifyWaivePayload,
+  TicketVerifyWaiveResponse,
   TraceResponse,
   WorkbenchView,
 } from '../types.ts'
@@ -569,6 +582,84 @@ export class WorkbenchApiClient {
     return this.post<InitiativeArchiveResponse>(
       `/api/v1/repos/${encodeURIComponent(repoKey)}/initiatives/${encodeURIComponent(initiativeId)}/archive`,
       { repository },
+    )
+  }
+
+  // ================= MVP-2 FROZEN CONTRACT METHODS =================
+
+  async createInitiativeRevision(
+    repoKey: string,
+    initiativeId: string,
+    payload: InitiativeRevisionCreatePayload,
+  ): Promise<InitiativeRevisionCreateResponse> {
+    return this.post<InitiativeRevisionCreateResponse>(
+      `/api/v1/repos/${encodeURIComponent(repoKey)}/initiatives/${encodeURIComponent(initiativeId)}/revisions`,
+      payload as unknown as Record<string, unknown>,
+    )
+  }
+
+  async cancelInitiativeRevision(
+    repoKey: string,
+    initiativeId: string,
+    payload: InitiativeRevisionCancelPayload,
+  ): Promise<InitiativeRevisionCancelResponse> {
+    return this.post<InitiativeRevisionCancelResponse>(
+      `/api/v1/repos/${encodeURIComponent(repoKey)}/initiatives/${encodeURIComponent(initiativeId)}/revisions/cancel`,
+      payload as unknown as Record<string, unknown>,
+    )
+  }
+
+  async supersedeInitiativeTicket(
+    repoKey: string,
+    initiativeId: string,
+    ticketId: string,
+    payload: InitiativeTicketSupersedePayload,
+  ): Promise<InitiativeTicketSupersedeResponse> {
+    return this.post<InitiativeTicketSupersedeResponse>(
+      `/api/v1/repos/${encodeURIComponent(repoKey)}/initiatives/${encodeURIComponent(initiativeId)}/tickets/${encodeURIComponent(ticketId)}/supersede`,
+      payload as unknown as Record<string, unknown>,
+    )
+  }
+
+  async configureIntegrationBranch(
+    repoKey: string,
+    initiativeId: string,
+    payload: InitiativeIntegrationBranchPayload,
+  ): Promise<InitiativeIntegrationBranchResponse> {
+    return this.post<InitiativeIntegrationBranchResponse>(
+      `/api/v1/repos/${encodeURIComponent(repoKey)}/initiatives/${encodeURIComponent(initiativeId)}/integration-branch`,
+      payload as unknown as Record<string, unknown>,
+    )
+  }
+
+  async getTicketVerifyStatus(
+    repoKey: string,
+    ticketId: string,
+  ): Promise<TicketVerifyStatusResponse> {
+    return this.get<TicketVerifyStatusResponse>(
+      `/api/v1/repos/${encodeURIComponent(repoKey)}/tickets/${encodeURIComponent(ticketId)}/verify`,
+    )
+  }
+
+  async runTicketVerify(
+    repoKey: string,
+    ticketId: string,
+    payload: TicketVerifyRunPayload,
+  ): Promise<TicketVerifyRunResponse> {
+    return this.post<TicketVerifyRunResponse>(
+      `/api/v1/repos/${encodeURIComponent(repoKey)}/tickets/${encodeURIComponent(ticketId)}/verify`,
+      payload as unknown as Record<string, unknown>,
+    )
+  }
+
+  async waiveTicketVerify(
+    repoKey: string,
+    ticketId: string,
+    payload: TicketVerifyWaivePayload,
+  ): Promise<TicketVerifyWaiveResponse> {
+    return this.post<TicketVerifyWaiveResponse>(
+      `/api/v1/repos/${encodeURIComponent(repoKey)}/tickets/${encodeURIComponent(ticketId)}/verify`,
+      payload as unknown as Record<string, unknown>,
     )
   }
 

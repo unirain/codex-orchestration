@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20261224T104154Z-006cdb",
+  "ticket": "design-to-impl-pipeline",
+  "type": "phase",
+  "at": "2026-12-24T10:41:54Z",
+  "seq": 1798108914948580000,
+  "branch": "work/design-to-impl-mvp2",
+  "data": {
+    "phase": "Verifying",
+    "reason": "Rework Round 1 complete (da8d19d); entering fresh isolated Round 2 Verifying"
+  }
+}

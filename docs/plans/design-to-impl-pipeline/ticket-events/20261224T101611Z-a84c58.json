@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "id": "20261224T101611Z-a84c58",
+  "ticket": "design-to-impl-pipeline",
+  "type": "verification",
+  "at": "2026-12-24T10:16:11Z",
+  "seq": 1798107371027932000,
+  "branch": "work/design-to-impl-mvp2",
+  "data": {
+    "stage": "check",
+    "verdict": "fail-rework",
+    "scope": "full",
+    "tier": "strict",
+    "task": "",
+    "evaluator_mode": "isolated-subagent",
+    "commit": "3ec33ba6367d134812992df285596fc50180da00",
+    "report": "/Users/lim/workspace/code/unirain/codex-orchestration/.codex/tickets/reviews/design-to-impl-pipeline-check-3ec33ba6.md",
+    "note": "FAIL — REWORK REQUIRED (Round 1/2): 2 blockers in MVP-2 container reap isolation and Host targetBaseRef 3-dot diff wiring (plus 2 important items); zero mandate drift or global protected-surface violations",
+    "mandate_docs": [
+      {
+        "path": "docs/plans/design-to-impl-pipeline/intent.md",
+        "sha256": "8fb9bb19490054e29cb5b48313b282aaa9aea467a517a38a3501f6184389624d"
+      },
+      {
+        "path": "docs/plans/design-to-impl-pipeline/spec.md",
+        "sha256": "8ed4a8d181251a54ee1cab13cb185280a704340203e20fc6046492b8cb64d28f"
+      },
+      {
+        "path": "docs/plans/design-to-impl-pipeline/plan.md",
+        "sha256": "e3a8aa168007d2166804c860ec7f095668be7a36394352bf2f35d0e3055d00cd"
+      }
+    ],
+    "eval_case": "evals/design-to-impl-mvp2.json",
+    "round": 1,
+    "blockers": [
+      "src/executor/research-runtime.ts:893-896,1081-1102 & src/executor/verification-runtime.ts:1098-1102,1582-1610 & src/host/runtime.ts:2641-2642 — reapResearchContainers/reapVerificationRuntimes kill containers/volumes globally across all repos on Host.initialize() without per-stateDir label scoping (breaks single-repo physical isolation; reproduced live)",
+      "src/host/runtime.ts:842,972 & src/executor/workspace.ts:171 — Host passes frozen spawn-time workspace.baseCommit as targetBaseRef ahead of live baseBranch, defeating Spec v0.3 Approval Constraint #3 (3-dot merge-base diff false-positive protected_diff after sibling PR sync)"
+    ],
+    "affected_tasks": [
+      "TASK-010",
+      "TASK-012"
+    ]
+  }
+}

@@ -8,13 +8,14 @@ export interface Workspace {
   directory: string
   branch?: string
   baseBranch?: string
+  sourceBranch?: string
   baseCommit?: string
   gitDir?: string
 }
 export type Preparation =
   | { kind: 'empty' }
   | { kind: 'command'; command: string }
-  | { kind: 'git'; baseBranch?: string }
+  | { kind: 'git'; baseBranch?: string; sourceBranch?: string }
 export interface PrepareOptions {
   repoDir: string
   stateDir: string
@@ -167,14 +168,36 @@ async function prepare(o: PrepareOptions, root: string): Promise<Workspace> {
       }
       if (base.startsWith('-')) throw new Error('invalid base branch')
       await git(['check-ref-format', '--branch', base])
+      const source = profile.sourceBranch === undefined ? base : profile.sourceBranch
+      if (!source.trim() || source.startsWith('-')) throw new Error('invalid source branch')
+      if (source !== base) await git(['check-ref-format', '--branch', source])
       const privateRepo = await mkdtemp(join(root, 'git-'))
       await git(['init', '--bare', '--quiet', privateRepo])
-      await git(['--git-dir', privateRepo, 'fetch', '--no-tags', '--', remote, `refs/heads/${base}`])
+      await git(['--git-dir', privateRepo, 'fetch', '--no-tags', '--', remote, `refs/heads/${source}`])
       const commit = await git(['--git-dir', privateRepo, 'rev-parse', 'FETCH_HEAD^{commit}'])
+      if (source === base) {
+        await git(['--git-dir', privateRepo, 'update-ref', `refs/remotes/origin/${base}`, commit])
+      } else {
+        await git([
+          '--git-dir',
+          privateRepo,
+          'fetch',
+          '--no-tags',
+          '--',
+          remote,
+          `+refs/heads/${base}:refs/remotes/origin/${base}`,
+        ]).catch(() => {})
+      }
       const branch = 'ticket/' + ticketKey(o.ticketId).slice(0, 24)
       await git(['--git-dir', privateRepo, 'worktree', 'add', '--quiet', '-b', branch, dir, commit])
       const gitDir = await git(['rev-parse', '--absolute-git-dir'], dir)
-      Object.assign(workspace, { branch, baseBranch: base, baseCommit: commit, gitDir })
+      Object.assign(workspace, {
+        branch,
+        baseBranch: base,
+        sourceBranch: source,
+        baseCommit: commit,
+        gitDir,
+      })
     } else throw new Error('unsupported Ticket preparation')
     if (profile.kind === 'command' && !(await statOrNull(dir))) await mkdir(dir, { mode: 0o700 })
     const created = await lstat(dir, { bigint: true })
