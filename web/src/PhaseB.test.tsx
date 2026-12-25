@@ -339,8 +339,9 @@ describe('Local Web Workbench Phase B SPA (TASK-011)', () => {
     )
 
     fireEvent.click(await screen.findByTestId('initiative-nav-init-1'))
+    await screen.findByTestId('composer-initiative-strip')
     const followupInput = (await screen.findByTestId(
-      'initiative-followup-input',
+      'composer-input',
     )) as HTMLTextAreaElement
 
     fireEvent.compositionStart(followupInput)
@@ -354,17 +355,17 @@ describe('Local Web Workbench Phase B SPA (TASK-011)', () => {
     // Switch to init-2 and back -> draft preserved
     fireEvent.click(screen.getByTestId('initiative-nav-init-2'))
     await waitFor(() => {
-      expect((screen.getByTestId('initiative-followup-input') as HTMLTextAreaElement).value).toBe('')
+      expect((screen.getByTestId('composer-input') as HTMLTextAreaElement).value).toBe('')
     })
     fireEvent.click(screen.getByTestId('initiative-nav-init-1'))
     await waitFor(() => {
-      expect((screen.getByTestId('initiative-followup-input') as HTMLTextAreaElement).value).toBe(
+      expect((screen.getByTestId('composer-input') as HTMLTextAreaElement).value).toBe(
         '补充达人缓存过期时间',
       )
     })
 
     // End composition and press Enter -> sends message
-    const restoredInput = screen.getByTestId('initiative-followup-input')
+    const restoredInput = screen.getByTestId('composer-input')
     fireEvent.compositionEnd(restoredInput)
     fireEvent.keyDown(restoredInput, { key: 'Enter', code: 'Enter' })
 

@@ -29,7 +29,6 @@ function verifierCheckCaller(tool: string, callId = tool): ToolContext {
     assignmentId: 'asg-vc-1',
     tool,
     callId,
-    ticketId: 'ticket-1',
   }
 }
 

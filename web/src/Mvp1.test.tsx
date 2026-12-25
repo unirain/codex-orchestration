@@ -637,7 +637,8 @@ describe('Local Web Workbench MVP-1 SPA (TASK-008)', () => {
       expect(screen.queryByTestId('spawn-modal')).toBeNull()
     })
     await waitFor(() => {
-      expect(document.activeElement).toBe(screen.getByTestId('initiative-followup-input'))
+      expect(screen.getByTestId('composer-initiative-strip')).toBeInTheDocument()
+      expect(document.activeElement).toBe(screen.getByTestId('composer-input'))
     })
     expect(harness.calls.some((c) => c.url.endsWith('/deliverable-recover'))).toBe(false)
 

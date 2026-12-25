@@ -24,14 +24,13 @@ describe('Fix live UX bugs: stale initiative cache & unified Composer target', (
     detail1.initiative = { ...detail1.initiative, stage: 'discovery', updatedAt: 1000 }
     detail1.docs = []
     detail1.approvalChain = {
-      intent: { exists: false, status: 'missing', sha256: null, latestApproval: null },
-      spec: { exists: false, status: 'missing', sha256: null, latestApproval: null },
-      plan: { exists: false, status: 'missing', sha256: null, latestApproval: null },
-      chainValid: false,
-      staleDocs: [],
-      unapprovedDocs: [],
-      legacyPlanApproval: null,
+      'intent.md': { present: false, sha256: null, status: 'unapproved', approvalId: null },
+      'spec.md': { present: false, sha256: null, status: 'unapproved', approvalId: null },
+      __plan_bundle__: { present: false, sha256: null, status: 'unapproved', approvalId: null },
     }
+    detail1.chainValid = false
+    detail1.staleDocs = []
+    detail1.unapprovedDocs = []
     state.workbenches['org__demo'].activeInitiatives = [
       {
         id: detail1.initiative.id,
@@ -44,7 +43,8 @@ describe('Fix live UX bugs: stale initiative cache & unified Composer target', (
         pendingGateCount: 0,
         behindBaseCount: 0,
         blockedDeliverableCount: 0,
-        ticketCount: 0,
+        ticketIds: [],
+        updatedAt: 1000,
       },
     ]
 
@@ -78,10 +78,10 @@ describe('Fix live UX bugs: stale initiative cache & unified Composer target', (
     detail1.initiative = { ...detail1.initiative, stage: 'intent', updatedAt: 2000 }
     detail1.docs = [intentDoc]
     detail1.approvalChain = {
-      ...detail1.approvalChain!,
-      intent: { exists: true, status: 'unapproved', sha256: intentDoc.sha256, latestApproval: null },
-      unapprovedDocs: ['intent.md'],
+      ...detail1.approvalChain,
+      'intent.md': { present: true, sha256: intentDoc.sha256, status: 'unapproved', approvalId: null },
     }
+    detail1.unapprovedDocs = ['intent.md']
 
     await act(async () => {
       harness.sockets[0]?.emit('initiative.update', {
@@ -98,7 +98,7 @@ describe('Fix live UX bugs: stale initiative cache & unified Composer target', (
             pendingGateCount: 0,
             behindBaseCount: 0,
             blockedDeliverableCount: 0,
-            ticketCount: 0,
+            ticketIds: [],
           },
         ],
       })
@@ -121,14 +121,13 @@ describe('Fix live UX bugs: stale initiative cache & unified Composer target', (
     detail1.docs = []
     detail1.initiative = { ...detail1.initiative, stage: 'discovery' }
     detail1.approvalChain = {
-      intent: { exists: false, status: 'missing', sha256: null, latestApproval: null },
-      spec: { exists: false, status: 'missing', sha256: null, latestApproval: null },
-      plan: { exists: false, status: 'missing', sha256: null, latestApproval: null },
-      chainValid: false,
-      staleDocs: [],
-      unapprovedDocs: [],
-      legacyPlanApproval: null,
+      'intent.md': { present: false, sha256: null, status: 'unapproved', approvalId: null },
+      'spec.md': { present: false, sha256: null, status: 'unapproved', approvalId: null },
+      __plan_bundle__: { present: false, sha256: null, status: 'unapproved', approvalId: null },
     }
+    detail1.chainValid = false
+    detail1.staleDocs = []
+    detail1.unapprovedDocs = []
 
     const harness = createContractHarness(state)
     render(
@@ -158,10 +157,10 @@ describe('Fix live UX bugs: stale initiative cache & unified Composer target', (
     detail1.initiative = { ...detail1.initiative, stage: 'intent', updatedAt: Date.now() + 5000 }
     detail1.docs = [freshDoc]
     detail1.approvalChain = {
-      ...detail1.approvalChain!,
-      intent: { exists: true, status: 'unapproved', sha256: freshDoc.sha256, latestApproval: null },
-      unapprovedDocs: ['intent.md'],
+      ...detail1.approvalChain,
+      'intent.md': { present: true, sha256: freshDoc.sha256, status: 'unapproved', approvalId: null },
     }
+    detail1.unapprovedDocs = ['intent.md']
 
     fireEvent.click(screen.getByTestId('initiative-nav-init-1'))
     await waitFor(() => {
@@ -201,9 +200,9 @@ describe('Fix live UX bugs: stale initiative cache & unified Composer target', (
       expect(initCall).toBeDefined()
       expect(initCall?.body?.text).toBe('请把版本号来源定为 AIHOT_RELEASE')
     })
-    expect(harness.calls.some((c) => c.method === 'POST' && c.url.endsWith('/chat'))).toBe(false)
+    expect(harness.calls.some((c) => c.method === 'POST' && c.url.endsWith('/say'))).toBe(false)
 
-    // 3. Exiting initiative target switches main Composer back to Main (/chat) and shows one-click retarget pill
+    // 3. Exiting initiative target switches main Composer back to Main (/say) and shows one-click retarget pill
     fireEvent.click(screen.getByTestId('composer-initiative-exit'))
     expect(screen.queryByTestId('composer-initiative-strip')).toBeNull()
     expect(screen.getByTestId('composer-initiative-retarget')).toBeInTheDocument()
@@ -211,9 +210,9 @@ describe('Fix live UX bugs: stale initiative cache & unified Composer target', (
     fireEvent.change(composer, { target: { value: '普通问题发给 Main' } })
     fireEvent.click(screen.getByTestId('send-btn'))
     await waitFor(() => {
-      const chatCall = harness.calls.find((c) => c.method === 'POST' && c.url.endsWith('/chat'))
-      expect(chatCall).toBeDefined()
-      expect(chatCall?.body?.text).toBe('普通问题发给 Main')
+      const sayCall = harness.calls.find((c) => c.method === 'POST' && c.url.endsWith('/say'))
+      expect(sayCall).toBeDefined()
+      expect(sayCall?.body?.text).toBe('普通问题发给 Main')
     })
 
     // 4. One-click retarget re-attaches the active initiative

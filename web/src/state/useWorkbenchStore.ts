@@ -78,6 +78,13 @@ export interface DirectedReplyTarget {
   defaultMode: 'continue' | 'save'
 }
 
+export interface InitiativeComposerTarget {
+  repoKey: string
+  initiativeId: string
+  slug: string
+  title: string
+}
+
 export interface ToastItem {
   id: string
   message: string
@@ -807,6 +814,7 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
   const [repoLifecycleBusyKey, setRepoLifecycleBusyKey] = useState<string | null>(null)
   const [activationSteps, setActivationSteps] = useState<string[]>([])
   const [directedTarget, setDirectedTarget] = useState<DirectedReplyTarget | null>(null)
+  const [initiativeTarget, setInitiativeTarget] = useState<InitiativeComposerTarget | null>(null)
   const [reviewDraftsByKey, setReviewDraftsByKey] = useState<Record<string, StagedReviewComment[]>>({})
   const [reviewBusyByKey, setReviewBusyByKey] = useState<Record<string, { idempotencyId: string; startedAt: number }>>({})
   const [toasts, setToasts] = useState<ToastItem[]>([])
@@ -975,14 +983,22 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
   activeRepoKeyRef.current = activeRepoKey
   const reposRef = useRef<RepoSummary[]>([])
   reposRef.current = repos
+  const repoDataRef = useRef<Record<string, RepoRuntimeData>>(repoData)
+  repoDataRef.current = repoData
   const activeTabRef = useRef<InspectorTab>(activeTab)
   activeTabRef.current = activeTab
+  const inspectorOpenRef = useRef<boolean>(inspectorOpen)
+  inspectorOpenRef.current = inspectorOpen
+  const selectedInitiativeByRepoRef = useRef<Record<string, string | null>>(selectedInitiativeByRepo)
+  selectedInitiativeByRepoRef.current = selectedInitiativeByRepo
   const traceFullscreenOpenRef = useRef<boolean>(traceFullscreenOpen)
   traceFullscreenOpenRef.current = traceFullscreenOpen
   const selectedTraceByRepoRef = useRef<Record<string, string | null>>(selectedTraceByRepo)
   selectedTraceByRepoRef.current = selectedTraceByRepo
   const traceRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const initiativeRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const lastTokensDigestRef = useRef<Record<string, string>>({})
+  const lastInitiativeDigestRef = useRef<Record<string, string>>({})
 
   useEffect(() => {
     if (typeof document !== 'undefined') {
@@ -1192,6 +1208,75 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
       })
     }
 
+    const staleInitiativeIdsByRepo = new Map<string, Set<string>>()
+    const markInitiativeStale = (rk: string, id: string) => {
+      let s = staleInitiativeIdsByRepo.get(rk)
+      if (!s) {
+        s = new Set<string>()
+        staleInitiativeIdsByRepo.set(rk, s)
+      }
+      s.add(id)
+    }
+    const summaryDigest = (i: ActiveInitiativeSummary): string =>
+      [
+        i.stage,
+        i.docCount,
+        i.running ? 1 : 0,
+        i.pendingApproval ? 1 : 0,
+        i.pendingGateCount ?? 0,
+        i.behindBaseCount ?? 0,
+        i.blockedDeliverableCount ?? 0,
+        i.ticketIds?.length ?? 0,
+        i.activeRevisionId ?? '',
+        i.draftRevisionId ?? '',
+        i.downstreamFrozen ? 1 : 0,
+        i.integrationBranch ?? '',
+      ].join('|')
+    const trackSummaries = (rk: string, list: ActiveInitiativeSummary[]) => {
+      const existingData = repoDataRef.current[rk]
+      for (const s of list) {
+        const key = `${rk}::${s.id}`
+        const dig = summaryDigest(s)
+        const prevDig = lastInitiativeDigestRef.current[key]
+        const cached = existingData?.initiativeDetails[s.id] ?? existingData?.initiativeDetails[s.slug]
+        const cachedMismatch = Boolean(
+          cached &&
+            (cached.initiative.stage !== s.stage ||
+              cached.docs.length !== s.docCount ||
+              (s.activeRevisionId !== undefined &&
+                (cached.activeRevision?.revisionId ?? null) !== (s.activeRevisionId ?? null)) ||
+              (s.draftRevisionId !== undefined &&
+                (cached.draftRevision?.revisionId ?? null) !== (s.draftRevisionId ?? null)) ||
+              (s.downstreamFrozen !== undefined &&
+                Boolean(cached.downstreamFrozen) !== Boolean(s.downstreamFrozen))),
+        )
+        if ((prevDig !== undefined && prevDig !== dig) || cachedMismatch) {
+          markInitiativeStale(rk, s.id)
+        }
+        lastInitiativeDigestRef.current[key] = dig
+      }
+    }
+    for (const u of wbUpdates) {
+      if (Array.isArray(u.view.activeInitiatives)) {
+        trackSummaries(u.repoKey, u.view.activeInitiatives)
+      }
+    }
+    for (const iu of initUpdates) {
+      trackSummaries(iu.repoKey, iu.initiatives)
+    }
+    for (const cb of chatBatches) {
+      for (const ev of cb.items) {
+        if (ev.initiative) markInitiativeStale(cb.repoKey, ev.initiative)
+      }
+    }
+    for (const ab of actBatches) {
+      for (const it of ab.items) {
+        if (it.owner.startsWith('initiative:')) {
+          markInitiativeStale(ab.repoKey, it.owner.slice('initiative:'.length))
+        }
+      }
+    }
+
     if (
       wbUpdates.length > 0 ||
       chatBatches.length > 0 ||
@@ -1247,6 +1332,30 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
           d.initiatives = activeSummariesToListItems(iu.initiatives, d.initiatives)
           if (d.workbench) {
             d.workbench = { ...d.workbench, activeInitiatives: iu.initiatives }
+          }
+        }
+
+        // Drop stale cached details for background (non-selected) initiatives so clicking them always reloads fresh
+        for (const [rk, staleIds] of staleInitiativeIdsByRepo.entries()) {
+          const d = next[rk]
+          if (!d) continue
+          const selectedId = selectedInitiativeByRepoRef.current[rk]
+          let mutated = false
+          const nextDetails = { ...d.initiativeDetails }
+          for (const staleId of staleIds) {
+            if (rk === activeRepoKeyRef.current && staleId === selectedId) continue
+            const found = d.initiatives.find((i) => i.id === staleId || i.slug === staleId)
+            if (staleId in nextDetails) {
+              delete nextDetails[staleId]
+              mutated = true
+            }
+            if (found && found.slug in nextDetails) {
+              delete nextDetails[found.slug]
+              mutated = true
+            }
+          }
+          if (mutated) {
+            next[rk] = { ...d, initiativeDetails: nextDetails }
           }
         }
 
@@ -1327,11 +1436,69 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
       }
     }
 
-    // Refresh debug traces in background when new chat messages, completed turns, or token updates arrive
+    // Refresh debug traces & active initiative detail in background when updates arrive
     const curKey = activeRepoKeyRef.current
     if (curKey) {
       const curRepo = reposRef.current.find((r) => r.repoKey === curKey)
       if (curRepo && !curRepo.legacy && curRepo.state === 'connected') {
+        const staleCur = staleInitiativeIdsByRepo.get(curKey)
+        const curInitData = repoDataRef.current[curKey]
+        const selectedInitId =
+          selectedInitiativeByRepoRef.current[curKey] ?? curInitData?.initiatives[0]?.id ?? null
+        const selectedInitObj = selectedInitId
+          ? curInitData?.initiatives.find(
+              (i) => i.id === selectedInitId || i.slug === selectedInitId,
+            )
+          : null
+        const activeTargetId = selectedInitObj?.id ?? selectedInitId
+        const activeTargetSlug = selectedInitObj?.slug ?? selectedInitId
+        const activeInitIsStale = Boolean(
+          activeTargetId &&
+            staleCur &&
+            (staleCur.has(activeTargetId) || (activeTargetSlug && staleCur.has(activeTargetSlug))),
+        )
+        if (
+          activeInitIsStale &&
+          activeTargetId &&
+          hasInitiativesCapability(curRepo, curInitData?.workbench)
+        ) {
+          const refreshId = activeTargetId
+          if (initiativeRefreshTimerRef.current !== null) {
+            clearTimeout(initiativeRefreshTimerRef.current)
+          }
+          initiativeRefreshTimerRef.current = setTimeout(() => {
+            initiativeRefreshTimerRef.current = null
+            if (activeRepoKeyRef.current !== curKey) return
+            void api
+              .getInitiative(curKey, refreshId)
+              .then((detail) => {
+                setRepoData((prev) => {
+                  const cur = prev[curKey] ?? emptyRepoData()
+                  return {
+                    ...prev,
+                    [curKey]: {
+                      ...cur,
+                      initiativeDetails: {
+                        ...cur.initiativeDetails,
+                        [detail.initiative.id]: detail,
+                        [detail.initiative.slug]: detail,
+                      },
+                    },
+                  }
+                })
+                if (detail.docs.length > 0) {
+                  setActiveDocName((prevDoc) => {
+                    if (detail.docs.some((d) => d.filename === prevDoc)) return prevDoc
+                    const plan = detail.docs.find((d) => d.filename === 'plan.md')
+                    return plan ? plan.filename : detail.docs[0].filename
+                  })
+                }
+              })
+              .catch(() => {
+                /* ignore background initiative detail refresh error */
+              })
+          }, 120)
+        }
         const hasNewChat = chatBatches.some((cb) => cb.repoKey === curKey && cb.items.length > 0)
         const hasTurnActivity = actBatches.some(
           (ab) =>
@@ -1593,7 +1760,7 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
   const fetchInitiativeDetail = useCallback(
     async (repoKey: string, initiativeIdOrSlug: string, showSkeleton = false) => {
       const targetRepo = reposRef.current.find((r) => r.repoKey === repoKey)
-      if (!hasInitiativesCapability(targetRepo, repoData[repoKey]?.workbench)) return null
+      if (!hasInitiativesCapability(targetRepo, repoDataRef.current[repoKey]?.workbench)) return null
       if (showSkeleton) setDocLoading(true)
       try {
         const detail = await api.getInitiative(repoKey, initiativeIdOrSlug)
@@ -1618,6 +1785,17 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
             return plan ? plan.filename : detail.docs[0].filename
           })
         }
+        setInitiativeTarget((prev) => {
+          if (!prev || prev.repoKey !== repoKey || prev.initiativeId !== detail.initiative.id) {
+            return prev
+          }
+          if (detail.initiative.stage === 'archived') return null
+          return {
+            ...prev,
+            slug: detail.initiative.slug,
+            title: detail.initiative.title,
+          }
+        })
         return detail
       } catch (err) {
         if (err instanceof ApiError && err.code !== 'LEGACY_HOST') {
@@ -1628,7 +1806,7 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
         setDocLoading(false)
       }
     },
-    [api, pushToast, repoData],
+    [api, pushToast],
   )
 
   useEffect(() => {
@@ -1770,6 +1948,7 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
     async (repoKey: string) => {
       setActiveRepoKey(repoKey)
       setDirectedTarget(null)
+      setInitiativeTarget(null)
       setActiveFilePath(null)
       setTraceFullscreenOpen(false)
       setTraceError(null)
@@ -1822,16 +2001,49 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
       if (preferredDoc) setActiveDocName(preferredDoc)
       if (openDocTab) setActiveTab('doc')
       setInspectorOpen(true)
-      const cached = activeData.initiativeDetails[targetId]
-      if (!cached) {
-        void fetchInitiativeDetail(activeRepoKey, targetId, true)
+      if (found?.stage !== 'archived') {
+        setDirectedTarget(null)
+        setInitiativeTarget({
+          repoKey: activeRepoKey,
+          initiativeId: targetId,
+          slug: found?.slug ?? targetId,
+          title: found?.title ?? targetId,
+        })
       } else {
-        setDocLoading(true)
-        setTimeout(() => setDocLoading(false), 100)
+        setInitiativeTarget(null)
       }
+      const cached = activeData.initiativeDetails[targetId]
+      // Always refresh from host (with skeleton only on cold cache) so docs written during a Design turn never stay stale
+      void fetchInitiativeDetail(activeRepoKey, targetId, !cached)
     },
     [activeData.initiativeDetails, activeData.initiatives, activeRepoKey, canUseInitiatives, fetchInitiativeDetail, pushToast],
   )
+
+  const targetInitiativeInComposer = useCallback(
+    (initiativeIdOrSlug: string) => {
+      if (!activeRepoKey || !canUseInitiatives) return
+      const list = activeData.initiatives ?? []
+      const found = list.find((i) => i.id === initiativeIdOrSlug || i.slug === initiativeIdOrSlug)
+      if (found?.stage === 'archived') return
+      const detail =
+        (found ? activeData.initiativeDetails[found.id] : null) ??
+        activeData.initiativeDetails[initiativeIdOrSlug] ??
+        null
+      if (detail?.initiative.stage === 'archived') return
+      setDirectedTarget(null)
+      setInitiativeTarget({
+        repoKey: activeRepoKey,
+        initiativeId: found?.id ?? detail?.initiative.id ?? initiativeIdOrSlug,
+        slug: found?.slug ?? detail?.initiative.slug ?? initiativeIdOrSlug,
+        title: found?.title ?? detail?.initiative.title ?? initiativeIdOrSlug,
+      })
+    },
+    [activeData.initiativeDetails, activeData.initiatives, activeRepoKey, canUseInitiatives],
+  )
+
+  const clearInitiativeTarget = useCallback(() => {
+    setInitiativeTarget(null)
+  }, [])
 
   const selectInitiativeDoc = useCallback((filename: string) => {
     setActiveDocName(filename)
@@ -1969,6 +2181,92 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
       const rk = currentRepo.repoKey
       const clientId = createStableId('msg')
       const isDirected = directedTarget && directedTarget.repoKey === rk
+      const isInitiativeDirect =
+        !isDirected &&
+        Boolean(initiativeTarget && initiativeTarget.repoKey === rk && canUseInitiatives)
+
+      if (isInitiativeDirect && initiativeTarget) {
+        const initTarget = initiativeTarget
+        const idempotencyId = createStableId('imsg')
+        clearInput()
+        saveInitiativeDraft(rk, initTarget.initiativeId, '')
+        const optimisticInit: OptimisticMessage = {
+          clientId: idempotencyId,
+          text,
+          kind: 'user',
+          status: 'sending',
+          createdAt: Date.now(),
+        }
+        setRepoData((prev) => {
+          const cur = prev[rk] ?? emptyRepoData()
+          return {
+            ...prev,
+            [rk]: {
+              ...cur,
+              optimisticMessages: [...cur.optimisticMessages, optimisticInit],
+            },
+          }
+        })
+        try {
+          await api.sendInitiativeMessage(rk, initTarget.initiativeId, {
+            repository: currentRepo.repository,
+            id: idempotencyId,
+            text,
+          })
+          pushToast(`已发送至主题「${initTarget.title}」`)
+          await fetchInitiativeDetail(rk, initTarget.initiativeId, false)
+          const curAfterSeq = repoDataRef.current[rk]?.lastChatSeq ?? 0
+          const latestEvents = await api.getChatEvents(rk, curAfterSeq).catch(() => [])
+          if (latestEvents.length > 0) {
+            setRepoData((prev) => {
+              const cur = prev[rk] ?? emptyRepoData()
+              const merged = mergeChatEvents(cur.chatEvents, latestEvents)
+              const confirmedIds = new Set(merged.items.map((e) => e.id))
+              return {
+                ...prev,
+                [rk]: {
+                  ...cur,
+                  chatEvents: merged.items,
+                  lastChatSeq: Math.max(cur.lastChatSeq, merged.maxSeq),
+                  optimisticMessages: cur.optimisticMessages.filter(
+                    (om) => !confirmedIds.has(om.clientId) && om.clientId !== idempotencyId,
+                  ),
+                },
+              }
+            })
+          } else {
+            await loadRepoData(currentRepo)
+            setRepoData((prev) => {
+              const cur = prev[rk] ?? emptyRepoData()
+              return {
+                ...prev,
+                [rk]: {
+                  ...cur,
+                  optimisticMessages: cur.optimisticMessages.filter(
+                    (om) => om.clientId !== idempotencyId,
+                  ),
+                },
+              }
+            })
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : '发送主题消息失败'
+          setRepoData((prev) => {
+            const cur = prev[rk] ?? emptyRepoData()
+            return {
+              ...prev,
+              [rk]: {
+                ...cur,
+                optimisticMessages: cur.optimisticMessages.map((om) =>
+                  om.clientId === idempotencyId ? { ...om, status: 'error', error: msg } : om,
+                ),
+              },
+            }
+          })
+          pushToast(msg)
+        }
+        return
+      }
 
       clearInput()
 
@@ -2056,7 +2354,18 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
         pushToast(msg)
       }
     },
-    [activateRepo, activeRepo, api, directedTarget, loadRepoData, pushToast, repoData],
+    [
+      activateRepo,
+      activeRepo,
+      api,
+      canUseInitiatives,
+      directedTarget,
+      fetchInitiativeDetail,
+      initiativeTarget,
+      loadRepoData,
+      pushToast,
+      repoData,
+    ],
   )
 
   const sendInitiativeFollowup = useCallback(
@@ -2816,16 +3125,17 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
           }))
           setActiveTab('doc')
           setInspectorOpen(true)
+          targetInitiativeInComposer(recoveryModal.initiativeId)
           if (typeof window !== 'undefined') {
             window.setTimeout(() => {
               const el = document.querySelector<HTMLTextAreaElement>(
-                '[data-testid="initiative-followup-input"]',
+                '[data-testid="composer-input"]',
               )
               el?.focus()
             }, 0)
           }
           pushToast(
-            `已返回探索设计面板，请在主题消息框说明基线变更交由 Design 重新评估 (${delId})`,
+            `已切换主输入框直发至主题，请说明基线变更交由 Design 重新评估 (${delId})`,
           )
           return
         }
@@ -2959,6 +3269,9 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
       const rk = activeRepo.repoKey
       try {
         await api.archiveInitiative(rk, initiativeId, activeRepo.repository)
+        setInitiativeTarget((prev) =>
+          prev && prev.repoKey === rk && prev.initiativeId === initiativeId ? null : prev,
+        )
         pushToast('已归档主题（运行中的编码工单不受影响）')
         await fetchInitiativeDetail(rk, initiativeId)
         await loadRepoData(activeRepo)
@@ -3902,6 +4215,7 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
       const qText = ticket.question?.text ?? ticket.attention ?? ''
       const mode = ticket.question?.mode ?? 'continue'
       if (!qText) return
+      setInitiativeTarget(null)
       setDirectedTarget({
         repoKey: activeRepo.repoKey,
         ticketId: ticket.id,
@@ -4397,6 +4711,9 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
     directedTarget,
     startDirectedReply,
     cancelDirectedReply,
+    initiativeTarget,
+    targetInitiativeInComposer,
+    clearInitiativeTarget,
     selectRepo,
     selectTicket,
     selectInitiative,
