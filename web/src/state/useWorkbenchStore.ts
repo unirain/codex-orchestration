@@ -9,25 +9,36 @@ import { type EventSourceFactory, WorkbenchSSEClient } from '../api/sse.ts'
 import type { TraceModalState } from '../components/TraceModal.tsx'
 import {
   PLAN_BUNDLE_DOC_PATH,
+  ALL_ROLES,
   type ActiveInitiativeSummary,
   type ActivityDetailEntry,
   type ActivitySummary,
   type AddRepoPayload,
+  type BaseDriftResult,
   type ChatEvent,
   type ConfigWarning,
   type DebugTraceDetail,
   type DebugTraceSummary,
+  type DeliverableRecoveryAction,
   type GrantCheckResponse,
+  type InitiativeDeliverable,
   type InitiativeDetailResponse,
   type InitiativeListItem,
+  type InitiativePlanPreviewResponse,
+  type InitiativeSpawnDeliverableInput,
   type InitiativeSpawnTaskInput,
+  type InitiativeWaiverKind,
   type OptimisticMessage,
+  type PlanDeliverableNode,
+  type PlanGateNode,
+  type PlanGraphIssue,
   type ProjectDefaults,
   type ProjectProbeResult,
   type ReposDiscoveryResponse,
   type RepoSummary,
   type ReviewConflict,
   type ReviewStrategy,
+  type Role,
   type SSEActivityBatchPayload,
   type SSEChatEventsPayload,
   type SSEInitiativeUpdatePayload,
@@ -39,6 +50,7 @@ import {
   type TicketChangesResponse,
   type TraceResponse,
   type WorkbenchView,
+  type WorktreePreflightResult,
 } from '../types.ts'
 import { createStableId } from '../utils/id.ts'
 import {
@@ -89,8 +101,28 @@ export interface ConflictModalState {
   requestedBaseTree?: string
 }
 
+export interface SpawnDeliverableDraft {
+  deliverableId: string
+  title: string
+  summary: string
+  scope: string
+  humanNarrowing: string
+  selected: boolean
+  tasks: string[]
+  dependsOn: string[]
+  gateAfter: string | null
+  expectedWriteSet: string[]
+  protectedFiles: string[]
+  allowedTestPaths: string[]
+  verifyCommands: string[]
+  alreadySatisfied?: boolean
+  baseDrift?: BaseDriftResult | null
+  baseDriftWaived?: boolean
+}
+
 export interface SpawnModalState {
   open: boolean
+  loadingPreview: boolean
   submitting: boolean
   repoKey: string
   repository: string
@@ -100,8 +132,65 @@ export interface SpawnModalState {
   approvalId: string
   docSha256: string
   idempotencyId: string
+  isDeliverableMode: boolean
+  deliverables: SpawnDeliverableDraft[]
+  gates: PlanGateNode[]
+  wave1DeliverableIds: string[]
+  worktreePreflight: WorktreePreflightResult | null
+  plannedBaseCommit: string | null
+  planGraphIssues: PlanGraphIssue[]
   tasks: InitiativeSpawnTaskInput[]
   error: string | null
+  errorCode?: string | null
+}
+
+export interface WaiverModalState {
+  open: boolean
+  submitting: boolean
+  repoKey: string
+  repository: string
+  initiativeId: string
+  slug: string
+  kind: InitiativeWaiverKind
+  target: string
+  targetSha256: string | null
+  idempotencyId: string
+  error: string | null
+  resultHeader: string | null
+  createdWaiverId: string | null
+}
+
+export interface RecoveryModalState {
+  open: boolean
+  submitting: boolean
+  repoKey: string
+  repository: string
+  initiativeId: string
+  slug: string
+  deliverable: InitiativeDeliverable | null
+  baseDrift: BaseDriftResult | null
+  upstreamOptions: string[]
+  idempotencyId: string
+  error: string | null
+  preSpawn: boolean
+  spawnReturnContext?: {
+    initiativeTitle: string
+    approvalId: string
+    docSha256: string
+  } | null
+}
+
+export interface DocGateAlert {
+  code: string
+  message: string
+  docPath: string
+  sha256: string
+}
+
+export interface SpawnSubmissionPayload {
+  deliverables?: InitiativeSpawnDeliverableInput[]
+  tasks?: InitiativeSpawnTaskInput[]
+  skipGates?: string[]
 }
 
 export interface AddProjectModalState {
@@ -132,9 +221,11 @@ interface RepoRuntimeData {
   changesByTicket: Record<string, TicketChangesResponse>
   initiatives: InitiativeListItem[]
   initiativeDetails: Record<string, InitiativeDetailResponse>
+  planPreviewByInit: Record<string, InitiativePlanPreviewResponse>
   traceByKey: Record<string, TraceResponse>
   debugTraces: DebugTraceSummary[]
   debugTraceDetails: Record<string, DebugTraceDetail>
+  usageByRole: Partial<Record<Role, number>>
   lastChatSeq: number
   lastActivitySeq: number
 }
@@ -149,9 +240,11 @@ function emptyRepoData(): RepoRuntimeData {
     changesByTicket: {},
     initiatives: [],
     initiativeDetails: {},
+    planPreviewByInit: {},
     traceByKey: {},
     debugTraces: [],
     debugTraceDetails: {},
+    usageByRole: {},
     lastChatSeq: 0,
     lastActivitySeq: 0,
   }
@@ -167,6 +260,350 @@ export function hasInitiativesCapability(
     return Boolean(workbench.capabilities.initiatives)
   }
   return Boolean(repo.capabilities?.initiatives)
+}
+
+export function hasMvp1Capability(
+  repo?: RepoSummary | null,
+  workbench?: WorkbenchView | null,
+): boolean {
+  if (!hasInitiativesCapability(repo, workbench)) return false
+  if (workbench?.capabilities?.mvp1 !== undefined) {
+    return Boolean(workbench.capabilities.mvp1)
+  }
+  if (repo?.capabilities?.mvp1 !== undefined) {
+    return Boolean(repo.capabilities.mvp1)
+  }
+  return Boolean(workbench?.usageByRole && workbench?.sdlcSource)
+}
+
+function formatWaiverHeader(
+  header: string | { specification: string; specificationVersion: string; lines: string } | null,
+): string | null {
+  if (!header) return null
+  if (typeof header === 'string') return header
+  return header.lines || `${header.specification}\n${header.specificationVersion}`
+}
+
+function computeTokensDigest(wb: WorkbenchView | null | undefined): string {
+  if (!wb) return ''
+  const roleParts = ALL_ROLES.map((r) => String(wb.usageByRole?.[r] ?? wb.tokens?.[r] ?? 0)).join(':')
+  return `${roleParts}|g:${wb.pendingGateCount ?? 0}|b:${wb.behindBaseCount ?? 0}`
+}
+
+export function resolveDeliverableGraphMaps(
+  deliverables: ReadonlyArray<{ deliverableId: string; dependsOn: readonly string[]; gateAfter: string | null }>,
+  gates: ReadonlyArray<{ id?: string; gateId?: string; dependsOn: readonly string[]; unlocks: readonly string[] }>,
+): {
+  directUpstreams: Record<string, string[]>
+  transitiveUpstreams: Record<string, string[]>
+  transitiveDownstreams: Record<string, string[]>
+} {
+  const delIds = new Set(deliverables.map((d) => d.deliverableId))
+  const gateMap = new Map<string, { id: string; dependsOn: readonly string[]; unlocks: readonly string[] }>()
+  for (const g of gates) {
+    const gid = g.gateId ?? g.id ?? ''
+    if (gid) gateMap.set(gid, { id: gid, dependsOn: g.dependsOn, unlocks: g.unlocks })
+  }
+
+  const directUpstreams: Record<string, string[]> = {}
+  for (const d of deliverables) {
+    const ups = new Set<string>()
+    const visit = (ref: string, seen: Set<string>) => {
+      if (seen.has(ref)) return
+      seen.add(ref)
+      if (delIds.has(ref)) {
+        if (ref !== d.deliverableId) ups.add(ref)
+        return
+      }
+      const gate = gateMap.get(ref)
+      if (gate) {
+        for (const gDep of gate.dependsOn) visit(gDep, seen)
+        for (const cand of deliverables) {
+          if (cand.gateAfter === gate.id && cand.deliverableId !== d.deliverableId) {
+            ups.add(cand.deliverableId)
+          }
+        }
+      }
+    }
+    const seen = new Set<string>([d.deliverableId])
+    for (const dep of d.dependsOn) visit(dep, seen)
+    for (const g of gateMap.values()) {
+      if (g.unlocks.includes(d.deliverableId)) visit(g.id, seen)
+    }
+    directUpstreams[d.deliverableId] = [...ups].sort()
+  }
+
+  const transitiveUpstreams: Record<string, string[]> = {}
+  const transitiveDownstreams: Record<string, string[]> = {}
+  for (const d of deliverables) {
+    transitiveDownstreams[d.deliverableId] = []
+  }
+
+  for (const d of deliverables) {
+    const acc = new Set<string>()
+    const walk = (id: string) => {
+      for (const up of directUpstreams[id] ?? []) {
+        if (!acc.has(up)) {
+          acc.add(up)
+          walk(up)
+        }
+      }
+    }
+    walk(d.deliverableId)
+    transitiveUpstreams[d.deliverableId] = [...acc].sort()
+    for (const up of acc) {
+      if (!transitiveDownstreams[up]) transitiveDownstreams[up] = []
+      if (!transitiveDownstreams[up].includes(d.deliverableId)) {
+        transitiveDownstreams[up].push(d.deliverableId)
+      }
+    }
+  }
+  for (const key of Object.keys(transitiveDownstreams)) {
+    transitiveDownstreams[key].sort()
+  }
+
+  return { directUpstreams, transitiveUpstreams, transitiveDownstreams }
+}
+
+export function validateSpawnSubmissionGuardrails(
+  modal: Pick<SpawnModalState, 'isDeliverableMode' | 'deliverables' | 'gates'>,
+  submission: SpawnSubmissionPayload,
+): { code: string; error: string } | null {
+  if (Array.isArray(submission.skipGates) && submission.skipGates.length > 0) {
+    return {
+      code: 'GATE_SKIP_FORBIDDEN',
+      error: `GATE_SKIP_FORBIDDEN: 派单弹层禁止跳过人工门禁（${submission.skipGates.join(', ')}）`,
+    }
+  }
+  if (!modal.isDeliverableMode) return null
+  const items = submission.deliverables ?? []
+  const byId = new Map(modal.deliverables.map((d) => [d.deliverableId, d]))
+  const selectedIds = new Set<string>()
+
+  for (const item of items) {
+    const base = byId.get(item.deliverableId)
+    if (!base) {
+      return {
+        code: 'UNKNOWN_DELIVERABLE',
+        error: `UNKNOWN_DELIVERABLE: 未知交付单元 ${item.deliverableId}`,
+      }
+    }
+    if (item.skipGate === true || (item.gateAfter !== undefined && item.gateAfter !== base.gateAfter)) {
+      return {
+        code: 'GATE_SKIP_FORBIDDEN',
+        error: `GATE_SKIP_FORBIDDEN: 禁止移除或跳过 ${base.deliverableId} 的人工门禁 ${base.gateAfter ?? 'None'}`,
+      }
+    }
+    if (item.expectedWriteSet !== undefined) {
+      const allowedSet = new Set(base.expectedWriteSet)
+      const escalated = item.expectedWriteSet.find((p) => !allowedSet.has(p))
+      if (escalated) {
+        return {
+          code: 'WRITE_SET_ESCALATION_FORBIDDEN',
+          error: `WRITE_SET_ESCALATION_FORBIDDEN: 禁止在派单弹层为 ${base.deliverableId} 扩增写路径 "${escalated}"`,
+        }
+      }
+    }
+    if (item.protectedFiles !== undefined) {
+      const providedSet = new Set(item.protectedFiles)
+      const removed = base.protectedFiles.find((p) => !providedSet.has(p))
+      if (removed) {
+        return {
+          code: 'PROTECTED_FILES_REMOVAL_FORBIDDEN',
+          error: `PROTECTED_FILES_REMOVAL_FORBIDDEN: 禁止在派单弹层移除 ${base.deliverableId} 的受保护面 "${removed}"`,
+        }
+      }
+    }
+    if (item.selected !== false) {
+      selectedIds.add(base.deliverableId)
+    }
+  }
+
+  if (selectedIds.size === 0) {
+    return {
+      code: 'EMPTY_SELECTION',
+      error: '请至少勾选 1 项待派生交付单元',
+    }
+  }
+
+  const satisfied = new Set(
+    modal.deliverables.filter((d) => d.alreadySatisfied).map((d) => d.deliverableId),
+  )
+  const { transitiveUpstreams } = resolveDeliverableGraphMaps(modal.deliverables, modal.gates)
+  for (const did of selectedIds) {
+    for (const up of transitiveUpstreams[did] ?? []) {
+      if (!selectedIds.has(up) && !satisfied.has(up)) {
+        return {
+          code: 'DEPENDENCY_CLOSURE_VIOLATION',
+          error: `DEPENDENCY_CLOSURE_VIOLATION: 无法孤立勾选下游 ${did}，其上游依赖 ${up} 未勾选`,
+        }
+      }
+    }
+  }
+  return null
+}
+
+function hasMatchingBaseDriftWaiver(
+  waivers: ReadonlyArray<{ kind: string; target: string }>,
+  deliverableId: string,
+  actualBaseCommit?: string | null,
+): boolean {
+  const exactTarget = actualBaseCommit ? `${deliverableId}:${actualBaseCommit}` : null
+  return waivers.some(
+    (w) =>
+      w.kind === 'base_drift' &&
+      (w.target === deliverableId || (exactTarget !== null && w.target === exactTarget)),
+  )
+}
+
+function buildSpawnDrafts(opts: {
+  detail?: InitiativeDetailResponse | null
+  preview?: InitiativePlanPreviewResponse | null
+  proposedDeliverables?: PlanDeliverableNode[] | null
+  proposedGates?: PlanGateNode[] | null
+  proposedTickets?: InitiativeDetailResponse['proposedTickets']
+}): {
+  isDeliverableMode: boolean
+  deliverables: SpawnDeliverableDraft[]
+  gates: PlanGateNode[]
+  wave1DeliverableIds: string[]
+  worktreePreflight: WorktreePreflightResult | null
+  plannedBaseCommit: string | null
+  planGraphIssues: PlanGraphIssue[]
+  tasks: InitiativeSpawnTaskInput[]
+} {
+  const { detail, preview, proposedDeliverables, proposedGates, proposedTickets } = opts
+  const existingDeliverables = detail?.deliverables ?? []
+  const satisfiedIds = new Set(
+    existingDeliverables
+      .filter((d) => d.status === 'spawned' || d.status === 'merged')
+      .map((d) => d.deliverableId),
+  )
+  const driftMap = preview?.preflight?.baseDriftByDeliverable ?? {}
+  const allWaivers = [...(preview?.waivers ?? []), ...(detail?.waivers ?? [])]
+
+  const graphDeliverables =
+    preview?.graph?.deliverables ??
+    (detail?.planGraph?.ok ? detail.planGraph.deliverables : null) ??
+    (proposedDeliverables && proposedDeliverables.length > 0 ? proposedDeliverables : null)
+
+  const gates: PlanGateNode[] =
+    preview?.graph?.gates ??
+    (detail?.planGraph?.ok ? detail.planGraph.gates : null) ??
+    (proposedGates && proposedGates.length > 0 ? proposedGates : [])
+
+  const planGraphIssues: PlanGraphIssue[] =
+    preview?.issues && preview.issues.length > 0
+      ? preview.issues
+      : detail?.planGraph && !detail.planGraph.ok
+        ? detail.planGraph.issues
+        : []
+
+  if (graphDeliverables && graphDeliverables.length > 0) {
+    const drafts: SpawnDeliverableDraft[] = graphDeliverables.map((d) => ({
+      deliverableId: d.id,
+      title: `${d.id}: ${d.summary}`,
+      summary: d.summary,
+      scope: d.summary,
+      humanNarrowing: '',
+      selected: true,
+      tasks: d.taskIds ?? [],
+      dependsOn: d.dependsOn ?? [],
+      gateAfter: d.gateAfter ?? null,
+      expectedWriteSet: d.expectedWriteSet ?? [],
+      protectedFiles: d.protectedFiles ?? [],
+      allowedTestPaths: d.allowedTestPaths ?? [],
+      verifyCommands: d.verifyCommands ?? [],
+      alreadySatisfied: satisfiedIds.has(d.id),
+      baseDrift: driftMap[d.id] ?? null,
+      baseDriftWaived:
+        driftMap[d.id]?.state === 'conflicting_drift'
+          ? hasMatchingBaseDriftWaiver(allWaivers, d.id, driftMap[d.id]?.actualBaseCommit)
+          : false,
+    }))
+    const wave1 =
+      preview?.wave1DeliverableIds && preview.wave1DeliverableIds.length > 0
+        ? preview.wave1DeliverableIds
+        : drafts
+            .filter((d) => d.dependsOn.length === 0)
+            .map((d) => d.deliverableId)
+    return {
+      isDeliverableMode: true,
+      deliverables: drafts,
+      gates,
+      wave1DeliverableIds: wave1,
+      worktreePreflight: preview?.preflight?.worktree ?? null,
+      plannedBaseCommit: preview?.preflight?.plannedBaseCommit ?? null,
+      planGraphIssues,
+      tasks: drafts.map((d) => ({
+        deliverableId: d.deliverableId,
+        title: d.title,
+        scope: d.scope,
+        selected: d.selected,
+      })),
+    }
+  }
+
+  const ticketsSource = proposedTickets ?? detail?.proposedTickets ?? []
+  const hasDeliverableIds = ticketsSource.some((t) => Boolean(t.deliverableId))
+  if (hasDeliverableIds) {
+    const drafts: SpawnDeliverableDraft[] = ticketsSource.map((t, idx) => {
+      const did = t.deliverableId ?? `D-${String(idx + 1).padStart(3, '0')}`
+      return {
+        deliverableId: did,
+        title: t.title,
+        summary: t.scope,
+        scope: t.scope,
+        humanNarrowing: '',
+        selected: t.selected,
+        tasks: t.tasks ?? [],
+        dependsOn: t.dependsOn ?? [],
+        gateAfter: t.gateAfter ?? null,
+        expectedWriteSet: t.expectedWriteSet ?? [],
+        protectedFiles: t.protectedFiles ?? [],
+        allowedTestPaths: t.allowedTestPaths ?? [],
+        verifyCommands: t.verifyCommands ?? [],
+        alreadySatisfied: satisfiedIds.has(did),
+        baseDrift: driftMap[did] ?? null,
+        baseDriftWaived:
+          driftMap[did]?.state === 'conflicting_drift'
+            ? hasMatchingBaseDriftWaiver(allWaivers, did, driftMap[did]?.actualBaseCommit)
+            : false,
+      }
+    })
+    return {
+      isDeliverableMode: true,
+      deliverables: drafts,
+      gates,
+      wave1DeliverableIds:
+        preview?.wave1DeliverableIds ??
+        drafts.filter((d) => d.dependsOn.length === 0).map((d) => d.deliverableId),
+      worktreePreflight: preview?.preflight?.worktree ?? null,
+      plannedBaseCommit: preview?.preflight?.plannedBaseCommit ?? null,
+      planGraphIssues,
+      tasks: drafts.map((d) => ({
+        deliverableId: d.deliverableId,
+        title: d.title,
+        scope: d.scope,
+        selected: d.selected,
+      })),
+    }
+  }
+
+  return {
+    isDeliverableMode: false,
+    deliverables: [],
+    gates,
+    wave1DeliverableIds: [],
+    worktreePreflight: preview?.preflight?.worktree ?? null,
+    plannedBaseCommit: preview?.preflight?.plannedBaseCommit ?? null,
+    planGraphIssues,
+    tasks: ticketsSource.map((p) => ({
+      title: p.title,
+      scope: p.scope,
+      selected: p.selected,
+    })),
+  }
 }
 
 function activeSummariesToListItems(
@@ -189,6 +626,9 @@ function activeSummariesToListItems(
       docCount: a.docCount ?? prev?.docCount ?? 0,
       running: a.running ?? prev?.running ?? false,
       pendingApproval: a.pendingApproval,
+      pendingGateCount: a.pendingGateCount ?? prev?.pendingGateCount ?? 0,
+      behindBaseCount: a.behindBaseCount ?? prev?.behindBaseCount ?? 0,
+      blockedDeliverableCount: a.blockedDeliverableCount ?? prev?.blockedDeliverableCount ?? 0,
       ticketCount: a.ticketIds.length,
       ticketIds: a.ticketIds,
     }
@@ -298,6 +738,7 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
   })
   const [spawnModal, setSpawnModal] = useState<SpawnModalState>({
     open: false,
+    loadingPreview: false,
     submitting: false,
     repoKey: '',
     repository: '',
@@ -307,9 +748,50 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
     approvalId: '',
     docSha256: '',
     idempotencyId: '',
+    isDeliverableMode: false,
+    deliverables: [],
+    gates: [],
+    wave1DeliverableIds: [],
+    worktreePreflight: null,
+    plannedBaseCommit: null,
+    planGraphIssues: [],
     tasks: [],
     error: null,
+    errorCode: null,
   })
+  const [waiverModal, setWaiverModal] = useState<WaiverModalState>({
+    open: false,
+    submitting: false,
+    repoKey: '',
+    repository: '',
+    initiativeId: '',
+    slug: '',
+    kind: 'eval',
+    target: 'intent.md',
+    targetSha256: null,
+    idempotencyId: '',
+    error: null,
+    resultHeader: null,
+    createdWaiverId: null,
+  })
+  const [recoveryModal, setRecoveryModal] = useState<RecoveryModalState>({
+    open: false,
+    submitting: false,
+    repoKey: '',
+    repository: '',
+    initiativeId: '',
+    slug: '',
+    deliverable: null,
+    baseDrift: null,
+    upstreamOptions: [],
+    idempotencyId: '',
+    error: null,
+    preSpawn: false,
+    spawnReturnContext: null,
+  })
+  const [evalBusyByKey, setEvalBusyByKey] = useState<Record<string, boolean>>({})
+  const [gateBusyByKey, setGateBusyByKey] = useState<Record<string, boolean>>({})
+  const [docGateAlertByKey, setDocGateAlertByKey] = useState<Record<string, DocGateAlert>>({})
   const [addProjectModal, setAddProjectModal] = useState<AddProjectModalState>({
     open: false,
     loadingDefaults: false,
@@ -446,13 +928,17 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
                   : cur.initiatives
                 : [],
               debugTraces: tracesRes ? (tracesRes.traces ?? []) : cur.debugTraces,
+              usageByRole: {
+                ...cur.usageByRole,
+                ...(wb.tokens ?? {}),
+                ...(wb.usageByRole ?? {}),
+                ...(tracesRes?.usageByRole ?? {}),
+              },
             },
           }
         })
 
-        if (wb.tokens) {
-          lastTokensDigestRef.current[key] = `${wb.tokens.main}:${wb.tokens.worker}:${wb.tokens.design}`
-        }
+        lastTokensDigestRef.current[key] = computeTokensDigest(wb)
 
         if (wb.tickets.length > 0) {
           setReviewDraftsByKey((prev) => {
@@ -574,6 +1060,13 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
         for (const u of wbUpdates) {
           const d = ensure(u.repoKey)
           d.workbench = u.view
+          if (u.view.usageByRole || u.view.tokens) {
+            d.usageByRole = {
+              ...d.usageByRole,
+              ...(u.view.tokens ?? {}),
+              ...(u.view.usageByRole ?? {}),
+            }
+          }
           if (typeof u.view.latestActivitySeq === 'number' && u.view.latestActivitySeq > d.lastActivitySeq) {
             d.lastActivitySeq = u.view.latestActivitySeq
           }
@@ -648,6 +1141,8 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
                   runningTickets: v.tickets.filter((t) => t.status === 'running').length,
                   attentionCount: v.tickets.filter((t) => Boolean(t.question || t.attention)).length,
                   faultCount: v.faults.length,
+                  pendingGateCount: v.pendingGateCount ?? r.pendingGateCount ?? 0,
+                  behindBaseCount: v.behindBaseCount ?? r.behindBaseCount ?? 0,
                 }
               : {}),
             ...(initUpd
@@ -686,8 +1181,8 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
         )
         let tokensChanged = false
         for (const u of wbUpdates) {
-          if (u.repoKey === curKey && u.view.tokens) {
-            const dig = `${u.view.tokens.main}:${u.view.tokens.worker}:${u.view.tokens.design}`
+          if (u.repoKey === curKey && (u.view.tokens || u.view.usageByRole)) {
+            const dig = computeTokensDigest(u.view)
             if (lastTokensDigestRef.current[curKey] !== dig) {
               lastTokensDigestRef.current[curKey] = dig
               tokensChanged = true
@@ -707,7 +1202,13 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
                   const cur = prev[curKey] ?? emptyRepoData()
                   return {
                     ...prev,
-                    [curKey]: { ...cur, debugTraces: traces },
+                    [curKey]: {
+                      ...cur,
+                      debugTraces: traces,
+                      usageByRole: listRes.usageByRole
+                        ? { ...cur.usageByRole, ...listRes.usageByRole }
+                        : cur.usageByRole,
+                    },
                   }
                 })
                 const selectedId = selectedTraceByRepoRef.current[curKey]
@@ -877,6 +1378,11 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
 
   const canUseInitiatives = useMemo(
     () => hasInitiativesCapability(activeRepo, activeData.workbench),
+    [activeRepo, activeData.workbench],
+  )
+
+  const canUseMvp1 = useMemo(
+    () => hasMvp1Capability(activeRepo, activeData.workbench),
     [activeRepo, activeData.workbench],
   )
 
@@ -1351,15 +1857,89 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
     [activeRepo, api, canUseInitiatives, fetchInitiativeDetail, loadRepoData, pushToast],
   )
 
+  const previewInitiativePlan = useCallback(
+    async (repoKey: string, initiativeId: string): Promise<InitiativePlanPreviewResponse | null> => {
+      const targetRepo = reposRef.current.find((r) => r.repoKey === repoKey)
+      if (!hasMvp1Capability(targetRepo, repoData[repoKey]?.workbench)) return null
+      try {
+        const preview = await api.getInitiativePlanPreview(repoKey, initiativeId)
+        setRepoData((prev) => {
+          const cur = prev[repoKey] ?? emptyRepoData()
+          return {
+            ...prev,
+            [repoKey]: {
+              ...cur,
+              planPreviewByInit: {
+                ...cur.planPreviewByInit,
+                [initiativeId]: preview,
+                [preview.initiativeId]: preview,
+                [preview.slug]: preview,
+              },
+            },
+          }
+        })
+        return preview
+      } catch (err) {
+        if (err instanceof ApiError && err.code !== 'LEGACY_HOST') {
+          pushToast(`加载计划预检失败：${err.message}`)
+        }
+        return null
+      }
+    },
+    [api, pushToast, repoData],
+  )
+
+  const hydrateSpawnModalWithPreview = useCallback(
+    async (repoKey: string, initiativeId: string, detail?: InitiativeDetailResponse | null) => {
+      const targetRepo = reposRef.current.find((r) => r.repoKey === repoKey)
+      if (!hasMvp1Capability(targetRepo, repoData[repoKey]?.workbench)) return
+      setSpawnModal((prev) =>
+        prev.open && prev.initiativeId === initiativeId ? { ...prev, loadingPreview: true } : prev,
+      )
+      const preview = await previewInitiativePlan(repoKey, initiativeId)
+      setSpawnModal((prev) => {
+        if (!prev.open || prev.initiativeId !== initiativeId) return prev
+        if (!preview) return { ...prev, loadingPreview: false }
+        const built = buildSpawnDrafts({ detail, preview })
+        return {
+          ...prev,
+          loadingPreview: false,
+          isDeliverableMode: built.isDeliverableMode,
+          deliverables: built.deliverables,
+          gates: built.gates,
+          wave1DeliverableIds: built.wave1DeliverableIds,
+          worktreePreflight: built.worktreePreflight,
+          plannedBaseCommit: built.plannedBaseCommit,
+          planGraphIssues: built.planGraphIssues,
+          tasks: built.tasks,
+        }
+      })
+    },
+    [previewInitiativePlan, repoData],
+  )
+
+  const refreshSpawnPreview = useCallback(async () => {
+    if (!spawnModal.open) return
+    const detail = repoData[spawnModal.repoKey]?.initiativeDetails[spawnModal.initiativeId] ?? null
+    await hydrateSpawnModalWithPreview(spawnModal.repoKey, spawnModal.initiativeId, detail)
+  }, [hydrateSpawnModalWithPreview, repoData, spawnModal.initiativeId, spawnModal.open, spawnModal.repoKey])
+
   const approveInitiativeDoc = useCallback(
     async (initiativeId: string, docPath: string, sha256: string) => {
       if (!activeRepo || !canUseInitiatives) return
       const rk = activeRepo.repoKey
+      const alertKey = `${rk}::${initiativeId}::${docPath}`
       try {
         const res = await api.approveInitiativeDoc(rk, initiativeId, {
           repository: activeRepo.repository,
           docPath,
           sha256,
+        })
+        setDocGateAlertByKey((prev) => {
+          if (!(alertKey in prev)) return prev
+          const next = { ...prev }
+          delete next[alertKey]
+          return next
         })
         const updatedDetail = await fetchInitiativeDetail(rk, initiativeId)
         await loadRepoData(activeRepo)
@@ -1380,10 +1960,16 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
             )
             return
           }
-          const proposed = res.proposedTickets ?? updatedDetail?.proposedTickets ?? []
-          if (proposed.length > 0) {
+          const built = buildSpawnDrafts({
+            detail: updatedDetail,
+            proposedDeliverables: res.proposedDeliverables,
+            proposedGates: res.proposedGates,
+            proposedTickets: res.proposedTickets,
+          })
+          if (built.deliverables.length > 0 || built.tasks.length > 0) {
             setSpawnModal({
               open: true,
+              loadingPreview: canUseMvp1,
               submitting: false,
               repoKey: rk,
               repository: activeRepo.repository,
@@ -1393,28 +1979,73 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
               approvalId: res.approval.id,
               docSha256: res.approval.sha256,
               idempotencyId: createStableId('spawn'),
-              tasks: proposed.map((p) => ({
-                title: p.title,
-                scope: p.scope,
-                selected: p.selected,
-              })),
+              isDeliverableMode: built.isDeliverableMode,
+              deliverables: built.deliverables,
+              gates: built.gates,
+              wave1DeliverableIds: built.wave1DeliverableIds,
+              worktreePreflight: built.worktreePreflight,
+              plannedBaseCommit: built.plannedBaseCommit,
+              planGraphIssues: built.planGraphIssues,
+              tasks: built.tasks,
               error: null,
+              errorCode: null,
             })
+            if (canUseMvp1) {
+              void hydrateSpawnModalWithPreview(rk, initiativeId, updatedDetail)
+            }
           }
         }
       } catch (err) {
-        if (err instanceof ApiError && err.code === 'DOC_HASH_MISMATCH') {
-          pushToast('文档已发生变更，请刷新核对最新内容后再批准')
-          await fetchInitiativeDetail(rk, initiativeId)
-        } else if (err instanceof ApiError && err.code === 'INVALID_PLAN_APPROVAL_TARGET') {
-          pushToast('规划文档必须按聚合规划包 (__plan_bundle__) 统一批准')
-          await fetchInitiativeDetail(rk, initiativeId)
-        } else {
-          pushToast(err instanceof Error ? err.message : '批准文档失败')
+        if (err instanceof ApiError) {
+          if (err.code === 'DOC_HASH_MISMATCH') {
+            pushToast('文档已发生变更，请刷新核对最新内容后再批准')
+            await fetchInitiativeDetail(rk, initiativeId)
+            return
+          }
+          if (err.code === 'INVALID_PLAN_APPROVAL_TARGET') {
+            pushToast('规划文档必须按聚合规划包 (__plan_bundle__) 统一批准')
+            await fetchInitiativeDetail(rk, initiativeId)
+            return
+          }
+          if (
+            [
+              'UPSTREAM_STAGE_REQUIRED',
+              'EVAL_REQUIRED',
+              'STRUCTURE_CHECK_FAILED',
+              'PYTHON_UNAVAILABLE',
+              'PLAN_GRAPH_INVALID',
+              'WAIVER_FORGED_OR_UNKNOWN',
+              'WAIVER_HASH_MISMATCH',
+              'WAIVER_HEADER_MALFORMED',
+            ].includes(err.code)
+          ) {
+            setDocGateAlertByKey((prev) => ({
+              ...prev,
+              [alertKey]: {
+                code: err.code,
+                message: err.message,
+                docPath,
+                sha256,
+              },
+            }))
+            pushToast(`${err.code}: ${err.message}`)
+            await fetchInitiativeDetail(rk, initiativeId)
+            return
+          }
         }
+        pushToast(err instanceof Error ? err.message : '批准文档失败')
       }
     },
-    [activeRepo, api, canUseInitiatives, fetchInitiativeDetail, loadRepoData, pushToast],
+    [
+      activeRepo,
+      api,
+      canUseInitiatives,
+      canUseMvp1,
+      fetchInitiativeDetail,
+      hydrateSpawnModalWithPreview,
+      loadRepoData,
+      pushToast,
+    ],
   )
 
   const openSpawnModalFromPlan = useCallback(() => {
@@ -1446,9 +2077,14 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
       )
       return
     }
-    const proposed = activeInitiativeDetail.proposedTickets ?? []
+    const cachedPreview = activeData.planPreviewByInit[activeInitiativeDetail.initiative.id] ?? null
+    const built = buildSpawnDrafts({
+      detail: activeInitiativeDetail,
+      preview: cachedPreview,
+    })
     setSpawnModal({
       open: true,
+      loadingPreview: canUseMvp1,
       submitting: false,
       repoKey: activeRepo.repoKey,
       repository: activeRepo.repository,
@@ -1458,54 +2094,615 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
       approvalId: bundleApproval.id,
       docSha256: bundleApproval.sha256,
       idempotencyId: createStableId('spawn'),
-      tasks: proposed.map((p) => ({
-        title: p.title,
-        scope: p.scope,
-        selected: p.selected,
-      })),
+      isDeliverableMode: built.isDeliverableMode,
+      deliverables: built.deliverables,
+      gates: built.gates,
+      wave1DeliverableIds: built.wave1DeliverableIds,
+      worktreePreflight: built.worktreePreflight,
+      plannedBaseCommit: built.plannedBaseCommit,
+      planGraphIssues: built.planGraphIssues,
+      tasks: built.tasks,
       error: null,
+      errorCode: null,
     })
-  }, [activeInitiativeDetail, activeRepo, pushToast])
+    if (canUseMvp1) {
+      void hydrateSpawnModalWithPreview(
+        activeRepo.repoKey,
+        activeInitiativeDetail.initiative.id,
+        activeInitiativeDetail,
+      )
+    }
+  }, [
+    activeData.planPreviewByInit,
+    activeInitiativeDetail,
+    activeRepo,
+    canUseMvp1,
+    hydrateSpawnModalWithPreview,
+    pushToast,
+  ])
 
   const closeSpawnModal = useCallback(() => {
-    setSpawnModal((prev) => ({ ...prev, open: false, submitting: false, error: null }))
+    setSpawnModal((prev) => ({
+      ...prev,
+      open: false,
+      loadingPreview: false,
+      submitting: false,
+      error: null,
+      errorCode: null,
+    }))
   }, [])
 
   const confirmSpawnTickets = useCallback(
-    async (tasks: InitiativeSpawnTaskInput[]) => {
+    async (submission: SpawnSubmissionPayload | InitiativeSpawnTaskInput[]) => {
       if (!spawnModal.open || spawnModal.submitting) return
-      const selectedCount = tasks.filter((t) => t.selected).length
-      if (selectedCount === 0) {
-        setSpawnModal((prev) => ({ ...prev, error: '请至少勾选 1 项待派生工单' }))
+      const normalized: SpawnSubmissionPayload = Array.isArray(submission)
+        ? { tasks: submission }
+        : submission
+
+      const guardrailFailure = validateSpawnSubmissionGuardrails(spawnModal, normalized)
+      if (guardrailFailure) {
+        setSpawnModal((prev) => ({
+          ...prev,
+          error: guardrailFailure.error,
+          errorCode: guardrailFailure.code,
+        }))
         return
       }
-      setSpawnModal((prev) => ({ ...prev, submitting: true, error: null }))
+
+      if (!spawnModal.isDeliverableMode) {
+        const selectedCount = (normalized.tasks ?? []).filter((t) => t.selected).length
+        if (selectedCount === 0) {
+          setSpawnModal((prev) => ({ ...prev, error: '请至少勾选 1 项待派生工单', errorCode: 'EMPTY_SELECTION' }))
+          return
+        }
+      }
+
+      setSpawnModal((prev) => ({ ...prev, submitting: true, error: null, errorCode: null }))
       try {
-        const res = await api.spawnInitiativeTickets(spawnModal.repoKey, spawnModal.initiativeId, {
-          repository: spawnModal.repository,
-          id: spawnModal.idempotencyId,
-          approvalId: spawnModal.approvalId,
-          tasks,
-        })
-        setSpawnModal((prev) => ({ ...prev, open: false, submitting: false, error: null }))
-        pushToast(`已派生 ${res.tickets.length} 张独立编码工单`)
+        const payload = spawnModal.isDeliverableMode
+          ? {
+              repository: spawnModal.repository,
+              id: spawnModal.idempotencyId,
+              approvalId: spawnModal.approvalId,
+              deliverables: normalized.deliverables,
+              ...(normalized.skipGates && normalized.skipGates.length > 0
+                ? { skipGates: normalized.skipGates }
+                : {}),
+            }
+          : {
+              repository: spawnModal.repository,
+              id: spawnModal.idempotencyId,
+              approvalId: spawnModal.approvalId,
+              tasks: normalized.tasks ?? [],
+            }
+        const res = await api.spawnInitiativeTickets(
+          spawnModal.repoKey,
+          spawnModal.initiativeId,
+          payload,
+        )
+        setSpawnModal((prev) => ({
+          ...prev,
+          open: false,
+          loadingPreview: false,
+          submitting: false,
+          error: null,
+          errorCode: null,
+        }))
+        const skippedNote =
+          res.skippedDeliverables && res.skippedDeliverables.length > 0
+            ? `（已排除 ${res.skippedDeliverables.length} 项）`
+            : ''
+        pushToast(`已派生 ${res.tickets.length} 张 Wave-1 编码工单${skippedNote}`)
         await fetchInitiativeDetail(spawnModal.repoKey, spawnModal.initiativeId)
         const targetRepo = reposRef.current.find((r) => r.repoKey === spawnModal.repoKey)
         if (targetRepo) await loadRepoData(targetRepo)
       } catch (err) {
+        const code = err instanceof ApiError ? err.code : null
         const msg =
           err instanceof ApiError && (err.code === 'APPROVAL_STALE' || err.code === 'APPROVAL_REQUIRED')
             ? `审批链未就绪或已失效（${err.code}）：${err.message}`
-            : err instanceof Error
-              ? err.message
-              : '派生工单失败'
-        setSpawnModal((prev) => ({ ...prev, submitting: false, error: msg }))
-        if (err instanceof ApiError && (err.code === 'APPROVAL_STALE' || err.code === 'APPROVAL_REQUIRED')) {
+            : err instanceof ApiError
+              ? `${err.code}: ${err.message}`
+              : err instanceof Error
+                ? err.message
+                : '派生工单失败'
+        setSpawnModal((prev) => ({ ...prev, submitting: false, error: msg, errorCode: code }))
+        if (
+          err instanceof ApiError &&
+          ['APPROVAL_STALE', 'APPROVAL_REQUIRED', 'BASE_DRIFT_CONFLICT', 'PLAN_GRAPH_INVALID'].includes(err.code)
+        ) {
           await fetchInitiativeDetail(spawnModal.repoKey, spawnModal.initiativeId)
         }
       }
     },
     [api, fetchInitiativeDetail, loadRepoData, pushToast, spawnModal],
+  )
+
+  const openWaiverModal = useCallback(
+    (opts: {
+      initiativeId: string
+      slug: string
+      kind: InitiativeWaiverKind
+      target: string
+      targetSha256?: string | null
+    }) => {
+      if (!activeRepo || !canUseMvp1) {
+        pushToast('当前宿主不支持 MVP-1 显式豁免命令')
+        return
+      }
+      setWaiverModal({
+        open: true,
+        submitting: false,
+        repoKey: activeRepo.repoKey,
+        repository: activeRepo.repository,
+        initiativeId: opts.initiativeId,
+        slug: opts.slug,
+        kind: opts.kind,
+        target: opts.target,
+        targetSha256: opts.targetSha256 ?? null,
+        idempotencyId: createStableId('waive'),
+        error: null,
+        resultHeader: null,
+        createdWaiverId: null,
+      })
+    },
+    [activeRepo, canUseMvp1, pushToast],
+  )
+
+  const closeWaiverModal = useCallback(() => {
+    setWaiverModal((prev) =>
+      prev.submitting
+        ? prev
+        : { ...prev, open: false, error: null, resultHeader: null, createdWaiverId: null },
+    )
+  }, [])
+
+  const submitWaiver = useCallback(
+    async (input: {
+      kind: InitiativeWaiverKind
+      target: string
+      targetSha256?: string | null
+      reason: string
+    }) => {
+      if (!waiverModal.open || waiverModal.submitting) return
+      const trimmedReason = input.reason.trim()
+      if (!trimmedReason) {
+        setWaiverModal((prev) => ({ ...prev, error: '请填写显式豁免理由（用于审计留痕）' }))
+        return
+      }
+      setWaiverModal((prev) => ({ ...prev, submitting: true, error: null }))
+      try {
+        const res = await api.waiveInitiative(waiverModal.repoKey, waiverModal.initiativeId, {
+          repository: waiverModal.repository,
+          id: waiverModal.idempotencyId,
+          kind: input.kind,
+          target: input.target,
+          ...(input.targetSha256 ? { targetSha256: input.targetSha256 } : {}),
+          reason: trimmedReason,
+        })
+        const headerText = formatWaiverHeader(res.header)
+        setDocGateAlertByKey((prev) => {
+          const next = { ...prev }
+          for (const k of Object.keys(next)) {
+            if (k.startsWith(`${waiverModal.repoKey}::${waiverModal.initiativeId}::`)) {
+              delete next[k]
+            }
+          }
+          return next
+        })
+        pushToast(`已记录人工豁免 (${res.waiver.kind}: ${res.waiver.target})`)
+        await fetchInitiativeDetail(waiverModal.repoKey, waiverModal.initiativeId)
+        const targetRepo = reposRef.current.find((r) => r.repoKey === waiverModal.repoKey)
+        if (targetRepo) await loadRepoData(targetRepo)
+        if (headerText) {
+          setWaiverModal((prev) => ({
+            ...prev,
+            submitting: false,
+            error: null,
+            resultHeader: headerText,
+            createdWaiverId: res.waiver.id,
+          }))
+        } else {
+          setWaiverModal((prev) => ({
+            ...prev,
+            open: false,
+            submitting: false,
+            error: null,
+            resultHeader: null,
+            createdWaiverId: null,
+          }))
+        }
+      } catch (err) {
+        const msg =
+          err instanceof ApiError
+            ? `${err.code}: ${err.message}`
+            : err instanceof Error
+              ? err.message
+              : '记录豁免失败'
+        setWaiverModal((prev) => ({ ...prev, submitting: false, error: msg }))
+      }
+    },
+    [api, fetchInitiativeDetail, loadRepoData, pushToast, waiverModal],
+  )
+
+  const runInitiativeEval = useCallback(
+    async (
+      initiativeId: string,
+      docPath: 'intent.md' | 'spec.md' | '__plan_bundle__',
+      opts: { autoRevise?: boolean } = {},
+    ) => {
+      if (!activeRepo || !canUseMvp1) {
+        pushToast('当前宿主不支持 MVP-1 冷上下文评测')
+        return
+      }
+      const rk = activeRepo.repoKey
+      const busyKey = `${rk}::${initiativeId}::${docPath}`
+      if (evalBusyByKey[busyKey]) return
+      setEvalBusyByKey((prev) => ({ ...prev, [busyKey]: true }))
+      try {
+        const res = await api.runInitiativeEval(rk, initiativeId, {
+          repository: activeRepo.repository,
+          id: createStableId('eval'),
+          docPath,
+          autoRevise: opts.autoRevise ?? true,
+        })
+        setDocGateAlertByKey((prev) => {
+          if (!(busyKey in prev)) return prev
+          const next = { ...prev }
+          delete next[busyKey]
+          return next
+        })
+        if (res.status === 'ready') {
+          pushToast(
+            `冷评测通过 READY (${res.eval.score ?? '—'}/100 · R${res.roundsUsed}/${res.maxRounds})`,
+          )
+        } else if (res.status === 'needs_human_decision') {
+          pushToast(`冷评测停机等待人工裁决 (${res.eval.blockerClass})`)
+        } else if (res.status === 'infra_error') {
+          pushToast(`冷评测基础设施异常 (infra_error)，未计入返修轮次`)
+        } else {
+          pushToast(
+            `冷评测结论 ${res.eval.verdict} (${res.eval.score ?? '—'}/100 · R${res.roundsUsed}/${res.maxRounds})`,
+          )
+        }
+        await fetchInitiativeDetail(rk, initiativeId)
+        await loadRepoData(activeRepo)
+      } catch (err) {
+        if (
+          err instanceof ApiError &&
+          ['STRUCTURE_CHECK_FAILED', 'PYTHON_UNAVAILABLE', 'PLAN_GRAPH_INVALID'].includes(err.code)
+        ) {
+          setDocGateAlertByKey((prev) => ({
+            ...prev,
+            [busyKey]: {
+              code: err.code,
+              message: err.message,
+              docPath,
+              sha256: '',
+            },
+          }))
+        }
+        pushToast(
+          err instanceof ApiError
+            ? `${err.code}: ${err.message}`
+            : err instanceof Error
+              ? err.message
+              : '运行冷评测失败',
+        )
+      } finally {
+        setEvalBusyByKey((prev) => {
+          const next = { ...prev }
+          delete next[busyKey]
+          return next
+        })
+      }
+    },
+    [activeRepo, api, canUseMvp1, evalBusyByKey, fetchInitiativeDetail, loadRepoData, pushToast],
+  )
+
+  const approveInitiativeGate = useCallback(
+    async (
+      initiativeId: string,
+      gateId: string,
+      opts: { revisionId?: string; planBundleSha256?: string; note?: string } = {},
+    ) => {
+      if (!activeRepo || !canUseMvp1) {
+        pushToast('当前宿主不支持 MVP-1 GATE 审批')
+        return
+      }
+      const rk = activeRepo.repoKey
+      const busyKey = `${rk}::${initiativeId}::${gateId}`
+      if (gateBusyByKey[busyKey]) return
+      setGateBusyByKey((prev) => ({ ...prev, [busyKey]: true }))
+      try {
+        const res = await api.approveInitiativeGate(rk, initiativeId, {
+          repository: activeRepo.repository,
+          id: createStableId('gate'),
+          gateId,
+          ...(opts.revisionId ? { revisionId: opts.revisionId } : {}),
+          ...(opts.planBundleSha256 ? { planBundleSha256: opts.planBundleSha256 } : {}),
+          ...(opts.note?.trim() ? { note: opts.note.trim() } : {}),
+        })
+        if (res.completed) {
+          pushToast(`已批准 ${gateId} · 全部交付单元已完成，主题自动推进至 completed`)
+        } else if (res.unlockedDeliverables.length > 0) {
+          const unlocked = res.unlockedDeliverables.map((u) => u.deliverableId).join(', ')
+          pushToast(`已批准 ${gateId} · 自动解锁下游 ${unlocked}`)
+        } else {
+          pushToast(`已批准 ${gateId}`)
+        }
+        await fetchInitiativeDetail(rk, initiativeId)
+        await loadRepoData(activeRepo)
+      } catch (err) {
+        pushToast(
+          err instanceof ApiError
+            ? `${err.code}: ${err.message}`
+            : err instanceof Error
+              ? err.message
+              : `批准 ${gateId} 失败`,
+        )
+      } finally {
+        setGateBusyByKey((prev) => {
+          const next = { ...prev }
+          delete next[busyKey]
+          return next
+        })
+      }
+    },
+    [activeRepo, api, canUseMvp1, fetchInitiativeDetail, gateBusyByKey, loadRepoData, pushToast],
+  )
+
+  const openRecoveryModal = useCallback(
+    (opts: {
+      initiativeId: string
+      slug: string
+      deliverable: InitiativeDeliverable
+      baseDrift?: BaseDriftResult | null
+      upstreamOptions?: string[]
+      preSpawn?: boolean
+      spawnReturnContext?: {
+        initiativeTitle: string
+        approvalId: string
+        docSha256: string
+      } | null
+    }) => {
+      if (!activeRepo || !canUseMvp1) {
+        pushToast('当前宿主不支持 MVP-1 交付恢复命令')
+        return
+      }
+      const detail = repoData[activeRepo.repoKey]?.initiativeDetails[opts.initiativeId]
+      const isPersisted = Boolean(
+        detail?.deliverables?.some(
+          (d) =>
+            d.deliverableId === opts.deliverable.deliverableId &&
+            (!opts.deliverable.revisionId || d.revisionId === opts.deliverable.revisionId) &&
+            (!opts.deliverable.planBundleSha256 ||
+              d.planBundleSha256 === opts.deliverable.planBundleSha256),
+        ),
+      )
+      const isPreSpawn = opts.preSpawn !== undefined ? opts.preSpawn && !isPersisted : !isPersisted
+      setRecoveryModal({
+        open: true,
+        submitting: false,
+        repoKey: activeRepo.repoKey,
+        repository: activeRepo.repository,
+        initiativeId: opts.initiativeId,
+        slug: opts.slug,
+        deliverable: opts.deliverable,
+        baseDrift: opts.baseDrift ?? null,
+        upstreamOptions: opts.upstreamOptions ?? opts.deliverable.dependsOn ?? [],
+        idempotencyId: createStableId(isPreSpawn ? 'waive' : 'rec'),
+        error: null,
+        preSpawn: isPreSpawn,
+        spawnReturnContext: isPreSpawn ? (opts.spawnReturnContext ?? null) : null,
+      })
+    },
+    [activeRepo, canUseMvp1, pushToast, repoData],
+  )
+
+  const closeRecoveryModal = useCallback(() => {
+    setRecoveryModal((prev) => (prev.submitting ? prev : { ...prev, open: false, error: null }))
+  }, [])
+
+  const submitDeliverableRecovery = useCallback(
+    async (input: {
+      action: DeliverableRecoveryAction
+      upstreamDeliverableId?: string
+      reason?: string
+    }) => {
+      if (!recoveryModal.open || recoveryModal.submitting || !recoveryModal.deliverable) return
+      const needsReason = input.action === 'waive_dependency' || input.action === 'waive_base_drift'
+      const trimmedReason = input.reason?.trim() ?? ''
+      if (needsReason && !trimmedReason) {
+        setRecoveryModal((prev) => ({
+          ...prev,
+          error: '该恢复操作须填写明确人工裁决理由以便审计留痕',
+        }))
+        return
+      }
+
+      const reopenSpawnAfterPreSpawn = (
+        detail: InitiativeDetailResponse | null,
+        preview: InitiativePlanPreviewResponse | null,
+      ) => {
+        const ctx = recoveryModal.spawnReturnContext
+        if (!ctx) return
+        const built = buildSpawnDrafts({ detail, preview })
+        setSpawnModal({
+          open: true,
+          loadingPreview: false,
+          submitting: false,
+          repoKey: recoveryModal.repoKey,
+          repository: recoveryModal.repository,
+          initiativeId: recoveryModal.initiativeId,
+          initiativeTitle: ctx.initiativeTitle,
+          slug: recoveryModal.slug,
+          approvalId: ctx.approvalId,
+          docSha256: ctx.docSha256,
+          idempotencyId: createStableId('spawn'),
+          isDeliverableMode: built.isDeliverableMode,
+          deliverables: built.deliverables,
+          gates: built.gates,
+          wave1DeliverableIds: built.wave1DeliverableIds,
+          worktreePreflight: built.worktreePreflight,
+          plannedBaseCommit: built.plannedBaseCommit,
+          planGraphIssues: built.planGraphIssues,
+          tasks: built.tasks,
+          error: null,
+          errorCode: null,
+        })
+      }
+
+      // Pre-spawn preview conflict (not yet persisted in host_initiative_deliverables):
+      // never call /deliverable-recover on a synthetic deliverable!
+      if (recoveryModal.preSpawn) {
+        const delId = recoveryModal.deliverable.deliverableId
+        if (input.action === 'reopen_design') {
+          setRecoveryModal((prev) => ({
+            ...prev,
+            open: false,
+            submitting: false,
+            error: null,
+            preSpawn: false,
+            spawnReturnContext: null,
+          }))
+          setActiveTab('doc')
+          setInspectorOpen(true)
+          if (typeof window !== 'undefined') {
+            window.setTimeout(() => {
+              const el = document.querySelector<HTMLTextAreaElement>(
+                '[data-testid="initiative-followup-input"]',
+              )
+              el?.focus()
+            }, 0)
+          }
+          pushToast(
+            `已返回探索设计面板，请在主题消息框说明基线变更交由 Design 重新评估 (${delId})`,
+          )
+          return
+        }
+
+        if (input.action === 'retry_unlock') {
+          setRecoveryModal((prev) => ({ ...prev, submitting: true, error: null }))
+          try {
+            const [updatedDetail, refreshedPreview] = await Promise.all([
+              fetchInitiativeDetail(recoveryModal.repoKey, recoveryModal.initiativeId),
+              previewInitiativePlan(recoveryModal.repoKey, recoveryModal.initiativeId),
+            ])
+            setRecoveryModal((prev) => ({
+              ...prev,
+              open: false,
+              submitting: false,
+              error: null,
+              preSpawn: false,
+              spawnReturnContext: null,
+            }))
+            reopenSpawnAfterPreSpawn(updatedDetail, refreshedPreview)
+            pushToast(`已重新执行计划预检与远端基线检测 (${delId})`)
+          } catch (err) {
+            const msg =
+              err instanceof ApiError
+                ? `${err.code}: ${err.message}`
+                : err instanceof Error
+                  ? err.message
+                  : '重新预检失败'
+            setRecoveryModal((prev) => ({ ...prev, submitting: false, error: msg }))
+          }
+          return
+        }
+
+        if (input.action === 'waive_base_drift') {
+          setRecoveryModal((prev) => ({ ...prev, submitting: true, error: null }))
+          try {
+            const actualBaseCommit = recoveryModal.baseDrift?.actualBaseCommit?.trim() || ''
+            const waiverTarget = actualBaseCommit ? `${delId}:${actualBaseCommit}` : delId
+            await api.waiveInitiative(recoveryModal.repoKey, recoveryModal.initiativeId, {
+              repository: recoveryModal.repository,
+              id: recoveryModal.idempotencyId,
+              kind: 'base_drift',
+              target: waiverTarget,
+              reason: trimmedReason,
+            })
+            const [updatedDetail, refreshedPreview] = await Promise.all([
+              fetchInitiativeDetail(recoveryModal.repoKey, recoveryModal.initiativeId),
+              previewInitiativePlan(recoveryModal.repoKey, recoveryModal.initiativeId),
+            ])
+            const targetRepo = reposRef.current.find((r) => r.repoKey === recoveryModal.repoKey)
+            if (targetRepo) await loadRepoData(targetRepo)
+            setRecoveryModal((prev) => ({
+              ...prev,
+              open: false,
+              submitting: false,
+              error: null,
+              preSpawn: false,
+              spawnReturnContext: null,
+            }))
+            reopenSpawnAfterPreSpawn(updatedDetail, refreshedPreview)
+            pushToast(`已记录基线冲突豁免 (${waiverTarget})，已刷新预检，可继续派单`)
+          } catch (err) {
+            const msg =
+              err instanceof ApiError
+                ? `${err.code}: ${err.message}`
+                : err instanceof Error
+                  ? err.message
+                  : '记录基线冲突豁免失败'
+            setRecoveryModal((prev) => ({ ...prev, submitting: false, error: msg }))
+          }
+          return
+        }
+
+        setRecoveryModal((prev) => ({
+          ...prev,
+          error: `首次派单前不支持 ${input.action} 恢复动作，请先完成基线豁免、重新预检或回退 Design。`,
+        }))
+        return
+      }
+
+      setRecoveryModal((prev) => ({ ...prev, submitting: true, error: null }))
+      try {
+        const res = await api.recoverDeliverable(
+          recoveryModal.repoKey,
+          recoveryModal.initiativeId,
+          {
+            repository: recoveryModal.repository,
+            id: recoveryModal.idempotencyId,
+            deliverableId: recoveryModal.deliverable.deliverableId,
+            action: input.action,
+            ...(input.upstreamDeliverableId
+              ? { upstreamDeliverableId: input.upstreamDeliverableId }
+              : {}),
+            ...(trimmedReason ? { reason: trimmedReason } : {}),
+            ...(recoveryModal.deliverable.revisionId
+              ? { revisionId: recoveryModal.deliverable.revisionId }
+              : {}),
+          },
+        )
+        setRecoveryModal((prev) => ({
+          ...prev,
+          open: false,
+          submitting: false,
+          error: null,
+          preSpawn: false,
+          spawnReturnContext: null,
+        }))
+        pushToast(
+          res.note ||
+            `已执行恢复操作 ${input.action} (${recoveryModal.deliverable.deliverableId})`,
+        )
+        await fetchInitiativeDetail(recoveryModal.repoKey, recoveryModal.initiativeId)
+        const targetRepo = reposRef.current.find((r) => r.repoKey === recoveryModal.repoKey)
+        if (targetRepo) await loadRepoData(targetRepo)
+      } catch (err) {
+        const msg =
+          err instanceof ApiError
+            ? `${err.code}: ${err.message}`
+            : err instanceof Error
+              ? err.message
+              : '执行恢复操作失败'
+        setRecoveryModal((prev) => ({ ...prev, submitting: false, error: msg }))
+      }
+    },
+    [api, fetchInitiativeDetail, loadRepoData, previewInitiativePlan, pushToast, recoveryModal],
   )
 
   const archiveInitiative = useCallback(
@@ -1965,7 +3162,7 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
   )
 
   const setRoleModel = useCallback(
-    async (role: 'main' | 'worker' | 'design', model: string) => {
+    async (role: Role, model: string) => {
       if (!activeRepo) return
       try {
         const res = await api.setRoleModel(activeRepo.repoKey, activeRepo.repository, role, model)
@@ -2311,7 +3508,13 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
           const cur = prev[repoKey] ?? emptyRepoData()
           return {
             ...prev,
-            [repoKey]: { ...cur, debugTraces: traces },
+            [repoKey]: {
+              ...cur,
+              debugTraces: traces,
+              usageByRole: listRes.usageByRole
+                ? { ...cur.usageByRole, ...listRes.usageByRole }
+                : cur.usageByRole,
+            },
           }
         })
         const matched = focusTraceId
@@ -2451,6 +3654,7 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
     activeRepo,
     activeData,
     canUseInitiatives,
+    canUseMvp1,
     activeTicket,
     activeInitiativeSummary,
     activeInitiativeDetail,
@@ -2468,6 +3672,7 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
     changesLoading,
     fetchTicketChanges,
     fetchInitiativeDetail,
+    previewInitiativePlan,
     sidebarOpen,
     setSidebarOpen,
     inspectorOpen,
@@ -2490,9 +3695,23 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
     sendInitiativeFollowup,
     approveInitiativeDoc,
     openSpawnModalFromPlan,
+    refreshSpawnPreview,
     spawnModal,
     closeSpawnModal,
     confirmSpawnTickets,
+    waiverModal,
+    openWaiverModal,
+    closeWaiverModal,
+    submitWaiver,
+    recoveryModal,
+    openRecoveryModal,
+    closeRecoveryModal,
+    submitDeliverableRecovery,
+    runInitiativeEval,
+    approveInitiativeGate,
+    evalBusyByKey,
+    gateBusyByKey,
+    docGateAlertByKey,
     archiveInitiative,
     loadTrace,
     getStagedComments,

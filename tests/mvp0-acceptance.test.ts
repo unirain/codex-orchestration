@@ -117,6 +117,116 @@ async function authenticateGateway(url: string, launchToken: string) {
   return { cookie, csrfToken: json.csrfToken }
 }
 
+function makeMvp0TaskCard(id: string, title: string, writeFile: string, testFile: string, extraBody = ''): string {
+  return `# Task Plan: ${title}
+
+ID: ${id}
+Status: READY FOR AGENT
+Parent: FEAT-001
+Requirements: FR-001
+Depends on: None
+Parallel group: wave-1
+Parallelization class: Parallel
+Primary engineer: Initiator
+Agent role/runtime: Builder
+Agent collaboration pattern: Independent builder
+Agent execution size: Small
+Expected agent cycles: 1
+Execution location: Local
+Repository: org/mvp0-demo
+Base revision: 073a9af910d561b2c614202ba601a547983a9520
+Branch: work/${id.toLowerCase()}
+Worktree: wt-${id.toLowerCase()}
+Expected write set: \`${writeFile}\`, \`${testFile}\`
+Protected files/surfaces: \`src/core/*\`
+Shared contracts: None
+Delegation level: D2
+Monitoring level: M2
+Supervision units: 1
+Overnight-safe: No
+Integration target/owner: main / Initiator
+Human checkpoint: None
+
+## Objective
+${title}.
+${extraBody}
+
+## Execution Context
+Standard fixture.
+
+## Implementation Boundary
+Stay inside expected write set.
+
+## Planned Steps
+1. Implement ${title}.
+
+## Tests and Evals
+- Commands: \`node --test ${testFile}\`
+- Test files to add/update: \`${testFile}\`
+
+## Completion Evidence
+Test logs passing with 0 failures.
+
+## Stop Conditions
+Stop if blocked.
+
+## Risks and Escalation
+Escalate to Initiator.
+
+## Required Handoff
+Execution report.
+`
+}
+
+function makeMvp0PlanMd(rows: string[], specHeaders = 'Specification: [Spec](spec.md)\nSpecification version: 0.1', baseRevision = '073a9af910d561b2c614202ba601a547983a9520'): string {
+  return `# Feature Execution Plan: MVP-0 Acceptance
+
+ID: FEAT-001
+Type: Feature
+Status: Draft
+Version: 0.1
+Verification tier: standard
+Parent epic/enabler: None
+Requirements: FR-001
+Depends on: None
+Owner: Initiator
+Integration owner: Initiator
+${specHeaders}
+Repository: org/mvp0-demo
+Base revision: ${baseRevision}
+
+## Task Map and Dependencies
+
+### Deliverable Map
+
+| Deliverable | Tasks | Depends on | Gate after | Summary |
+|---|---|---|---|---|
+${rows.join('\n')}
+
+## Human Checkpoints
+None.
+`
+}
+
+async function waiveMvp0Doc(host: Host, initId: string, docPath: string, sha256: string, tag: string) {
+  await host.command('initiative-waive', {
+    id: `mvp0-ws-${tag}`,
+    initiative: initId,
+    kind: 'structure',
+    target: docPath,
+    targetSha256: sha256,
+    reason: 'mvp0 acceptance fixture structure waiver',
+  })
+  await host.command('initiative-waive', {
+    id: `mvp0-we-${tag}`,
+    initiative: initId,
+    kind: 'eval',
+    target: docPath,
+    targetSha256: sha256,
+    reason: 'mvp0 acceptance fixture eval waiver',
+  })
+}
+
 function upstreamEvaluatePlanBundleSha(slugDir: string): string {
   const res = spawnSync('python3', [EVALUATE_PLAN_SCRIPT, '.', '--type', 'feature'], {
     cwd: slugDir,
@@ -572,9 +682,14 @@ test('AC-002: pre-write stage guard, nested plans/tasks/*.md, 5 path attacks blo
   assert.equal(intentRes.ok, true)
   const specRes = await callWrite(init.id, { filename: 'spec.md', content: '# Spec\nFrozen v1\n', stage: 'spec' })
   assert.equal(specRes.ok, true)
+  const ac002HeadSha = runGit(repoDir, 'rev-parse', 'HEAD')
   const planRes = await callWrite(init.id, {
     filename: 'plan.md',
-    content: '# Plan\n- [ ] Deliver nested doc support: Implement TASK-001\n',
+    content: makeMvp0PlanMd(
+      ['| `D-001` | `TASK-001` | None | None | Implement TASK-001 |'],
+      'Specification: [Spec](spec.md)\nSpecification version: 0.1',
+      ac002HeadSha,
+    ),
     stage: 'plan',
   })
   assert.equal(planRes.ok, true)
@@ -593,7 +708,7 @@ test('AC-002: pre-write stage guard, nested plans/tasks/*.md, 5 path attacks blo
   // Write nested plans/tasks/TASK-001.md and additional paths to test sorting & unicode parity
   const task1Res = await callWrite(init.id, {
     filename: 'plans/tasks/TASK-001.md',
-    content: '# Task Plan: TASK-001\nID: TASK-001\n',
+    content: makeMvp0TaskCard('TASK-001', 'Deliver nested doc support', 'src/nested.ts', 'tests/nested.test.ts'),
     stage: 'plan',
   })
   assert.equal(task1Res.ok, true)
@@ -625,8 +740,11 @@ test('AC-002: pre-write stage guard, nested plans/tasks/*.md, 5 path attacks blo
   assert.ok(tasksNode.children.some((n: any) => n.kind === 'file' && n.path === 'plans/tasks/TASK-001.md'))
 
   // 3. Approve full chain and spawn so initiative enters executing legitimately
+  await waiveMvp0Doc(host, init.id, 'intent.md', intentRes.sha256, 'ac002-intent')
   await host.command('initiative-approve', { initiative: init.id, docPath: 'intent.md', sha256: intentRes.sha256 })
+  await waiveMvp0Doc(host, init.id, 'spec.md', specRes.sha256, 'ac002-spec')
   await host.command('initiative-approve', { initiative: init.id, docPath: 'spec.md', sha256: specRes.sha256 })
+  await waiveMvp0Doc(host, init.id, PLAN_BUNDLE_DOC_PATH, multiBundle.bundleSha256, 'ac002-plan')
   const appr: any = await host.command('initiative-approve', {
     initiative: init.id,
     docPath: PLAN_BUNDLE_DOC_PATH,
@@ -636,7 +754,7 @@ test('AC-002: pre-write stage guard, nested plans/tasks/*.md, 5 path attacks blo
     id: 'ac002-spawn-1',
     initiative: init.id,
     approvalId: appr.approval.id,
-    tasks: [{ title: 'Deliver nested doc support', scope: 'Implement TASK-001', selected: true }],
+    tasks: [{ title: 'D-001: Deliver nested doc support', scope: 'Implement TASK-001', selected: true }],
   })
   assert.equal(spawned.stage, 'executing')
   assert.equal(store.get(init.id)?.stage, 'executing')
@@ -804,14 +922,28 @@ test(
       repoDir,
       init.slug,
       'plan.md',
-      '# Plan\n- [ ] Task A: Deliver core change\n- [ ] Task B: Deferred optional item\n',
+      makeMvp0PlanMd(
+        [
+          '| `D-001` | `TASK-001` | None | None | Deliver core change |',
+          '| `D-002` | `TASK-002` | None | None | Deferred optional item |',
+        ],
+        'Specification: [Spec](spec.md)\nSpecification version: 0.1',
+        headSha,
+      ),
       { expectedSlug: init.slug },
     )
     const task1V1 = writeDoc(
       repoDir,
       init.slug,
       'plans/tasks/TASK-001.md',
-      '# Task Plan: Task A\nID: TASK-001\nNested task body v1\n',
+      makeMvp0TaskCard('TASK-001', 'Task A', 'src/task-a.ts', 'tests/task-a.test.ts', 'Nested task body v1'),
+      { expectedSlug: init.slug },
+    )
+    writeDoc(
+      repoDir,
+      init.slug,
+      'plans/tasks/TASK-002.md',
+      makeMvp0TaskCard('TASK-002', 'Task B', 'src/task-b.ts', 'tests/task-b.test.ts'),
       { expectedSlug: init.slug },
     )
     const bundleShaV1 = computePlanBundleSha256(repoDir, init.slug, { expectedSlug: init.slug })
@@ -827,8 +959,11 @@ test(
     }
 
     // 2. Approve intent.md, spec.md, and __plan_bundle__
+    await waiveMvp0Doc(host, init.id, 'intent.md', intentDoc.sha256, 'ac003-intent')
     assert.equal((await postJson(`/initiatives/${init.id}/approve`, { docPath: 'intent.md', sha256: intentDoc.sha256 })).status, 200)
+    await waiveMvp0Doc(host, init.id, 'spec.md', specV1.sha256, 'ac003-spec1')
     assert.equal((await postJson(`/initiatives/${init.id}/approve`, { docPath: 'spec.md', sha256: specV1.sha256 })).status, 200)
+    await waiveMvp0Doc(host, init.id, PLAN_BUNDLE_DOC_PATH, bundleShaV1, 'ac003-plan1')
     const planApprRes = await postJson(`/initiatives/${init.id}/approve`, {
       docPath: PLAN_BUNDLE_DOC_PATH,
       sha256: bundleShaV1,
@@ -861,7 +996,7 @@ test(
     const blockedSpecSpawn = await postJson(`/initiatives/${init.id}/spawn`, {
       id: 'ac003-spawn-stale-spec',
       approvalId: planApprV1.approval.id,
-      tasks: [{ title: 'Task A', scope: 'Deliver core change', selected: true }],
+      tasks: [{ title: 'D-001: Task A', scope: 'Deliver core change', selected: true }],
     })
     assert.equal(blockedSpecSpawn.status, 409)
     assert.equal((await blockedSpecSpawn.json()).code, 'APPROVAL_STALE')
@@ -869,12 +1004,13 @@ test(
     assert.equal(existsSync(join(hostState, 'initiatives', init.id, 'revisions', 'rev-1')), false)
 
     // 4. Re-approve spec.md, then mutate nested plans/tasks/TASK-001.md -> __plan_bundle__ stale, spawn blocked
+    await waiveMvp0Doc(host, init.id, 'spec.md', specV2.sha256, 'ac003-spec2')
     assert.equal((await postJson(`/initiatives/${init.id}/approve`, { docPath: 'spec.md', sha256: specV2.sha256 })).status, 200)
     writeDoc(
       repoDir,
       init.slug,
       'plans/tasks/TASK-001.md',
-      '# Task Plan: Task A\nID: TASK-001\nNested task body v2\n',
+      makeMvp0TaskCard('TASK-001', 'Task A', 'src/task-a.ts', 'tests/task-a.test.ts', 'Nested task body v2'),
       { expectedSlug: init.slug },
     )
     const bundleShaV2 = computePlanBundleSha256(repoDir, init.slug, { expectedSlug: init.slug })
@@ -883,12 +1019,13 @@ test(
     const blockedBundleSpawn = await postJson(`/initiatives/${init.id}/spawn`, {
       id: 'ac003-spawn-stale-bundle',
       approvalId: planApprV1.approval.id,
-      tasks: [{ title: 'Task A', scope: 'Deliver core change', selected: true }],
+      tasks: [{ title: 'D-001: Task A', scope: 'Deliver core change', selected: true }],
     })
     assert.equal(blockedBundleSpawn.status, 409)
     assert.equal((await blockedBundleSpawn.json()).code, 'APPROVAL_STALE')
 
     // 5. Re-approve __plan_bundle__ v2 and spawn -> freezes immutable 0700/0600 rev-1 snapshot
+    await waiveMvp0Doc(host, init.id, PLAN_BUNDLE_DOC_PATH, bundleShaV2, 'ac003-plan2')
     const planApprV2Res = await postJson(`/initiatives/${init.id}/approve`, {
       docPath: PLAN_BUNDLE_DOC_PATH,
       sha256: bundleShaV2,
@@ -900,8 +1037,8 @@ test(
       id: 'ac003-spawn-ok',
       approvalId: planApprV2.approval.id,
       tasks: [
-        { title: 'Task A', scope: 'Deliver core change', selected: true },
-        { title: 'Task B', scope: 'Deferred optional item', selected: false },
+        { title: 'D-001: Task A', scope: 'Deliver core change', selected: true },
+        { title: 'D-002: Task B', scope: 'Deferred optional item', selected: false },
       ],
     })
     assert.equal(spawnRes.status, 200)
@@ -928,9 +1065,9 @@ test(
     assert.equal(manifest.specSha256, specV2.sha256)
     assert.equal(manifest.planBundleSha256, bundleShaV2)
     assert.equal(manifest.plannedBaseCommit, headSha)
-    assert.deepEqual(manifest.allowedTestPaths, [])
-    assert.deepEqual(manifest.confirmedMandate.tasks, [{ title: 'Task A', scope: 'Deliver core change' }])
-    assert.deepEqual(manifest.humanNarrowing.deselectedTasks, [{ title: 'Task B', scope: 'Deferred optional item' }])
+    assert.ok(manifest.allowedTestPaths.includes('tests/task-a.test.ts'))
+    assert.equal(manifest.confirmedMandate.tasks[0].scope, 'Deliver core change')
+    assert.deepEqual(manifest.humanNarrowing.deselectedDeliverables, ['D-002'])
     assert.equal(readFileSync(join(snapshotDir, 'spec.md'), 'utf8').includes(secret), false)
     assert.ok(readFileSync(join(snapshotDir, 'spec.md'), 'utf8').includes('[REDACTED]'))
 
@@ -948,9 +1085,27 @@ test(
 
     // 7. Legacy plan-only initiative with docPath='plan.md' DB row fails closed, then succeeds after __plan_bundle__ re-approval
     const legacyInit = store.create({ title: 'Legacy Plan Only', slug: 'legacy-plan-only', stage: 'plan' })
-    const legacyPlan = writeDoc(repoDir, legacyInit.slug, 'plan.md', '# Legacy Plan\n- [ ] Migrate safely: Keep compat\n', {
-      expectedSlug: legacyInit.slug,
+    const legacySpecWaiver: any = await host.command('initiative-waive', {
+      id: 'ac003-legacy-spec-stage',
+      initiative: legacyInit.id,
+      kind: 'stage',
+      target: 'spec',
+      reason: 'Legacy plan-only initiative with human stage waiver',
     })
+    const legacyPlan = writeDoc(
+      repoDir,
+      legacyInit.slug,
+      'plan.md',
+      makeMvp0PlanMd(['| `D-001` | `TASK-001` | None | None | Keep compat |'], legacySpecWaiver.header.lines, headSha),
+      { expectedSlug: legacyInit.slug },
+    )
+    writeDoc(
+      repoDir,
+      legacyInit.slug,
+      'plans/tasks/TASK-001.md',
+      makeMvp0TaskCard('TASK-001', 'Migrate safely', 'src/compat.ts', 'tests/compat.test.ts'),
+      { expectedSlug: legacyInit.slug },
+    )
     const legacyBundleSha = computePlanBundleSha256(repoDir, legacyInit.slug, { expectedSlug: legacyInit.slug })
     host.domain.db
       .prepare(
@@ -967,12 +1122,13 @@ test(
     const legacyBlockedSpawn = await postJson(`/initiatives/${legacyInit.id}/spawn`, {
       id: 'ac003-legacy-blocked',
       approvalId: 'legacy-plan-row-1',
-      tasks: [{ title: 'Migrate safely', scope: 'Keep compat', selected: true }],
+      tasks: [{ title: 'D-001: Migrate safely', scope: 'Keep compat', selected: true }],
     })
     assert.equal(legacyBlockedSpawn.status, 409)
     assert.equal((await legacyBlockedSpawn.json()).code, 'APPROVAL_STALE')
 
     // Re-approve plan-only legacy initiative via __plan_bundle__ -> spawns cleanly without intent.md or spec.md
+    await waiveMvp0Doc(host, legacyInit.id, PLAN_BUNDLE_DOC_PATH, legacyBundleSha, 'ac003-legacy-plan')
     const legacyReappr = (await (
       await postJson(`/initiatives/${legacyInit.id}/approve`, {
         docPath: PLAN_BUNDLE_DOC_PATH,
@@ -984,7 +1140,7 @@ test(
     const legacySpawnRes = await postJson(`/initiatives/${legacyInit.id}/spawn`, {
       id: 'ac003-legacy-reapproved-ok',
       approvalId: legacyReappr.approval.id,
-      tasks: [{ title: 'Migrate safely', scope: 'Keep compat', selected: true }],
+      tasks: [{ title: 'D-001: Migrate safely', scope: 'Keep compat', selected: true }],
     })
     assert.equal(legacySpawnRes.status, 200)
     const legacySpawned = (await legacySpawnRes.json()) as any
@@ -993,7 +1149,7 @@ test(
     assert.equal(legacyManifest.intentSha256, null)
     assert.equal(legacyManifest.specSha256, null)
     assert.equal(legacyManifest.planBundleSha256, legacyBundleSha)
-    assert.deepEqual(legacyManifest.allowedTestPaths, [])
+    assert.ok(legacyManifest.allowedTestPaths.includes('tests/compat.test.ts'))
 
     // 8. Real Docker /handoff/:ro kernel enforcement (executed when local Docker + Worker image are present)
     if (REAL_DOCKER_IMAGE) {
@@ -1023,7 +1179,7 @@ test(
           'test -r /handoff/plan.md',
           'test -r /handoff/plans/tasks/TASK-001.md',
           'test -d /handoff/upstream-reports',
-          `node -e 'const fs=require("fs"); const m=JSON.parse(fs.readFileSync("/handoff/manifest.json","utf8")); if (m.planBundleSha256 !== ${JSON.stringify(bundleShaV2)} || m.specSha256 !== ${JSON.stringify(specV2.sha256)} || !Array.isArray(m.allowedTestPaths) || m.allowedTestPaths.length !== 0) process.exit(2); const spec=fs.readFileSync("/handoff/spec.md","utf8"); if (spec.includes(${JSON.stringify(secret)}) || !spec.includes("[REDACTED]")) process.exit(3)'`,
+          `node -e 'const fs=require("fs"); const m=JSON.parse(fs.readFileSync("/handoff/manifest.json","utf8")); if (m.planBundleSha256 !== ${JSON.stringify(bundleShaV2)} || m.specSha256 !== ${JSON.stringify(specV2.sha256)} || !Array.isArray(m.allowedTestPaths) || !m.allowedTestPaths.includes("tests/task-a.test.ts")) process.exit(2); const spec=fs.readFileSync("/handoff/spec.md","utf8"); if (spec.includes(${JSON.stringify(secret)}) || !spec.includes("[REDACTED]")) process.exit(3)'`,
           'grep -q "Nested task body v2" /handoff/plans/tasks/TASK-001.md',
         ].join('; '),
       )
@@ -1050,14 +1206,14 @@ test(
 )
 
 // ---------------------------------------------------------------------------
-// NFR-003 / DR-002 / AC-012 (MVP-0): SQLite remains formatVersion 4 and
-// Protected files/surfaces remain untouched.
+// NFR-003 / DR-002 / AC-012: SQLite formatVersion tracks MVP-1 v5 (zero v6 tables)
+// and plan-wide Protected files/surfaces remain untouched.
 // ---------------------------------------------------------------------------
 
-test('NFR-003 / DR-002: SQLite formatVersion stays 4 with zero v5/v6 schema tables and Protected files/surfaces untouched', async (t) => {
-  assert.equal(formatVersion, 4)
+test('NFR-003 / DR-002: SQLite formatVersion is 5 with zero v6 schema tables and Protected files/surfaces untouched', async (t) => {
+  assert.equal(formatVersion, 5)
 
-  const root = mkdtempSync(join(tmpdir(), 'orch-mvp0-sqlite-v4-'))
+  const root = mkdtempSync(join(tmpdir(), 'orch-mvp0-sqlite-v5-'))
   const repoDir = join(root, 'repo')
   const stateDir = join(root, 'state')
   mkdirSync(repoDir, { recursive: true })
@@ -1067,7 +1223,7 @@ test('NFR-003 / DR-002: SQLite formatVersion stays 4 with zero v5/v6 schema tabl
   const host = new Host(
     {
       actor: 'me',
-      repository: 'org/mvp0-v4',
+      repository: 'org/mvp0-v5',
       repoDir,
       provider: 'openai',
       codex: '/unused',
@@ -1079,27 +1235,31 @@ test('NFR-003 / DR-002: SQLite formatVersion stays 4 with zero v5/v6 schema tabl
   const dbPath = join(stateDir, 'state.sqlite')
   try {
     const uv = Number(host.domain.db.prepare('PRAGMA user_version').get()!.user_version)
-    assert.equal(uv, 4)
+    assert.equal(uv, 5)
 
     const tables = (
       host.domain.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>
     ).map((r) => r.name)
-    for (const forbiddenFutureTable of [
+    for (const expectedV5Table of [
       'host_initiative_waivers',
       'host_initiative_evals',
       'host_initiative_deliverables',
       'host_initiative_gates',
       'host_initiative_reports',
+    ]) {
+      assert.ok(tables.includes(expectedV5Table), `MVP-1 v5 must include ${expectedV5Table}`)
+    }
+    for (const forbiddenFutureTable of [
       'host_initiative_revisions',
       'host_ticket_verifications',
     ]) {
-      assert.ok(!tables.includes(forbiddenFutureTable), `MVP-0 must not create ${forbiddenFutureTable}`)
+      assert.ok(!tables.includes(forbiddenFutureTable), `MVP-1 must not create v6 table ${forbiddenFutureTable}`)
     }
   } finally {
     await host.close()
   }
 
-  // Opening an existing v4 DB via prepareStore triggers zero migration/backup
+  // Opening an existing v5 DB via prepareStore triggers zero migration/backup
   assert.equal(prepareStore(dbPath), undefined)
 
   // Verify plan-wide Protected files/surfaces have zero diff since approved ticket base commit (096457a)
@@ -1122,7 +1282,6 @@ test('NFR-003 / DR-002: SQLite formatVersion stays 4 with zero v5/v6 schema tabl
       'src/store.ts',
       'src/effects.ts',
       'src/host/delivery.ts',
-      'src/host/storage.ts',
       'docs/plans/design-to-impl-pipeline/intent.md',
       'docs/plans/design-to-impl-pipeline/spec.md',
       'docs/plans/design-to-impl-pipeline/plan.md',

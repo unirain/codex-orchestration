@@ -1,12 +1,26 @@
-import React, { useEffect, useMemo, useState } from 'react'
-import type {
-  AddProjectModalState,
-  ConflictModalState,
-  GrantModalState,
-  RemoveProjectModalState,
-  SpawnModalState,
+import React, { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  resolveDeliverableGraphMaps,
+  type AddProjectModalState,
+  type ConflictModalState,
+  type GrantModalState,
+  type RecoveryModalState,
+  type RemoveProjectModalState,
+  type SpawnDeliverableDraft,
+  type SpawnModalState,
+  type SpawnSubmissionPayload,
+  type WaiverModalState,
 } from '../state/useWorkbenchStore.ts'
-import type { AddRepoPayload, InitiativeSpawnTaskInput, RepoSummary } from '../types.ts'
+import {
+  PLAN_BUNDLE_DOC_PATH,
+  type AddRepoPayload,
+  type BaseDriftResult,
+  type DeliverableRecoveryAction,
+  type InitiativeDeliverable,
+  type InitiativeSpawnTaskInput,
+  type InitiativeWaiverKind,
+  type RepoSummary,
+} from '../types.ts'
 
 export interface GrantModalProps {
   modal: GrantModalState
@@ -259,19 +273,146 @@ export const ConflictModal: React.FC<ConflictModalProps> = ({
 export interface SpawnTicketsModalProps {
   modal: SpawnModalState
   onClose: () => void
-  onConfirm: (tasks: InitiativeSpawnTaskInput[]) => void
+  onConfirm: (submission: SpawnSubmissionPayload) => void
+  onRefreshPreview?: () => void
+  onResolveBaseDrift?: (deliverable: InitiativeDeliverable, baseDrift: BaseDriftResult | null) => void
 }
 
 const SpawnTicketsModalBody: React.FC<SpawnTicketsModalProps> = ({
   modal,
   onClose,
   onConfirm,
+  onRefreshPreview,
+  onResolveBaseDrift,
 }) => {
   const [draftTasks, setDraftTasks] = useState<InitiativeSpawnTaskInput[]>(() =>
     modal.tasks.map((t) => ({ ...t })),
   )
+  const [draftDeliverables, setDraftDeliverables] = useState<SpawnDeliverableDraft[]>(() =>
+    modal.deliverables.map((d) => ({ ...d })),
+  )
 
-  const selectedCount = draftTasks.filter((t) => t.selected).length
+  // Synchronously overlay live plan-preview metadata (baseDrift, boundaries, graph) onto user edits
+  const effectiveDeliverables = useMemo<SpawnDeliverableDraft[]>(() => {
+    if (!modal.isDeliverableMode) return []
+    if (modal.deliverables.length === 0) return draftDeliverables
+    const draftById = new Map(draftDeliverables.map((d) => [d.deliverableId, d]))
+    return modal.deliverables.map((incoming) => {
+      const cur = draftById.get(incoming.deliverableId)
+      if (!cur) return incoming
+      return {
+        ...incoming,
+        selected: cur.selected,
+        title: cur.title,
+        scope: cur.scope,
+        humanNarrowing: cur.humanNarrowing,
+      }
+    })
+  }, [draftDeliverables, modal.deliverables, modal.isDeliverableMode])
+
+  const graphMaps = useMemo(
+    () => resolveDeliverableGraphMaps(effectiveDeliverables, modal.gates),
+    [effectiveDeliverables, modal.gates],
+  )
+
+  const selectedDeliverableSet = useMemo(
+    () => new Set(effectiveDeliverables.filter((d) => d.selected).map((d) => d.deliverableId)),
+    [effectiveDeliverables],
+  )
+  const satisfiedDeliverableSet = useMemo(
+    () =>
+      new Set(effectiveDeliverables.filter((d) => d.alreadySatisfied).map((d) => d.deliverableId)),
+    [effectiveDeliverables],
+  )
+
+  const missingUpstreamsById = useMemo(() => {
+    const map: Record<string, string[]> = {}
+    for (const d of effectiveDeliverables) {
+      const ups = graphMaps.transitiveUpstreams[d.deliverableId] ?? []
+      map[d.deliverableId] = ups.filter(
+        (u) => !selectedDeliverableSet.has(u) && !satisfiedDeliverableSet.has(u),
+      )
+    }
+    return map
+  }, [
+    effectiveDeliverables,
+    graphMaps.transitiveUpstreams,
+    satisfiedDeliverableSet,
+    selectedDeliverableSet,
+  ])
+
+  const handleToggleDeliverable = (deliverableId: string, nextChecked: boolean) => {
+    if (nextChecked) {
+      const missing = missingUpstreamsById[deliverableId] ?? []
+      if (missing.length > 0) return
+      setDraftDeliverables((prev) => {
+        const base = prev.length > 0 ? prev : modal.deliverables.map((d) => ({ ...d }))
+        return base.map((d) => (d.deliverableId === deliverableId ? { ...d, selected: true } : d))
+      })
+      return
+    }
+    // Unchecking an upstream Deliverable automatically cascades & unchecks all dependent downstreams
+    const downstreams = new Set(graphMaps.transitiveDownstreams[deliverableId] ?? [])
+    setDraftDeliverables((prev) => {
+      const base = prev.length > 0 ? prev : modal.deliverables.map((d) => ({ ...d }))
+      return base.map((d) =>
+        d.deliverableId === deliverableId || downstreams.has(d.deliverableId)
+          ? { ...d, selected: false }
+          : d,
+      )
+    })
+  }
+
+  const selectedCount = modal.isDeliverableMode
+    ? effectiveDeliverables.filter((d) => d.selected).length
+    : draftTasks.filter((t) => t.selected).length
+
+  const wave1Set = useMemo(() => new Set(modal.wave1DeliverableIds), [modal.wave1DeliverableIds])
+  const selectedWave1Count = modal.isDeliverableMode
+    ? effectiveDeliverables.filter((d) => d.selected && wave1Set.has(d.deliverableId)).length
+    : selectedCount
+
+  const conflictingDeliverables = useMemo(
+    () =>
+      effectiveDeliverables.filter(
+        (d) => d.selected && d.baseDrift?.state === 'conflicting_drift' && !d.baseDriftWaived,
+      ),
+    [effectiveDeliverables],
+  )
+
+  const waivedConflictDrifts = useMemo(
+    () =>
+      effectiveDeliverables.filter(
+        (d) => d.selected && d.baseDrift?.state === 'conflicting_drift' && d.baseDriftWaived,
+      ),
+    [effectiveDeliverables],
+  )
+
+  const nonConflictingDrifts = useMemo(
+    () =>
+      effectiveDeliverables.filter(
+        (d) => d.selected && d.baseDrift?.state === 'non_conflicting_drift',
+      ),
+    [effectiveDeliverables],
+  )
+
+  const hasPlanGraphBlocker = modal.planGraphIssues.length > 0
+
+  const handleConfirm = () => {
+    if (modal.isDeliverableMode) {
+      onConfirm({
+        deliverables: effectiveDeliverables.map((d) => ({
+          deliverableId: d.deliverableId,
+          selected: d.selected,
+          title: d.title.trim() || `${d.deliverableId}: ${d.summary}`,
+          scope: d.scope.trim() || d.summary,
+          ...(d.humanNarrowing.trim() ? { humanNarrowing: d.humanNarrowing.trim() } : {}),
+        })),
+      })
+    } else {
+      onConfirm({ tasks: draftTasks })
+    }
+  }
 
   return (
     <div
@@ -284,9 +425,13 @@ const SpawnTicketsModalBody: React.FC<SpawnTicketsModalProps> = ({
         if (e.target === e.currentTarget && !modal.submitting) onClose()
       }}
     >
-      <div className="modal">
+      <div className="modal spawn-modal-wide">
         <div className="m-head">
-          <span id="spawn-modal-title">批准 Plan 并派生编码工单</span>
+          <span id="spawn-modal-title">
+            {modal.isDeliverableMode
+              ? '确认交付图谱与派单范围收敛（Deliverable / GATE）'
+              : '批准 Plan 并派生编码工单'}
+          </span>
           <button
             type="button"
             className="icon-btn"
@@ -299,78 +444,453 @@ const SpawnTicketsModalBody: React.FC<SpawnTicketsModalProps> = ({
         </div>
 
         <div className="m-body">
-          <div style={{ fontSize: 12.5, color: 'var(--text-2)' }}>
-            主题 <strong>{modal.initiativeTitle}</strong>（<code className="mono">{modal.slug}</code>）·{' '}
-            审批 <code className="mono">{modal.approvalId}</code> · SHA-256{' '}
-            <code className="mono">{modal.docSha256.slice(0, 12)}</code>
-            <br />
-            勾选并可微调待经 Engine 按 <code className="mono">explicit</code> 强度派生的编码工单：
+          <div className="spawn-meta-bar">
+            <div>
+              主题 <strong>{modal.initiativeTitle}</strong>（<code className="mono">{modal.slug}</code>）·
+              审批 <code className="mono">{modal.approvalId}</code> · Bundle{' '}
+              <code className="mono">{modal.docSha256.slice(0, 12)}</code>
+              {modal.plannedBaseCommit && (
+                <>
+                  {' '}
+                  · 基线 <code className="mono">{modal.plannedBaseCommit.slice(0, 7)}</code>
+                </>
+              )}
+            </div>
+            {modal.isDeliverableMode && (
+              <div className="spawn-meta-sub">
+                仅允许子集裁剪与收窄范围（写入 <code className="mono">humanNarrowing</code>）；写边界、受保护面与人工 <code className="mono">GATE</code> 强制只读锁定。
+              </div>
+            )}
           </div>
 
-          {modal.error && (
-            <div
-              style={{
-                padding: '8px 10px',
-                borderRadius: 6,
-                background: 'var(--red-bg)',
-                color: 'var(--red)',
-                fontSize: 12.5,
-              }}
-              data-testid="spawn-modal-error"
-            >
-              {modal.error}
+          {modal.loadingPreview && (
+            <div className="spawn-info-strip" data-testid="spawn-preview-loading">
+              <span className="spin" />
+              <span>正在拉取计划预检（工作区干净度与远端基线漂移）…</span>
             </div>
           )}
 
-          {draftTasks.map((task, idx) => (
-            <div key={idx} className="spawn-row" data-testid={`spawn-row-${idx}`}>
-              <input
-                type="checkbox"
-                checked={task.selected}
-                disabled={modal.submitting}
-                aria-label={`选择工单 ${task.title}`}
-                data-testid={`spawn-check-${idx}`}
-                onChange={(e) =>
-                  setDraftTasks((prev) =>
-                    prev.map((item, i) =>
-                      i === idx ? { ...item, selected: e.target.checked } : item,
-                    ),
+          {hasPlanGraphBlocker && (
+            <div className="doc-banner danger" data-testid="spawn-plan-graph-issues">
+              <div>
+                <strong>结构化交付图谱校验失败（不可豁免，已阻断派单）：</strong>
+              </div>
+              <ul className="compact-list">
+                {modal.planGraphIssues.map((iss, i) => (
+                  <li key={`${iss.code}-${i}`} className="mono">
+                    [{iss.code}] {iss.file ? `${iss.file}: ` : ''}
+                    {iss.message}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {modal.worktreePreflight && !modal.worktreePreflight.clean && (
+            <div className="doc-banner danger" data-testid="spawn-worktree-alert">
+              <div className="banner-head-row">
+                <strong>
+                  本地仓库预检阻断（{modal.worktreePreflight.code}）
+                </strong>
+                {onRefreshPreview && (
+                  <button
+                    type="button"
+                    className="doc-banner-chip"
+                    disabled={modal.loadingPreview}
+                    onClick={onRefreshPreview}
+                    data-testid="spawn-refresh-preview-btn"
+                  >
+                    刷新预检
+                  </button>
+                )}
+              </div>
+              <div>
+                {modal.worktreePreflight.message ||
+                  (modal.worktreePreflight.code === 'UNPUSHED_COMMITS'
+                    ? `存在 ${modal.worktreePreflight.unpushedCommits} 个未推送提交，请先 push 后再派单。`
+                    : '工作区存在 docs/initiatives/** 之外的未提交源码改动，请先提交或清理。')}
+              </div>
+              {modal.worktreePreflight.dirtyFiles.length > 0 && (
+                <div className="mono" style={{ fontSize: 11.5 }}>
+                  脏文件：{modal.worktreePreflight.dirtyFiles.join(', ')}
+                </div>
+              )}
+              {modal.worktreePreflight.ignoredInitiativeFiles.length > 0 && (
+                <div style={{ fontSize: 11.5, opacity: 0.85 }}>
+                  已豁免同仓主题文档：{modal.worktreePreflight.ignoredInitiativeFiles.length} 个文件（BR-004）
+                </div>
+              )}
+            </div>
+          )}
+
+          {conflictingDeliverables.length > 0 && (
+            <div className="doc-banner danger" data-testid="spawn-base-drift-alert">
+              <div className="banner-head-row">
+                <strong>远端基线冲突（BASE_DRIFT_CONFLICT）</strong>
+                {onRefreshPreview && (
+                  <button
+                    type="button"
+                    className="doc-banner-chip"
+                    disabled={modal.loadingPreview}
+                    onClick={onRefreshPreview}
+                  >
+                    重新检测
+                  </button>
+                )}
+              </div>
+              {conflictingDeliverables.map((d) => (
+                <div key={d.deliverableId} className="drift-conflict-row">
+                  <div>
+                    <code className="mono">{d.deliverableId}</code> 命中冲突文件：
+                    <span className="mono">
+                      {' '}
+                      {d.baseDrift?.conflictingFiles.join(', ') || d.baseDrift?.summary}
+                    </span>
+                  </div>
+                  {onResolveBaseDrift && (
+                    <button
+                      type="button"
+                      className="doc-banner-chip"
+                      onClick={() =>
+                        onResolveBaseDrift(
+                          {
+                            id: d.deliverableId,
+                            initiativeId: modal.initiativeId,
+                            deliverableId: d.deliverableId,
+                            revisionId: 'rev-1',
+                            planBundleSha256: modal.docSha256,
+                            summary: d.summary,
+                            tasks: d.tasks,
+                            dependsOn: d.dependsOn,
+                            gateAfter: d.gateAfter,
+                            expectedWriteSet: d.expectedWriteSet,
+                            protectedFiles: d.protectedFiles,
+                            allowedTestPaths: d.allowedTestPaths,
+                            verifyCommands: d.verifyCommands,
+                            status: 'blocked_base_drift',
+                            ticketId: null,
+                            behindBase: false,
+                            humanNarrowing: d.humanNarrowing || null,
+                            supersededByTicketId: null,
+                            blockedReason: d.baseDrift?.summary ?? '远端基线与本交付单元写集/保护面冲突',
+                            createdAt: Date.now(),
+                            updatedAt: Date.now(),
+                          },
+                          d.baseDrift ?? null,
+                        )
+                      }
+                      data-testid={`spawn-resolve-drift-${d.deliverableId}`}
+                    >
+                      裁决基线冲突 →
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {waivedConflictDrifts.length > 0 && (
+            <div
+              className="doc-banner"
+              style={{ background: 'var(--green-bg)', color: 'var(--green)' }}
+              data-testid="spawn-base-drift-waived-info"
+            >
+              <div>
+                ✓ 已记录人工基线冲突豁免（<code className="mono">base_drift</code>），可继续派生工单：
+                {waivedConflictDrifts
+                  .map(
+                    (d) =>
+                      `${d.deliverableId}${d.baseDrift?.actualBaseCommit ? ` @ ${d.baseDrift.actualBaseCommit.slice(0, 7)}` : ''}`,
                   )
-                }
-                style={{ marginTop: 6 }}
-              />
-              <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: 5 }}>
-                <input
-                  type="text"
-                  value={task.title}
-                  disabled={modal.submitting}
-                  aria-label={`工单标题 ${idx + 1}`}
-                  data-testid={`spawn-title-${idx}`}
-                  onChange={(e) =>
-                    setDraftTasks((prev) =>
-                      prev.map((item, i) =>
-                        i === idx ? { ...item, title: e.target.value } : item,
-                      ),
-                    )
-                  }
-                />
-                <textarea
-                  value={task.scope}
-                  disabled={modal.submitting}
-                  aria-label={`Mandate 范围 ${idx + 1}`}
-                  data-testid={`spawn-scope-${idx}`}
-                  onChange={(e) =>
-                    setDraftTasks((prev) =>
-                      prev.map((item, i) =>
-                        i === idx ? { ...item, scope: e.target.value } : item,
-                      ),
-                    )
-                  }
-                  style={{ minHeight: 44 }}
-                />
+                  .join('、')}
               </div>
             </div>
-          ))}
+          )}
+
+          {conflictingDeliverables.length === 0 && nonConflictingDrifts.length > 0 && (
+            <div className="doc-banner warn" data-testid="spawn-base-drift-info">
+              <div>
+                远端基线发生非冲突前进（将记录至 <code className="mono">baseDriftSummary</code> 后放行）：
+                {nonConflictingDrifts
+                  .map((d) => `${d.deliverableId}: ${d.baseDrift?.summary ?? '已前进'}`)
+                  .join('；')}
+              </div>
+            </div>
+          )}
+
+          {modal.error && (
+            <div
+              className="doc-banner danger"
+              data-testid="spawn-modal-error"
+            >
+              <div>{modal.error}</div>
+              {modal.errorCode === 'BASE_DRIFT_CONFLICT' &&
+                effectiveDeliverables[0] &&
+                onResolveBaseDrift && (
+                  <div className="doc-banner-links">
+                    <button
+                      type="button"
+                      className="doc-banner-chip"
+                      onClick={() => {
+                        const target =
+                          conflictingDeliverables[0] ??
+                          effectiveDeliverables.find((d) => d.selected) ??
+                          effectiveDeliverables[0]
+                        onResolveBaseDrift(
+                          {
+                            id: target.deliverableId,
+                            initiativeId: modal.initiativeId,
+                            deliverableId: target.deliverableId,
+                            revisionId: 'rev-1',
+                            planBundleSha256: modal.docSha256,
+                            summary: target.summary,
+                            tasks: target.tasks,
+                            dependsOn: target.dependsOn,
+                            gateAfter: target.gateAfter,
+                            expectedWriteSet: target.expectedWriteSet,
+                            protectedFiles: target.protectedFiles,
+                            allowedTestPaths: target.allowedTestPaths,
+                            verifyCommands: target.verifyCommands,
+                            status: 'blocked_base_drift',
+                            ticketId: null,
+                            behindBase: false,
+                            humanNarrowing: target.humanNarrowing || null,
+                            supersededByTicketId: null,
+                            blockedReason: modal.error,
+                            createdAt: Date.now(),
+                            updatedAt: Date.now(),
+                          },
+                          target.baseDrift ?? null,
+                        )
+                      }}
+                      data-testid="spawn-error-resolve-drift-btn"
+                    >
+                      打开基线冲突裁决弹窗 →
+                    </button>
+                  </div>
+                )}
+            </div>
+          )}
+
+          {modal.isDeliverableMode ? (
+            <>
+              <div className="spawn-deliv-list" data-testid="spawn-deliverable-list">
+                {effectiveDeliverables.map((d, idx) => {
+                  const missingUps = missingUpstreamsById[d.deliverableId] ?? []
+                  const cascadeDisabled = !d.selected && missingUps.length > 0
+                  const isWave1 = wave1Set.has(d.deliverableId)
+                  return (
+                    <div
+                      key={d.deliverableId}
+                      className={`spawn-row spawn-deliv-card ${!d.selected ? 'dimmed' : ''} ${cascadeDisabled ? 'cascade-disabled' : ''}`}
+                      data-testid={`spawn-deliverable-${d.deliverableId}`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={d.selected}
+                        disabled={modal.submitting || cascadeDisabled}
+                        aria-label={`选择交付单元 ${d.deliverableId}`}
+                        data-testid={`spawn-check-${d.deliverableId}`}
+                        onChange={(e) => handleToggleDeliverable(d.deliverableId, e.target.checked)}
+                        style={{ marginTop: 4 }}
+                      />
+                      <div className="spawn-deliv-body">
+                        <div className="spawn-deliv-head">
+                          <span className="count-pill accent mono">{d.deliverableId}</span>
+                          {isWave1 ? (
+                            <span className="count-pill green">Wave-1 立即派单</span>
+                          ) : (
+                            <span className="count-pill">按依赖自动解锁</span>
+                          )}
+                          {d.tasks.map((tid) => (
+                            <span key={tid} className="count-pill mono">
+                              {tid}
+                            </span>
+                          ))}
+                          {d.dependsOn.length > 0 && (
+                            <span className="mono spawn-dep-tag">
+                              依赖: {d.dependsOn.join(', ')}
+                            </span>
+                          )}
+                          {d.gateAfter && (
+                            <span
+                              className="count-pill amber mono"
+                              title="人工门禁强制锁定，派单弹层不可跳过"
+                              data-testid={`spawn-gate-tag-${d.deliverableId}`}
+                            >
+                              🔒 门禁 {d.gateAfter}
+                            </span>
+                          )}
+                        </div>
+
+                        {cascadeDisabled && (
+                          <div
+                            className="spawn-cascade-hint"
+                            data-testid={`spawn-cascade-hint-${d.deliverableId}`}
+                          >
+                            上游 {missingUps.join(', ')} 未勾选，已级联禁用（禁止孤立勾选下游）
+                          </div>
+                        )}
+
+                        <input
+                          type="text"
+                          value={d.title}
+                          disabled={modal.submitting || !d.selected}
+                          aria-label={`交付单元标题 ${d.deliverableId}`}
+                          data-testid={`spawn-title-${idx}`}
+                          onChange={(e) =>
+                            setDraftDeliverables((prev) => {
+                              const base =
+                                prev.length > 0 ? prev : modal.deliverables.map((x) => ({ ...x }))
+                              return base.map((item) =>
+                                item.deliverableId === d.deliverableId
+                                  ? { ...item, title: e.target.value }
+                                  : item,
+                              )
+                            })
+                          }
+                        />
+
+                        <textarea
+                          value={d.humanNarrowing}
+                          disabled={modal.submitting || !d.selected}
+                          placeholder={`范围收敛说明（可选 · 写入 humanNarrowing；默认范围：${d.summary}）`}
+                          aria-label={`范围收敛说明 ${d.deliverableId}`}
+                          data-testid={`spawn-narrowing-${d.deliverableId}`}
+                          onChange={(e) =>
+                            setDraftDeliverables((prev) => {
+                              const base =
+                                prev.length > 0 ? prev : modal.deliverables.map((x) => ({ ...x }))
+                              return base.map((item) =>
+                                item.deliverableId === d.deliverableId
+                                  ? { ...item, humanNarrowing: e.target.value }
+                                  : item,
+                              )
+                            })
+                          }
+                          style={{ minHeight: 40 }}
+                        />
+
+                        <div
+                          className="spawn-readonly-grid"
+                          data-testid={`spawn-boundaries-${d.deliverableId}`}
+                        >
+                          <div className="spawn-ro-group">
+                            <span className="spawn-ro-label">
+                              🔒 写边界（只读 · 不可扩权）
+                            </span>
+                            <div
+                              className="spawn-ro-chips"
+                              data-testid={`spawn-writeset-${d.deliverableId}`}
+                            >
+                              {d.expectedWriteSet.length > 0 ? (
+                                d.expectedWriteSet.map((p) => (
+                                  <span key={p} className="ro-path-chip mono">
+                                    {p}
+                                  </span>
+                                ))
+                              ) : (
+                                <span className="ro-empty">未声明写路径</span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="spawn-ro-group">
+                            <span className="spawn-ro-label">
+                              🔒 受保护面（只读 · 不可移除）
+                            </span>
+                            <div
+                              className="spawn-ro-chips"
+                              data-testid={`spawn-protected-${d.deliverableId}`}
+                            >
+                              {d.protectedFiles.length > 0 ? (
+                                d.protectedFiles.map((p) => (
+                                  <span key={p} className="ro-path-chip protected mono">
+                                    {p}
+                                  </span>
+                                ))
+                              ) : (
+                                <span className="ro-empty">无额外受保护文件</span>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+
+              {modal.gates.length > 0 && (
+                <div className="spawn-gates-box" data-testid="spawn-gates-readonly">
+                  <div className="spawn-ro-label">
+                    🔒 人工门禁 GATE（强制只读 · 派单弹层不可移除或跳过）
+                  </div>
+                  <div className="spawn-gate-items">
+                    {modal.gates.map((g) => (
+                      <div key={g.id} className="spawn-gate-item">
+                        <span className="count-pill amber mono">{g.id}</span>
+                        <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-2)' }}>
+                          等待: {g.dependsOn.join(', ') || 'None'} → 解锁:{' '}
+                          {g.unlocks.length > 0 ? g.unlocks.join(', ') : '完成收口'}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </>
+          ) : (
+            draftTasks.map((task, idx) => (
+              <div key={idx} className="spawn-row" data-testid={`spawn-row-${idx}`}>
+                <input
+                  type="checkbox"
+                  checked={task.selected}
+                  disabled={modal.submitting}
+                  aria-label={`选择工单 ${task.title}`}
+                  data-testid={`spawn-check-${idx}`}
+                  onChange={(e) =>
+                    setDraftTasks((prev) =>
+                      prev.map((item, i) =>
+                        i === idx ? { ...item, selected: e.target.checked } : item,
+                      ),
+                    )
+                  }
+                  style={{ marginTop: 6 }}
+                />
+                <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: 5 }}>
+                  <input
+                    type="text"
+                    value={task.title}
+                    disabled={modal.submitting}
+                    aria-label={`工单标题 ${idx + 1}`}
+                    data-testid={`spawn-title-${idx}`}
+                    onChange={(e) =>
+                      setDraftTasks((prev) =>
+                        prev.map((item, i) =>
+                          i === idx ? { ...item, title: e.target.value } : item,
+                        ),
+                      )
+                    }
+                  />
+                  <textarea
+                    value={task.scope}
+                    disabled={modal.submitting}
+                    aria-label={`Mandate 范围 ${idx + 1}`}
+                    data-testid={`spawn-scope-${idx}`}
+                    onChange={(e) =>
+                      setDraftTasks((prev) =>
+                        prev.map((item, i) =>
+                          i === idx ? { ...item, scope: e.target.value } : item,
+                        ),
+                      )
+                    }
+                    style={{ minHeight: 44 }}
+                  />
+                </div>
+              </div>
+            ))
+          )}
         </div>
 
         <div className="m-foot">
@@ -386,11 +906,15 @@ const SpawnTicketsModalBody: React.FC<SpawnTicketsModalProps> = ({
           <button
             type="button"
             className="flat-btn primary"
-            disabled={modal.submitting || selectedCount === 0}
-            onClick={() => onConfirm(draftTasks)}
+            disabled={modal.submitting || selectedCount === 0 || hasPlanGraphBlocker}
+            onClick={handleConfirm}
             data-testid="spawn-confirm-btn"
           >
-            {modal.submitting ? '提交 Engine 事务中…' : `确认派生工单 (${selectedCount})`}
+            {modal.submitting
+              ? '提交 Engine 事务中…'
+              : modal.isDeliverableMode
+                ? `确认派生工单 (Wave-1: ${selectedWave1Count} / 共 ${selectedCount})`
+                : `确认派生工单 (${selectedCount})`}
           </button>
         </div>
       </div>
@@ -406,6 +930,524 @@ export const SpawnTicketsModal: React.FC<SpawnTicketsModalProps> = (props) => {
       {...props}
     />
   )
+}
+
+export interface WaiverModalProps {
+  modal: WaiverModalState
+  onClose: () => void
+  onSubmit: (input: {
+    kind: InitiativeWaiverKind
+    target: string
+    targetSha256?: string | null
+    reason: string
+  }) => void
+}
+
+const WaiverModalBody: React.FC<WaiverModalProps> = ({ modal, onClose, onSubmit }) => {
+  const [kind, setKind] = useState<InitiativeWaiverKind>(modal.kind)
+  const [target, setTarget] = useState<string>(modal.target)
+  const [reason, setReason] = useState('')
+  const [copied, setCopied] = useState(false)
+  const isComposingRef = useRef(false)
+
+  const targetOptions = useMemo(() => {
+    if (kind === 'stage') {
+      return [
+        { value: 'intent', label: '跳过前置 Intent 阶段 (intent)' },
+        { value: 'spec', label: '跳过前置 Spec 阶段 (spec)' },
+      ]
+    }
+    return [
+      { value: 'intent.md', label: 'intent.md' },
+      { value: 'spec.md', label: 'spec.md' },
+      { value: PLAN_BUNDLE_DOC_PATH, label: '规划包 (__plan_bundle__)' },
+    ]
+  }, [kind])
+
+  const handleKindChange = (nextKind: InitiativeWaiverKind) => {
+    setKind(nextKind)
+    if (nextKind === 'stage') {
+      setTarget((cur) => (cur === 'intent' || cur === 'spec' ? cur : 'intent'))
+    } else {
+      setTarget((cur) =>
+        ['intent.md', 'spec.md', PLAN_BUNDLE_DOC_PATH].includes(cur) ? cur : PLAN_BUNDLE_DOC_PATH,
+      )
+    }
+  }
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!reason.trim() || modal.submitting) return
+    onSubmit({
+      kind,
+      target,
+      targetSha256: kind === 'stage' ? null : modal.targetSha256,
+      reason: reason.trim(),
+    })
+  }
+
+  const copyHeader = () => {
+    if (!modal.resultHeader) return
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(modal.resultHeader).then(() => {
+        setCopied(true)
+        setTimeout(() => setCopied(false), 1500)
+      })
+    }
+  }
+
+  return (
+    <div
+      className="backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="waiver-modal-title"
+      data-testid="waiver-modal"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !modal.submitting) onClose()
+      }}
+    >
+      <form className="modal" style={{ maxWidth: 480 }} onSubmit={handleSubmit}>
+        <div className="m-head">
+          <span id="waiver-modal-title">人工显式豁免 · 审计签核</span>
+          <button
+            type="button"
+            className="icon-btn"
+            disabled={modal.submitting}
+            onClick={onClose}
+            aria-label="关闭弹窗"
+          >
+            ✕
+          </button>
+        </div>
+
+        <div className="m-body">
+          {modal.resultHeader ? (
+            <>
+              <div className="doc-banner" style={{ background: 'var(--green-bg)', color: 'var(--green)' }}>
+                ✓ 已持久化记录前置阶段豁免（ID: <code className="mono">{modal.createdWaiverId}</code>）。请将以下确定性豁免头写入目标文档顶部以原生兼容上游校验脚本：
+              </div>
+              <pre className="detail-pre mono" data-testid="waiver-header-output">
+                {modal.resultHeader}
+              </pre>
+              <div>
+                <button
+                  type="button"
+                  className="flat-btn"
+                  onClick={copyHeader}
+                  data-testid="waiver-copy-header-btn"
+                >
+                  {copied ? '已复制豁免头' : '复制确定性豁免头'}
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <div style={{ fontSize: 12.5, color: 'var(--text-2)' }}>
+                主题 <code className="mono">{modal.slug}</code> · 所有豁免记录均永久写入宿主 SQLite{' '}
+                <code className="mono">host_initiative_waivers</code>，绝不允许模型自行豁免或伪造豁免头。
+              </div>
+
+              {modal.error && (
+                <div className="doc-banner danger" data-testid="waiver-modal-error">
+                  {modal.error}
+                </div>
+              )}
+
+              <div className="form-row-2">
+                <div className="form-field">
+                  <label htmlFor="waiver-kind-select">豁免类型</label>
+                  <select
+                    id="waiver-kind-select"
+                    value={kind}
+                    disabled={modal.submitting}
+                    data-testid="waiver-kind-select"
+                    onChange={(e) => handleKindChange(e.target.value as InitiativeWaiverKind)}
+                  >
+                    <option value="stage">前置阶段豁免 (stage)</option>
+                    <option value="structure">结构校验豁免 (structure)</option>
+                    <option value="eval">冷上下文评测豁免 (eval)</option>
+                  </select>
+                </div>
+
+                <div className="form-field">
+                  <label htmlFor="waiver-target-select">豁免目标</label>
+                  <select
+                    id="waiver-target-select"
+                    value={target}
+                    disabled={modal.submitting}
+                    data-testid="waiver-target-select"
+                    onChange={(e) => setTarget(e.target.value)}
+                  >
+                    {targetOptions.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {kind !== 'stage' && modal.targetSha256 && (
+                <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
+                  绑定文档摘要 SHA-256: {modal.targetSha256.slice(0, 16)}…（文档变更后豁免自动失效）
+                </div>
+              )}
+
+              <div className="form-field">
+                <label htmlFor="waiver-reason-input">人工豁免理由（必填，记录审计日志）*</label>
+                <textarea
+                  id="waiver-reason-input"
+                  value={reason}
+                  disabled={modal.submitting}
+                  placeholder="例如：紧急修复已知边界 bug，发起人确认跳过前置阶段 / 缺 python3 环境已人工核对文档结构…"
+                  data-testid="waiver-reason-input"
+                  onChange={(e) => setReason(e.target.value)}
+                  onCompositionStart={() => {
+                    isComposingRef.current = true
+                  }}
+                  onCompositionEnd={() => {
+                    isComposingRef.current = false
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                      const nativeComposing = Boolean((e.nativeEvent as KeyboardEvent).isComposing)
+                      if (isComposingRef.current || nativeComposing || e.keyCode === 229) return
+                      e.preventDefault()
+                      if (reason.trim()) {
+                        onSubmit({
+                          kind,
+                          target,
+                          targetSha256: kind === 'stage' ? null : modal.targetSha256,
+                          reason: reason.trim(),
+                        })
+                      }
+                    }
+                  }}
+                  style={{
+                    minHeight: 74,
+                    border: '1px solid var(--line-strong)',
+                    borderRadius: 6,
+                    background: 'var(--bg)',
+                    padding: '7px 9px',
+                    fontSize: 12.5,
+                    resize: 'vertical',
+                  }}
+                />
+              </div>
+            </>
+          )}
+        </div>
+
+        <div className="m-foot">
+          {modal.resultHeader ? (
+            <button
+              type="button"
+              className="flat-btn primary"
+              onClick={onClose}
+              data-testid="waiver-done-btn"
+            >
+              完成
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                className="flat-btn"
+                disabled={modal.submitting}
+                onClick={onClose}
+                data-testid="waiver-cancel-btn"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                className="flat-btn primary"
+                disabled={modal.submitting || !reason.trim()}
+                data-testid="waiver-confirm-btn"
+              >
+                {modal.submitting ? '写入审计记录中…' : '确认记录显式豁免'}
+              </button>
+            </>
+          )}
+        </div>
+      </form>
+    </div>
+  )
+}
+
+export const WaiverModal: React.FC<WaiverModalProps> = (props) => {
+  if (!props.modal.open) return null
+  return <WaiverModalBody key={props.modal.idempotencyId} {...props} />
+}
+
+export interface DeliverableRecoveryModalProps {
+  modal: RecoveryModalState
+  onClose: () => void
+  onSubmit: (input: {
+    action: DeliverableRecoveryAction
+    upstreamDeliverableId?: string
+    reason?: string
+  }) => void
+}
+
+const DeliverableRecoveryModalBody: React.FC<DeliverableRecoveryModalProps> = ({
+  modal,
+  onClose,
+  onSubmit,
+}) => {
+  const deliverable = modal.deliverable
+  const isBaseDrift =
+    deliverable?.status === 'blocked_base_drift' ||
+    modal.baseDrift?.state === 'conflicting_drift'
+
+  const [action, setAction] = useState<DeliverableRecoveryAction>(
+    isBaseDrift ? 'waive_base_drift' : 'retry_upstream',
+  )
+  const [upstreamId, setUpstreamId] = useState<string>(modal.upstreamOptions[0] ?? '')
+  const [reason, setReason] = useState('')
+  const isComposingRef = useRef(false)
+
+  if (!deliverable) return null
+
+  const needsReason = action === 'waive_base_drift' || action === 'waive_dependency'
+  const canConfirm = !modal.submitting && (!needsReason || Boolean(reason.trim()))
+
+  const actionOptions: Array<{
+    value: DeliverableRecoveryAction
+    label: string
+    desc: string
+  }> = isBaseDrift
+    ? [
+        {
+          value: 'waive_base_drift',
+          label: '显式确认带基线冲突风险继续启动',
+          desc: modal.preSpawn
+            ? '写入 base_drift 审计豁免并刷新派单预检，随后可继续确认派生 Wave-1 工单。'
+            : '写入 base_drift 审计豁免并按当前最新远端基线解锁启动该交付单元。',
+        },
+        {
+          value: 'reopen_design',
+          label: '回退 Design 重新评估基线',
+          desc: modal.preSpawn
+            ? '暂不派单，关闭弹窗并聚焦主题 Design 输入框以重新对齐最新基线变更。'
+            : '暂不启动编码工单，回到探索设计阶段对齐最新基线变更。',
+        },
+        {
+          value: 'retry_unlock',
+          label: modal.preSpawn ? '重新预检并检测基线冲突' : '重新校验并尝试解锁',
+          desc: modal.preSpawn
+            ? '当你已手动同步远端基线或调整分支后，重新执行计划预检确认冲突状态。'
+            : '当你已手动同步或解决基线冲突后，重新执行前置校验并解锁。',
+        },
+      ]
+    : [
+        {
+          value: 'retry_upstream',
+          label: '重试 / 替换异常终止的上游交付单元',
+          desc: '为未合并即关闭/停止的上游重新派生替代工单，合并后自动解锁本交付单元。',
+        },
+        {
+          value: 'waive_dependency',
+          label: '显式解除上游依赖并继续',
+          desc: '记录 dependency 人工豁免，不再等待该上游合并并立即尝试解锁本交付单元。',
+        },
+        {
+          value: 'retry_unlock',
+          label: '重新检查依赖状态并解锁',
+          desc: '上游已手动处理完成时重新执行确定性解锁对账。',
+        },
+        {
+          value: 'reopen_design',
+          label: '回退 Design 重新调整计划',
+          desc: '暂停当前下游解锁并交由 Design 重构依赖关系。',
+        },
+      ]
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!canConfirm) return
+    onSubmit({
+      action,
+      ...(upstreamId && (action === 'retry_upstream' || action === 'waive_dependency')
+        ? { upstreamDeliverableId: upstreamId }
+        : {}),
+      ...(reason.trim() ? { reason: reason.trim() } : {}),
+    })
+  }
+
+  return (
+    <div
+      className="backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="recovery-modal-title"
+      data-testid="recovery-modal"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !modal.submitting) onClose()
+      }}
+    >
+      <form className="modal" style={{ maxWidth: 500 }} onSubmit={handleSubmit}>
+        <div className="m-head">
+          <span id="recovery-modal-title">
+            {isBaseDrift
+              ? `基线冲突裁决 · ${deliverable.deliverableId}`
+              : `上游阻塞恢复 · ${deliverable.deliverableId}`}
+          </span>
+          <button
+            type="button"
+            className="icon-btn"
+            disabled={modal.submitting}
+            onClick={onClose}
+            aria-label="关闭弹窗"
+          >
+            ✕
+          </button>
+        </div>
+
+        <div className="m-body">
+          <div className="kv">
+            <div className="kv-k">交付单元</div>
+            <div className="mono">
+              <strong>{deliverable.deliverableId}</strong> · {deliverable.summary}
+            </div>
+            <div className="kv-k">当前状态</div>
+            <div>
+              <span className="count-pill red mono">{deliverable.status}</span>
+            </div>
+            {deliverable.blockedReason && (
+              <>
+                <div className="kv-k">阻塞原因</div>
+                <div style={{ color: 'var(--red)', fontSize: 12.5 }}>{deliverable.blockedReason}</div>
+              </>
+            )}
+            {modal.baseDrift && (
+              <>
+                <div className="kv-k">基线变化</div>
+                <div className="mono" style={{ fontSize: 12 }}>
+                  {modal.baseDrift.plannedBaseCommit?.slice(0, 7) ?? '—'} →{' '}
+                  {modal.baseDrift.actualBaseCommit?.slice(0, 7) ?? '—'}
+                  {modal.baseDrift.baseBranch ? ` (${modal.baseDrift.baseBranch})` : ''}
+                </div>
+                {modal.baseDrift.conflictingFiles.length > 0 && (
+                  <>
+                    <div className="kv-k">冲突文件</div>
+                    <div className="mono" style={{ fontSize: 12, color: 'var(--red)' }}>
+                      {modal.baseDrift.conflictingFiles.join(', ')}
+                    </div>
+                  </>
+                )}
+              </>
+            )}
+          </div>
+
+          {modal.error && (
+            <div className="doc-banner danger" data-testid="recovery-modal-error">
+              {modal.error}
+            </div>
+          )}
+
+          <div className="recovery-options">
+            {actionOptions.map((opt) => (
+              <label
+                key={opt.value}
+                className={`recovery-opt ${action === opt.value ? 'selected' : ''}`}
+                data-testid={`recovery-option-${opt.value}`}
+              >
+                <input
+                  type="radio"
+                  name="recovery-action"
+                  value={opt.value}
+                  checked={action === opt.value}
+                  disabled={modal.submitting}
+                  onChange={() => setAction(opt.value)}
+                />
+                <div className="recovery-opt-text">
+                  <div style={{ fontWeight: 500, fontSize: 13 }}>{opt.label}</div>
+                  <div style={{ fontSize: 12, color: 'var(--text-2)' }}>{opt.desc}</div>
+                </div>
+              </label>
+            ))}
+          </div>
+
+          {!isBaseDrift &&
+            modal.upstreamOptions.length > 0 &&
+            (action === 'retry_upstream' || action === 'waive_dependency') && (
+              <div className="form-field">
+                <label htmlFor="recovery-upstream-select">目标上游交付单元</label>
+                <select
+                  id="recovery-upstream-select"
+                  value={upstreamId}
+                  disabled={modal.submitting}
+                  data-testid="recovery-upstream-select"
+                  onChange={(e) => setUpstreamId(e.target.value)}
+                >
+                  {modal.upstreamOptions.map((up) => (
+                    <option key={up} value={up}>
+                      {up}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+          {needsReason && (
+            <div className="form-field">
+              <label htmlFor="recovery-reason-input">人工裁决理由（必填，记录审计）*</label>
+              <textarea
+                id="recovery-reason-input"
+                value={reason}
+                disabled={modal.submitting}
+                placeholder="请说明确认承担冲突/跳过上游依赖的依据…"
+                data-testid="recovery-reason-input"
+                onChange={(e) => setReason(e.target.value)}
+                onCompositionStart={() => {
+                  isComposingRef.current = true
+                }}
+                onCompositionEnd={() => {
+                  isComposingRef.current = false
+                }}
+                style={{
+                  minHeight: 68,
+                  border: '1px solid var(--line-strong)',
+                  borderRadius: 6,
+                  background: 'var(--bg)',
+                  padding: '7px 9px',
+                  fontSize: 12.5,
+                  resize: 'vertical',
+                }}
+              />
+            </div>
+          )}
+        </div>
+
+        <div className="m-foot">
+          <button
+            type="button"
+            className="flat-btn"
+            disabled={modal.submitting}
+            onClick={onClose}
+            data-testid="recovery-cancel-btn"
+          >
+            取消
+          </button>
+          <button
+            type="submit"
+            className="flat-btn primary"
+            disabled={!canConfirm}
+            data-testid="recovery-confirm-btn"
+          >
+            {modal.submitting ? '提交裁决中…' : '确认执行恢复裁决'}
+          </button>
+        </div>
+      </form>
+    </div>
+  )
+}
+
+export const DeliverableRecoveryModal: React.FC<DeliverableRecoveryModalProps> = (props) => {
+  if (!props.modal.open || !props.modal.deliverable) return null
+  return <DeliverableRecoveryModalBody key={props.modal.idempotencyId} {...props} />
 }
 
 export interface AddProjectModalProps {

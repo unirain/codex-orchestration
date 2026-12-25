@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { CodexSession, ConnectionLost } from '../src/codex/session.ts'
 import type { SessionActivity, SessionEvent } from '../src/codex/session.ts'
+import { HOST_ONLY_ROLES, ROLES, roleTools, TICKET_BOUND_ROLES } from '../src/codex/tools.ts'
 import { retryWorker } from '../src/codex/retry.ts'
 
 const fixture = `
@@ -173,4 +174,234 @@ test('errors inside onActivity callback do not break RPC connection or turn comp
   const {turnId}=await session.startTurn({assignmentId:'a2',text:'run'})
   assert.equal((await session.waitForCompletion(turnId)).status,'completed')
   assert.deepEqual(events.map(e=>e.type),['started','usage','completed'])
+})
+
+test('MVP-1 7-role catalog exposes only wired tools and keeps MVP-2 tools hidden from online models', () => {
+  assert.deepEqual(ROLES, [
+    'main',
+    'design',
+    'worker',
+    'evaluator',
+    'researcher',
+    'verifier-test',
+    'verifier-check',
+  ])
+  assert.deepEqual(HOST_ONLY_ROLES, ['main', 'design', 'evaluator', 'researcher', 'verifier-check'])
+  assert.deepEqual(TICKET_BOUND_ROLES, ['worker', 'verifier-test'])
+
+  const designNames = roleTools.design.map((t) => t.name)
+  assert.deepEqual(designNames, [
+    'initiative_list_files',
+    'initiative_read_file',
+    'initiative_search',
+    'initiative_git_info',
+    'initiative_write_doc',
+    'initiative_reply',
+    'initiative_read_skill',
+    'initiative_eval_structure',
+  ])
+  assert.equal(designNames.includes('initiative_research'), false)
+
+  const workerNames = roleTools.worker.map((t) => t.name)
+  assert.deepEqual(workerNames, [
+    'orchestrator_report',
+    'orchestrator_ack',
+    'orchestrator_trigger_handback',
+    'orchestrator_deliver',
+    'orchestrator_test',
+    'orchestrator_execution_report',
+  ])
+  assert.equal(workerNames.includes('orchestrator_request_verify'), false)
+
+  const evalNames = roleTools.evaluator.map((t) => t.name)
+  assert.deepEqual(evalNames, [
+    'initiative_list_files',
+    'initiative_read_file',
+    'initiative_search',
+    'initiative_git_info',
+    'initiative_read_skill',
+    'initiative_submit_eval',
+  ])
+  assert.equal(evalNames.includes('initiative_write_doc'), false)
+  assert.equal(evalNames.includes('initiative_reply'), false)
+
+  assert.deepEqual(roleTools.researcher, [])
+  assert.deepEqual(roleTools['verifier-test'], [])
+  assert.deepEqual(roleTools['verifier-check'], [])
+})
+
+test('all 5 hostOnly roles enforce tested App Server versions, read-only zero built-in tools, and reject externallySandboxed & ticketId', async (t) => {
+  const opts = { command: process.execPath, args: ['-e', fixture], env: {}, onTool: async () => null }
+
+  // All 5 hostOnly roles reject externallySandboxed and reject ticketId binding
+  for (const role of HOST_ONLY_ROLES) {
+    const base = role === 'design' ? { ...opts, role, initiativeId: 'init-1' } : { ...opts, role }
+    await assert.rejects(CodexSession.connect({ ...base, externallySandboxed: true }), /isolated Worker/)
+    await assert.rejects(
+      CodexSession.connect({ ...base, ticketId: 'ticket-illegal' }),
+      role === 'design' ? /Initiative binding/ : /must not bind a Ticket/,
+    )
+    // Reject untested Codex App Server build
+    await assert.rejects(
+      CodexSession.connect({ ...base, env: { FIXTURE_VERSION: '0.137.0' } }),
+      /requires tested Codex App Server 0\.171\.0\/0\.172\.0\/0\.179\.0; found 0\.137\.0/,
+    )
+  }
+
+  // Tested versions 0.171.0, 0.172.0, 0.179.0 succeed for evaluator, researcher, verifier-check
+  const versionMap: Array<{ role: 'evaluator' | 'researcher' | 'verifier-check'; version: string }> = [
+    { role: 'evaluator', version: '0.171.0' },
+    { role: 'researcher', version: '0.172.0' },
+    { role: 'verifier-check', version: '0.179.0' },
+  ]
+  for (const { role, version } of versionMap) {
+    const session = await CodexSession.connect({
+      ...opts,
+      env: { FIXTURE_VERSION: version },
+      role,
+    })
+    t.after(() => session.close())
+    await session.startThread({ cwd: '/empty' })
+    const { specs } = (await session.readThread()) as { specs: any }
+    assert.equal(specs.sandbox, 'read-only')
+    assert.deepEqual(specs.environments, [])
+    assert.equal(specs.config.web_search, 'disabled')
+    assert.deepEqual(specs.config.features, {
+      shell_tool: false,
+      unified_exec: false,
+      view_image: false,
+      goals: false,
+      multi_agent: false,
+      multi_agent_v2: false,
+      image_generation: false,
+      code_mode: false,
+    })
+    assert.deepEqual(
+      specs.dynamicTools.map((d: any) => d.name),
+      roleTools[role].map((d) => d.name),
+    )
+  }
+})
+
+test('evaluator supports strict options.tools subsetting, optional initiativeId, and rejects unauthorized tools at construction and runtime', async (t) => {
+  const evalFixture = `
+    const rl=require('node:readline').createInterface({input:process.stdin})
+    const out=m=>process.stdout.write(JSON.stringify(m)+'\\n')
+    let specs,replies=[]
+    rl.on('line',l=>{
+      const {method,id,params,result,error}=JSON.parse(l)
+      if(!method){replies.push({id,result,error}); if(replies.length===2) out({method:'turn/completed',params:{threadId:'ev-th',turn:{id:'ev-turn-1',status:'completed'}}}); return}
+      if(method==='initialize') out({id,result:{userAgent:'codex-orchestration/0.179.0 (eval)'}})
+      if(method==='thread/start'){specs=params; out({id,result:{thread:{id:'ev-th',status:{type:'idle'}},model:'ev-model'}})}
+      if(method==='thread/read') out({id,result:{thread:{id:'ev-th',specs,replies}}})
+      if(method==='turn/start'){
+        out({id,result:{turn:{id:'ev-turn-1',status:'inProgress'}}})
+        out({id:101,method:'item/tool/call',params:{threadId:'ev-th',turnId:'ev-turn-1',callId:'c1',namespace:null,tool:'initiative_submit_eval',arguments:{verdict:'READY',score:90,dimensionScores:{},findings:[],needsHumanDecision:false,blockerClass:'none',whatWasNotChecked:'none'}}})
+        out({id:102,method:'item/tool/call',params:{threadId:'ev-th',turnId:'ev-turn-1',callId:'c2',namespace:null,tool:'initiative_write_doc',arguments:{filename:'spec.md',content:'pwn'}}})
+      }
+    })
+  `
+  const opts = { command: process.execPath, args: ['-e', evalFixture], env: {}, onTool: async () => null }
+  const writeTool = roleTools.design.find((d) => d.name === 'initiative_write_doc')!
+  const subset = roleTools.evaluator.filter((d) => d.name === 'initiative_read_file' || d.name === 'initiative_submit_eval')
+
+  // Reject unauthorized tool at construction for evaluator & empty MVP-2 roles
+  await assert.rejects(
+    CodexSession.connect({ ...opts, role: 'evaluator', tools: [...subset, writeTool] }),
+    /Tool unavailable to this role/,
+  )
+  await assert.rejects(
+    CodexSession.connect({ ...opts, role: 'researcher', tools: [roleTools.design[0]] }),
+    /Tool unavailable to this role/,
+  )
+  await assert.rejects(
+    CodexSession.connect({ ...opts, role: 'verifier-check', tools: [roleTools.evaluator[0]] }),
+    /Tool unavailable to this role/,
+  )
+  await assert.rejects(
+    CodexSession.connect({ ...opts, role: 'verifier-test', ticketId: 't-1', tools: [roleTools.worker[0]] }),
+    /Tool unavailable to this role/,
+  )
+  await assert.rejects(
+    CodexSession.connect({
+      ...opts,
+      role: 'design',
+      initiativeId: 'init-1',
+      tools: [{ name: 'initiative_research', description: 'unwired', inputSchema: { type: 'object' } }],
+    }),
+    /Tool unavailable to this role/,
+  )
+  await assert.rejects(
+    CodexSession.connect({
+      ...opts,
+      role: 'worker',
+      ticketId: 't-1',
+      tools: [{ name: 'orchestrator_request_verify', description: 'unwired', inputSchema: { type: 'object' } }],
+    }),
+    /Tool unavailable to this role/,
+  )
+
+  const seenContexts: any[] = []
+  const session = await CodexSession.connect({
+    ...opts,
+    role: 'evaluator',
+    initiativeId: 'init-eval-1',
+    tools: subset,
+    onTool: async (ctx) => {
+      seenContexts.push(ctx)
+      return { recorded: true }
+    },
+  })
+  t.after(() => session.close())
+  await session.startThread({ cwd: '/empty' })
+  const { turnId } = await session.startTurn({ assignmentId: 'eval-run-1', text: 'evaluate spec' })
+  assert.equal((await session.waitForCompletion(turnId)).status, 'completed')
+
+  const { specs, replies } = (await session.readThread()) as {
+    specs: { dynamicTools: Array<{ name: string }> }
+    replies: Array<{ id: number; result: { success: boolean; contentItems: Array<{ text: string }> } }>
+  }
+  assert.deepEqual(
+    specs.dynamicTools.map((d) => d.name),
+    ['initiative_read_file', 'initiative_submit_eval'],
+  )
+  const byId = new Map(replies.map((r) => [r.id, r.result]))
+  assert.equal(byId.get(101)?.success, true)
+  assert.equal(byId.get(102)?.success, false)
+  assert.equal(byId.get(102)?.contentItems[0].text, 'Unavailable role tool')
+  assert.equal(seenContexts.length, 1)
+  assert.equal(seenContexts[0].role, 'evaluator')
+  assert.equal(seenContexts[0].initiativeId, 'init-eval-1')
+  assert.equal(seenContexts[0].ticketId, undefined)
+})
+
+test('verifier-test requires ticketId, rejects initiativeId, and supports externallySandboxed: true with workspace-write', async (t) => {
+  const opts = { command: process.execPath, args: ['-e', fixture], env: {}, onTool: async () => null }
+  await assert.rejects(
+    CodexSession.connect({ ...opts, role: 'verifier-test', externallySandboxed: true }),
+    /Verifier-Test requires a Ticket binding/,
+  )
+  await assert.rejects(
+    CodexSession.connect({ ...opts, role: 'verifier-test', ticketId: 'vt-1', initiativeId: 'init-1' }),
+    /cannot bind an Initiative/,
+  )
+  await assert.rejects(
+    CodexSession.connect({ ...opts, role: 'worker', ticketId: 'w-1', initiativeId: 'init-1' }),
+    /cannot bind an Initiative/,
+  )
+
+  const session = await CodexSession.connect({
+    ...opts,
+    role: 'verifier-test',
+    ticketId: 'vt-isolated',
+    externallySandboxed: true,
+  })
+  t.after(() => session.close())
+  await session.startThread({ cwd: '/workspace' })
+  await session.startTurn({ assignmentId: 'verify-run-1', text: 'run outer tests' })
+  const thread = (await session.readThread()) as { specs: any; turnPolicy: any }
+  assert.equal(thread.specs.sandbox, 'workspace-write')
+  assert.deepEqual(thread.specs.config, {})
+  assert.deepEqual(thread.specs.dynamicTools, [])
+  assert.deepEqual(thread.turnPolicy, { type: 'externalSandbox', networkAccess: 'enabled' })
 })

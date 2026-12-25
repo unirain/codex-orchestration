@@ -24,18 +24,25 @@ test('old format has a readable consistent snapshot; a newer format blocks openi
   assert.throws(() => prepareStore(file), /newer/)
 })
 
-test('formatVersion is 4 and v3 database upgrades with 0600 backup while rejecting v5', (t) => {
-  assert.equal(formatVersion, 4)
-  const dir = mkdtempSync(join(tmpdir(), 'orch-store-v4-'))
+test('formatVersion is 5 and v4 database upgrades with 0600 backup while rejecting v6', (t) => {
+  assert.equal(formatVersion, 5)
+  const dir = mkdtempSync(join(tmpdir(), 'orch-store-v5-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
-  const file = join(dir, 'v3.sqlite')
+  const file = join(dir, 'v4.sqlite')
   const db = new DatabaseSync(file)
-  db.exec('PRAGMA journal_mode=WAL; PRAGMA user_version=3; CREATE TABLE sample(id TEXT PRIMARY KEY, val TEXT); INSERT INTO sample VALUES(\'k1\', \'v1\')')
+  db.exec(
+    "PRAGMA journal_mode=WAL; PRAGMA user_version=4; CREATE TABLE sample(id TEXT PRIMARY KEY, val TEXT); INSERT INTO sample VALUES('k1', 'v1')",
+  )
   db.close()
 
   const backup = prepareStore(file)
-  assert.ok(backup && backup.includes('.v3-') && backup.endsWith('.backup'))
+  assert.ok(backup && backup.includes('.v4-') && backup.endsWith('.backup'))
   assert.equal(statSync(backup).mode & 0o777, 0o600)
+
+  const backupDb = new DatabaseSync(backup, { readOnly: true })
+  assert.equal(backupDb.prepare('PRAGMA user_version').get()!.user_version, 4)
+  assert.equal(backupDb.prepare('SELECT val FROM sample WHERE id=?').get('k1')!.val, 'v1')
+  backupDb.close()
 
   const upgraded = new DatabaseSync(file)
   upgraded.exec('PRAGMA user_version=' + formatVersion)
@@ -43,8 +50,24 @@ test('formatVersion is 4 and v3 database upgrades with 0600 backup while rejecti
   upgraded.close()
   assert.equal(prepareStore(file), undefined)
 
-  const v5 = new DatabaseSync(file)
-  v5.exec('PRAGMA user_version=5')
-  v5.close()
+  // Future v6 database must be rejected (prevents downgrade / incompatible open)
+  const v6 = new DatabaseSync(file)
+  v6.exec('PRAGMA user_version=6')
+  v6.close()
   assert.throws(() => prepareStore(file), /newer/)
+})
+
+test('legacy v3 database also backs up with 0600 before upgrading to v5', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'orch-store-v3-to-v5-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const file = join(dir, 'v3.sqlite')
+  const db = new DatabaseSync(file)
+  db.exec(
+    "PRAGMA journal_mode=WAL; PRAGMA user_version=3; CREATE TABLE sample(id TEXT PRIMARY KEY, val TEXT); INSERT INTO sample VALUES('k0', 'v0')",
+  )
+  db.close()
+
+  const backup = prepareStore(file)
+  assert.ok(backup && backup.includes('.v3-') && backup.endsWith('.backup'))
+  assert.equal(statSync(backup).mode & 0o777, 0o600)
 })

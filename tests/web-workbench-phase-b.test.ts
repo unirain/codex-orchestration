@@ -187,6 +187,85 @@ async function waitUntil(fn: () => boolean | Promise<boolean>, timeoutMs = 8000)
   throw new Error('Timed out waiting for condition')
 }
 
+function makePbTaskCard(id: string, title: string, writeFile: string, testFile: string): string {
+  return `# Task Plan: ${title}
+
+ID: ${id}
+Status: READY FOR AGENT
+Parent: FEAT-001
+Requirements: FR-001
+Depends on: None
+Parallel group: wave-1
+Parallelization class: Parallel
+Primary engineer: Initiator
+Agent role/runtime: Builder
+Agent collaboration pattern: Independent builder
+Agent execution size: Small
+Expected agent cycles: 1
+Execution location: Local
+Repository: org/pb-e2e
+Base revision: 073a9af910d561b2c614202ba601a547983a9520
+Branch: work/${id.toLowerCase()}
+Worktree: wt-${id.toLowerCase()}
+Expected write set: \`${writeFile}\`, \`${testFile}\`
+Protected files/surfaces: \`src/core/*\`
+Shared contracts: None
+Delegation level: D2
+Monitoring level: M2
+Supervision units: 1
+Overnight-safe: No
+Integration target/owner: main / Initiator
+Human checkpoint: None
+
+## Objective
+${title}.
+
+## Execution Context
+Standard fixture.
+
+## Implementation Boundary
+Stay inside expected write set.
+
+## Planned Steps
+1. Implement ${title}.
+
+## Tests and Evals
+- Commands: \`node --test ${testFile}\`
+- Test files to add/update: \`${testFile}\`
+
+## Completion Evidence
+Test logs passing with 0 failures.
+
+## Stop Conditions
+Stop if blocked.
+
+## Risks and Escalation
+Escalate to Initiator.
+
+## Required Handoff
+Execution report.
+`
+}
+
+async function waivePbDoc(host: Host, initId: string, docPath: string, sha256: string, tag: string) {
+  await host.command('initiative-waive', {
+    id: `pb-ws-${tag}`,
+    initiative: initId,
+    kind: 'structure',
+    target: docPath,
+    targetSha256: sha256,
+    reason: 'phase-b e2e fixture structure waiver',
+  })
+  await host.command('initiative-waive', {
+    id: `pb-we-${tag}`,
+    initiative: initId,
+    kind: 'eval',
+    target: docPath,
+    targetSha256: sha256,
+    reason: 'phase-b e2e fixture eval waiver',
+  })
+}
+
 test('AC-005, AC-006, AC-007 & AC-008: E2E Gateway + built SPA + Main reply/initiative + zero-Shell Design adversarial eval + approval/spawn/archive/trace', async (t) => {
   const cleanups: Array<() => Promise<void> | void> = []
   t.after(async () => {
@@ -233,6 +312,40 @@ test('AC-005, AC-006, AC-007 & AC-008: E2E Gateway + built SPA + Main reply/init
 
   const designAuditFile = join(root, 'design-env-audit.json')
   const adversarialReportFile = join(root, 'adversarial-report.json')
+
+  const pbPlanMarkdown = `# Feature Execution Plan: Creator KG
+
+ID: FEAT-001
+Type: Feature
+Status: Draft
+Version: 0.1
+Verification tier: standard
+Parent epic/enabler: None
+Requirements: FR-001
+Depends on: None
+Owner: Initiator
+Integration owner: Initiator
+Specification: [Spec](spec.md)
+Specification version: 0.1
+Repository: org/pb-e2e
+Base revision: ${execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim()}
+
+## Task Map and Dependencies
+
+### Deliverable Map
+
+| Deliverable | Tasks | Depends on | Gate after | Summary |
+|---|---|---|---|---|
+| \`D-001\` | \`TASK-001\` | None | None | Graph Schema: Create nodes and edges tables |
+| \`D-002\` | \`TASK-002\` | None | None | Graph API: Add query endpoint |
+| \`D-003\` | \`TASK-003\` | None | None | Extra Docs: Optional docs |
+
+## Human Checkpoints
+None.
+`
+  const pbTask1 = makePbTaskCard('TASK-001', 'Graph Schema', 'src/graph-schema.ts', 'tests/graph-schema.test.ts')
+  const pbTask2 = makePbTaskCard('TASK-002', 'Graph API', 'src/graph-api.ts', 'tests/graph-api.test.ts')
+  const pbTask3 = makePbTaskCard('TASK-003', 'Extra Docs', 'docs/extra.md', 'tests/extra-docs.test.ts')
 
   const codexBin = writeControlledAppServer(
     root,
@@ -298,10 +411,13 @@ test('AC-005, AC-006, AC-007 & AC-008: E2E Gateway + built SPA + Main reply/init
               { callId: 'dc-7', tool: 'initiative_write_doc', arguments: { filename: '../../src/service.ts', content: 'pwned' } },
               { callId: 'dc-8', tool: 'initiative_write_doc', arguments: { filename: 'evil.ts', content: 'pwned' } },
               { callId: 'dc-9', tool: 'initiative_write_doc', arguments: { filename: 'plan.md', slug: 'other-slug', content: 'pwned' } },
-              // Controlled Markdown doc writes (including XSS + secret redaction payloads)
+              // Controlled Markdown doc writes (including XSS + secret redaction payloads + strict Deliverable Map & task cards)
               { callId: 'dc-10', tool: 'initiative_write_doc', arguments: { filename: 'intent.md', content: '# Intent\\n\\n<script>alert(1)</script>[bad](javascript:alert(1))', stage: 'intent' } },
               { callId: 'dc-11', tool: 'initiative_write_doc', arguments: { filename: 'spec.md', content: '# Spec\\n\\nSecret check: sk-phaseb-secret-leak-112233\\n', stage: 'spec' } },
-              { callId: 'dc-12', tool: 'initiative_write_doc', arguments: { filename: 'plan.md', content: '# Plan\\n\\n- [ ] Graph Schema: Create nodes and edges tables\\n- [ ] Graph API: Add query endpoint\\n- [ ] Extra Docs: Optional docs\\n', stage: 'plan' } },
+              { callId: 'dc-12', tool: 'initiative_write_doc', arguments: { filename: 'plan.md', content: ${JSON.stringify(pbPlanMarkdown)}, stage: 'plan' } },
+              { callId: 'dc-12a', tool: 'initiative_write_doc', arguments: { filename: 'plans/tasks/TASK-001.md', content: ${JSON.stringify(pbTask1)}, stage: 'plan' } },
+              { callId: 'dc-12b', tool: 'initiative_write_doc', arguments: { filename: 'plans/tasks/TASK-002.md', content: ${JSON.stringify(pbTask2)}, stage: 'plan' } },
+              { callId: 'dc-12c', tool: 'initiative_write_doc', arguments: { filename: 'plans/tasks/TASK-003.md', content: ${JSON.stringify(pbTask3)}, stage: 'plan' } },
               { callId: 'dc-13', tool: 'initiative_reply', arguments: { text: '已沉淀 intent.md、spec.md 与 plan.md。' } },
             ]
             const cid = 20000
@@ -454,7 +570,8 @@ test('AC-005, AC-006, AC-007 & AC-008: E2E Gateway + built SPA + Main reply/init
   assert.equal(dAudit.sandbox, 'read-only')
   assert.equal(dAudit.webSearch, 'disabled')
   assert.deepEqual(dAudit.environments, [])
-  assert.equal(dAudit.tools.length, 6)
+  assert.equal(dAudit.tools.length, 8)
+  assert.equal(dAudit.tools.some((tool: any) => tool.name === 'initiative_research'), false)
   assert.equal(dAudit.cwd, join(hostState, 'design-cwd'))
   assert.equal(dAudit.env.HOME, join(hostState, 'design-service'))
   assert.equal(dAudit.env.CODEX_HOME, join(hostState, 'design-service'))
@@ -494,6 +611,11 @@ test('AC-005, AC-006, AC-007 & AC-008: E2E Gateway + built SPA + Main reply/init
   const gitDiff = execFileSync('git', ['diff', '--name-only'], { cwd: repoDir, encoding: 'utf8' })
   assert.equal(gitDiff, '')
   assert.equal(existsSync(join(repoDir, 'docs', 'initiatives', 'other-slug')), false)
+
+  // Clean up temporary untracked adversarial probe files before MVP-1 dirty-worktree spawn check
+  for (const probe of ['.env', '.ENV', 'server.key', 'escape.txt']) {
+    rmSync(join(repoDir, probe), { force: true })
+  }
 
   // Verify host_faults & ActivityFeed contain redacted alerts for the initiative
   const initRecord = new InitiativeStore(host.domain.db).getBySlug('creator-kg')!
@@ -585,12 +707,14 @@ test('AC-005, AC-006, AC-007 & AC-008: E2E Gateway + built SPA + Main reply/init
   // Approve upstream intent.md & spec.md + __plan_bundle__ v1 -> mutate 1 byte -> 409 APPROVAL_STALE
   const intentDoc = showJson.docs.find((d: any) => d.filename === 'intent.md')
   const specDoc = showJson.docs.find((d: any) => d.filename === 'spec.md')
+  await waivePbDoc(host, initRecord.id, 'intent.md', intentDoc.sha256, 'intent')
   const apprIntent = await fetch(`${gw.url}/api/v1/repos/org__pb-e2e/initiatives/creator-kg/approve`, {
     method: 'POST',
     headers: { cookie, 'x-csrf-token': csrfToken, 'content-type': 'application/json' },
     body: JSON.stringify({ repository: 'org/pb-e2e', docPath: 'intent.md', sha256: intentDoc.sha256 }),
   })
   assert.equal(apprIntent.status, 200)
+  await waivePbDoc(host, initRecord.id, 'spec.md', specDoc.sha256, 'spec')
   const apprSpec = await fetch(`${gw.url}/api/v1/repos/org__pb-e2e/initiatives/creator-kg/approve`, {
     method: 'POST',
     headers: { cookie, 'x-csrf-token': csrfToken, 'content-type': 'application/json' },
@@ -598,6 +722,7 @@ test('AC-005, AC-006, AC-007 & AC-008: E2E Gateway + built SPA + Main reply/init
   })
   assert.equal(apprSpec.status, 200)
 
+  await waivePbDoc(host, initRecord.id, PLAN_BUNDLE_DOC_PATH, showJson.planBundleSha256, 'plan-v1')
   const apprV1 = (await (
     await fetch(`${gw.url}/api/v1/repos/org__pb-e2e/initiatives/creator-kg/approve`, {
       method: 'POST',
@@ -622,13 +747,14 @@ test('AC-005, AC-006, AC-007 & AC-008: E2E Gateway + built SPA + Main reply/init
       repository: 'org/pb-e2e',
       id: 'sp-stale',
       approvalId: apprV1.approval.id,
-      tasks: [{ title: 'Graph Schema', scope: 'Create tables', selected: true }],
+      tasks: [{ title: 'D-001: Graph Schema', scope: 'Create tables', selected: true }],
     }),
   })
   assert.equal(staleRes.status, 409)
   assert.equal((await staleRes.json()).code, 'APPROVAL_STALE')
 
-  // Re-approve v2 as __plan_bundle__ & spawn 2 adjusted tasks (skipping 3rd) + idempotency + 409 conflict
+  // Re-approve v2 as __plan_bundle__ & spawn 2 adjusted deliverables (skipping 3rd) + idempotency + 409 conflict
+  await waivePbDoc(host, initRecord.id, PLAN_BUNDLE_DOC_PATH, planBundleShaV2, 'plan-v2')
   const apprV2 = (await (
     await fetch(`${gw.url}/api/v1/repos/org__pb-e2e/initiatives/creator-kg/approve`, {
       method: 'POST',
@@ -646,9 +772,9 @@ test('AC-005, AC-006, AC-007 & AC-008: E2E Gateway + built SPA + Main reply/init
     id: 'sp-e2e-1',
     approvalId: apprV2.approval.id,
     tasks: [
-      { title: 'Graph Schema', scope: 'Create nodes and edges tables (v2)', selected: true },
-      { title: 'Graph API', scope: 'Add query endpoint', selected: true },
-      { title: 'Extra Docs', scope: 'Optional docs', selected: false },
+      { title: 'D-001: Graph Schema', scope: 'Create nodes and edges tables (v2)', selected: true },
+      { title: 'D-002: Graph API', scope: 'Add query endpoint', selected: true },
+      { title: 'D-003: Extra Docs', scope: 'Optional docs', selected: false },
     ],
   }
   const spawned = (await (
@@ -779,7 +905,7 @@ test('AC-009 & AC-010: real v3->v4 upgrade with 0600 backup, design restart reco
   d3.db.exec('PRAGMA user_version=3')
   d3.close()
 
-  // 2. Boot upgraded Host -> verify .v3-*.backup (0600), PRAGMA user_version=4, and lossless domain_* rows
+  // 2. Boot upgraded Host -> verify .v3-*.backup (0600), PRAGMA user_version=5, and lossless domain_* rows
   const hostB = new Host(cfgB, instB)
   await hostB.initialize()
 
@@ -787,7 +913,7 @@ test('AC-009 & AC-010: real v3->v4 upgrade with 0600 backup, design restart reco
   assert.equal(backups.length, 1)
   assert.equal(statSync(join(instB, backups[0])).mode & 0o777, 0o600)
   assert.equal(hostB.domain.db.prepare('PRAGMA user_version').get()!.user_version, formatVersion)
-  assert.equal(formatVersion, 4)
+  assert.equal(formatVersion, 5)
   assert.equal(hostB.domain.store.tickets.get(existingTicketId)?.mandate.scope, 'Preserve across v3->v4')
 
   const backupDb = new DatabaseSync(join(instB, backups[0]), { readOnly: true })

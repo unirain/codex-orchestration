@@ -1,4 +1,4 @@
-import { createServer } from 'node:http'
+import { createServer, request as httpRequest } from 'node:http'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, lstatSync } from 'node:fs'
@@ -116,16 +116,83 @@ export async function connect(dir: string, repo: string): Promise<Endpoint | und
     /* The daemon may still be starting or may have released its lock. */
   }
 }
+export const DEFAULT_INVOKE_TIMEOUT_MS = 120_000
+export const LONG_INVOKE_TIMEOUT_MS = 1_200_000
+
+export interface InvokeOptions {
+  timeoutMs?: number
+}
+
 export class HostRejection extends Error {}
-export async function invoke(i: Endpoint, action: string, body: Record<string, unknown>) {
-  const r = await fetch(i.url + '/' + action, {
-    method: 'POST',
-    headers: { authorization: 'Bearer ' + i.key, 'content-type': 'application/json' },
-    body: JSON.stringify(body),
-    redirect: 'error',
-    signal: AbortSignal.timeout(120000),
+
+export class HostTimeoutError extends Error {
+  readonly code = 'HOST_TIMEOUT'
+  readonly timeoutMs: number
+
+  constructor(action: string, timeoutMs: number) {
+    super(`Local host command "${action}" timed out after ${timeoutMs}ms`)
+    this.name = 'TimeoutError'
+    this.timeoutMs = timeoutMs
+  }
+}
+
+export async function invoke(
+  i: Endpoint,
+  action: string,
+  body: Record<string, unknown>,
+  options: InvokeOptions = {},
+) {
+  const timeoutMs =
+    typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.floor(options.timeoutMs)
+      : DEFAULT_INVOKE_TIMEOUT_MS
+  const url = new URL('/' + action, i.url)
+  const payload = Buffer.from(JSON.stringify(body), 'utf8')
+
+  const { statusCode, raw } = await new Promise<{ statusCode: number; raw: string }>((resolve, reject) => {
+    let settled = false
+    let timedOut = false
+    const finish = (fn: () => void) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      fn()
+    }
+    const req = httpRequest(
+      url,
+      {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer ' + i.key,
+          'content-type': 'application/json',
+          'content-length': String(payload.length),
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = []
+        res.on('data', (chunk) => chunks.push(chunk as Buffer))
+        res.on('error', (err) => finish(() => reject(timedOut ? new HostTimeoutError(action, timeoutMs) : err)))
+        res.on('end', () => {
+          const status = res.statusCode ?? 0
+          const text = Buffer.concat(chunks).toString('utf8')
+          finish(() => resolve({ statusCode: status, raw: text }))
+        })
+      },
+    )
+    const timer = setTimeout(() => {
+      timedOut = true
+      req.destroy(new HostTimeoutError(action, timeoutMs))
+    }, timeoutMs)
+    timer.unref?.()
+    req.on('error', (err) => {
+      finish(() => reject(timedOut ? new HostTimeoutError(action, timeoutMs) : err))
+    })
+    req.end(payload)
   })
-  const value = await r.json()
-  if (!r.ok) throw new HostRejection(value.error ?? 'Local host request failed')
+
+  const value = JSON.parse(raw || '{}')
+  if (statusCode < 200 || statusCode >= 300) {
+    throw new HostRejection(value.error ?? 'Local host request failed')
+  }
   return value
 }

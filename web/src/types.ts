@@ -1,5 +1,31 @@
 export type RepoState = 'stopped' | 'starting' | 'connected' | 'legacy' | 'error'
 
+export type Role =
+  | 'main'
+  | 'design'
+  | 'worker'
+  | 'evaluator'
+  | 'researcher'
+  | 'verifier-test'
+  | 'verifier-check'
+
+export const ALL_ROLES: readonly Role[] = [
+  'main',
+  'design',
+  'worker',
+  'evaluator',
+  'researcher',
+  'verifier-test',
+  'verifier-check',
+] as const
+
+export const MVP1_EXTENDED_ROLES: readonly Role[] = [
+  'evaluator',
+  'researcher',
+  'verifier-test',
+  'verifier-check',
+] as const
+
 export interface RepoCapabilities {
   workbenchView: boolean
   activity: boolean
@@ -8,6 +34,7 @@ export interface RepoCapabilities {
   retry: boolean
   grantCheck: boolean
   initiatives?: boolean
+  mvp1?: boolean
 }
 
 export interface RepoSummary {
@@ -27,6 +54,8 @@ export interface RepoSummary {
   activeInitiatives: number
   attentionCount: number
   faultCount: number
+  pendingGateCount?: number
+  behindBaseCount?: number
   staleCode?: boolean
 }
 
@@ -178,6 +207,8 @@ export interface WorkbenchTicket {
   initiativeId?: string | null
   initiativeSlug?: string | null
   approvalId?: string | null
+  deliverableId?: string | null
+  behindBase?: boolean
   deniedTargets?: string[]
   tests?: TicketTestRun[]
   pulls?: { number: number; settled: boolean }[]
@@ -202,6 +233,15 @@ export type InitiativeStageName =
   | 'completed'
   | 'archived'
 
+export interface DeliverableCountsSummary {
+  total: number
+  pending: number
+  waiting: number
+  blocked: number
+  spawned: number
+  merged: number
+}
+
 export interface ActiveInitiativeSummary {
   id: string
   title: string
@@ -210,8 +250,225 @@ export interface ActiveInitiativeSummary {
   docCount?: number
   running?: boolean
   pendingApproval: boolean
+  pendingGateCount?: number
+  behindBaseCount?: number
+  blockedDeliverableCount?: number
+  deliverableCounts?: DeliverableCountsSummary
+  waiverCount?: number
   ticketIds: string[]
   updatedAt: number
+}
+
+export interface SdlcSourceSummary {
+  source: 'vendor' | 'designSkillsDir' | null
+  root: string | null
+  revision: string | null
+  available: boolean
+  error: string | null
+}
+
+export type InitiativeWaiverKind =
+  | 'stage'
+  | 'structure'
+  | 'eval'
+  | 'verifier'
+  | 'dependency'
+  | 'base_drift'
+
+export type InitiativeEvalVerdict = 'READY' | 'NOT READY' | 'infra_error'
+export type InitiativeEvalBlockerClass = 'none' | 'doc_omission' | 'human_decision' | 'contradiction'
+
+export type InitiativeDeliverableStatus =
+  | 'pending'
+  | 'waiting_gate'
+  | 'waiting_dependency'
+  | 'blocked_base_drift'
+  | 'blocked_upstream'
+  | 'spawned'
+  | 'merged'
+  | 'superseded'
+
+export type InitiativeGateStatus = 'pending' | 'approved'
+
+export interface InitiativeWaiver {
+  id: string
+  initiativeId: string
+  kind: InitiativeWaiverKind
+  target: string
+  targetSha256: string | null
+  reason: string
+  waivedBy: string
+  waiverHash: string
+  idempotencyKey: string | null
+  payloadHash: string | null
+  createdAt: number
+}
+
+export interface InitiativeEvalFinding {
+  severity: 'BLOCKER' | 'IMPORTANT' | 'NIT'
+  dimension?: string
+  summary: string
+  evidence?: string
+  recommendation?: string
+}
+
+export interface InitiativeEvalRecord {
+  id: string
+  initiativeId: string
+  docPath: string
+  targetSha256: string
+  verdict: InitiativeEvalVerdict
+  score: number | null
+  dimensionScores: Record<string, number>
+  findings: InitiativeEvalFinding[]
+  needsHumanDecision: boolean
+  blockerClass: InitiativeEvalBlockerClass
+  round: number
+  whatWasNotChecked: string
+  reportPath: string | null
+  report: string
+  threadId: string | null
+  model: string | null
+  idempotencyKey: string | null
+  payloadHash: string | null
+  createdAt: number
+}
+
+export interface InitiativeDeliverable {
+  id: string
+  initiativeId: string
+  deliverableId: string
+  revisionId: string
+  planBundleSha256: string
+  summary: string
+  tasks: string[]
+  dependsOn: string[]
+  gateAfter: string | null
+  expectedWriteSet: string[]
+  protectedFiles: string[]
+  allowedTestPaths: string[]
+  verifyCommands: string[]
+  status: InitiativeDeliverableStatus
+  ticketId: string | null
+  behindBase: boolean
+  humanNarrowing: string | null
+  supersededByTicketId: string | null
+  blockedReason: string | null
+  createdAt: number
+  updatedAt: number
+}
+
+export interface InitiativeGate {
+  id: string
+  initiativeId: string
+  gateId: string
+  revisionId: string
+  planBundleSha256: string
+  dependsOn: string[]
+  evidence: string
+  unlocks: string[]
+  status: InitiativeGateStatus
+  approvedBy: string | null
+  approvedAt: number | null
+  approvalNote: string | null
+  idempotencyKey: string | null
+  payloadHash: string | null
+  createdAt: number
+  updatedAt: number
+}
+
+export interface InitiativeExecutionReport {
+  id: string
+  initiativeId: string
+  deliverableId: string
+  ticketId: string
+  revisionId: string
+  summary: string
+  filesChanged: string[]
+  testsRun: Array<string | { command: string; status?: string; summary?: string }>
+  followups: string[]
+  reportMarkdown: string
+  createdAt: number
+}
+
+export interface WorktreePreflightResult {
+  isGitRepo: boolean
+  clean: boolean
+  code: 'OK' | 'DIRTY_WORKTREE' | 'UNPUSHED_COMMITS'
+  dirtyFiles: string[]
+  ignoredInitiativeFiles: string[]
+  unpushedCommits: number
+  upstreamRef: string | null
+  message: string | null
+}
+
+export interface BaseDriftResult {
+  state: 'no_drift' | 'non_conflicting_drift' | 'conflicting_drift'
+  plannedBaseCommit: string | null
+  actualBaseCommit: string | null
+  baseBranch: string | null
+  changedFiles: string[]
+  conflictingFiles: string[]
+  summary: string | null
+}
+
+export interface PlanGraphIssue {
+  code: string
+  message: string
+  file?: string
+  id?: string
+  details?: Record<string, unknown>
+}
+
+export interface PlanTaskNode {
+  id: string
+  file: string
+  title: string
+  status: string
+  deliverableId: string
+  parent?: string | null
+  dependsOn: string[]
+  parallelGroup?: string | null
+  expectedWriteSet: string[]
+  protectedFiles: string[]
+  verifyCommands: string[]
+  testFiles?: string[]
+  allowedTestPaths: string[]
+  readonlyTestOnly?: boolean
+}
+
+export interface PlanDeliverableNode {
+  id: string
+  summary: string
+  taskIds: string[]
+  tasks?: PlanTaskNode[]
+  dependsOn: string[]
+  gateAfter: string | null
+  expectedWriteSet: string[]
+  protectedFiles: string[]
+  verifyCommands: string[]
+  testFiles?: string[]
+  allowedTestPaths: string[]
+  readonlyTestOnly?: boolean
+}
+
+export interface PlanGateNode {
+  id: string
+  dependsOn: string[]
+  evidence: string
+  unlocks: string[]
+  isTerminal?: boolean
+}
+
+export interface PlanGraphSummary {
+  ok: boolean
+  issues: PlanGraphIssue[]
+  planType?: string | null
+  deliverableMapHeading?: string
+  deliverables: PlanDeliverableNode[]
+  gates: PlanGateNode[]
+  tasks: PlanTaskNode[]
+  bundleSha256: string | null
 }
 
 export interface WorkbenchView {
@@ -225,12 +482,23 @@ export interface WorkbenchView {
   codeStamp?: string
   remoteWrites: boolean
   githubAccount: string | null
+  sdlcSource?: SdlcSourceSummary
+  pendingGateCount?: number
+  behindBaseCount?: number
   slots?: {
     worker: { occupied: number; limit: number; standardLimit: number }
     design: { active: number; limit: number }
+    evaluator?: { active: number; limit: number }
+    researcher?: { active: number; limit: number }
+    verifier?: { active: number; limit: number }
   }
-  tokens?: { main: number; worker: number; design: number }
-  models?: { main: string | null; worker: string | null; design: string | null }
+  tokens?: Partial<Record<Role, number>> & { main: number; worker: number; design: number }
+  usageByRole?: Partial<Record<Role, number>>
+  models?: Partial<Record<Role, string | null>> & {
+    main: string | null
+    worker: string | null
+    design: string | null
+  }
   tickets: WorkbenchTicket[]
   activeInitiatives: ActiveInitiativeSummary[]
   latestActivitySeq: number
@@ -253,6 +521,9 @@ export interface InitiativeListItem {
   docCount: number
   running?: boolean
   pendingApproval: boolean
+  pendingGateCount?: number
+  behindBaseCount?: number
+  blockedDeliverableCount?: number
   ticketCount: number
   ticketIds: string[]
 }
@@ -322,8 +593,16 @@ export interface InitiativeDoc {
 
 export interface ProposedTicket {
   tempId?: string
+  deliverableId?: string
   title: string
   scope: string
+  tasks?: string[]
+  dependsOn?: string[]
+  gateAfter?: string | null
+  expectedWriteSet?: string[]
+  protectedFiles?: string[]
+  allowedTestPaths?: string[]
+  verifyCommands?: string[]
   selected: boolean
 }
 
@@ -336,6 +615,8 @@ export interface InitiativeLinkedTicket {
   status: string
   stage?: TicketStage
   mandate?: TicketMandate | string
+  deliverableId?: string | null
+  behindBase?: boolean
 }
 
 export interface InitiativeTurn {
@@ -360,12 +641,29 @@ export interface InitiativeDetailInfo {
   archivedAt: number | null
 }
 
+export interface InitiativeLatestEvals {
+  'intent.md': InitiativeEvalRecord | null
+  'spec.md': InitiativeEvalRecord | null
+  '__plan_bundle__': InitiativeEvalRecord | null
+}
+
 export interface InitiativeDetailResponse {
   repo: string
+  sdlcSource?: SdlcSourceSummary
   initiative: InitiativeDetailInfo
   docs: InitiativeDoc[]
   docTree?: DocTreeNode[]
   approvals: InitiativeApproval[]
+  waivers?: InitiativeWaiver[]
+  evals?: InitiativeEvalRecord[]
+  latestEvals?: InitiativeLatestEvals
+  deliverables?: InitiativeDeliverable[]
+  gates?: InitiativeGate[]
+  reports?: InitiativeExecutionReport[]
+  pendingGateCount?: number
+  behindBaseCount?: number
+  blockedDeliverableCount?: number
+  planGraph?: PlanGraphSummary | null
   intentSha256?: string | null
   specSha256?: string | null
   planBundleSha256?: string | null
@@ -377,6 +675,82 @@ export interface InitiativeDetailResponse {
   proposedTickets?: ProposedTicket[]
   tickets: InitiativeLinkedTicket[]
   turns: InitiativeTurn[]
+}
+
+export interface InitiativePlanPreviewResponse {
+  ok: boolean
+  repo: string
+  initiativeId: string
+  slug: string
+  planBundleSha256: string | null
+  issues: PlanGraphIssue[]
+  graph: {
+    planType: string | null
+    deliverableMapHeading: string
+    bundleSha256: string
+    deliverables: PlanDeliverableNode[]
+    gates: PlanGateNode[]
+    tasks: PlanTaskNode[]
+  } | null
+  wave1DeliverableIds: string[]
+  preflight: {
+    worktree: WorktreePreflightResult
+    plannedBaseCommit: string | null
+    baseDriftByDeliverable: Record<string, BaseDriftResult>
+  }
+  chainValid: boolean
+  staleDocs: string[]
+  unapprovedDocs: string[]
+  latestPlanEval: InitiativeEvalRecord | null
+  waivers: InitiativeWaiver[]
+  evalsCount: number
+}
+
+export interface InitiativeWaivePayload {
+  repository: string
+  id: string
+  kind: InitiativeWaiverKind
+  target: string
+  targetSha256?: string
+  reason: string
+  waivedBy?: string
+  waiverId?: string
+}
+
+export interface InitiativeWaiveResponse {
+  ok: true
+  id: string
+  initiativeId: string
+  slug: string
+  waiver: InitiativeWaiver
+  header:
+    | string
+    | { specification: string; specificationVersion: string; lines: string }
+    | null
+}
+
+export interface InitiativeEvalPayload {
+  repository: string
+  id: string
+  docPath: 'intent.md' | 'spec.md' | '__plan_bundle__'
+  workType?: 'project' | 'feature' | 'improvement' | 'bug'
+  autoRevise?: boolean
+}
+
+export interface InitiativeEvalResponse {
+  ok: boolean
+  id: string
+  initiativeId: string
+  slug: string
+  docPath: string
+  targetSha256: string
+  status: 'ready' | 'needs_human_decision' | 'max_rounds_reached' | 'infra_error' | 'not_ready'
+  eval: InitiativeEvalRecord
+  rounds: InitiativeEvalRecord[]
+  autoRevised: boolean
+  autoRevisionNoChange?: boolean
+  roundsUsed: number
+  maxRounds: number
 }
 
 export interface InitiativeMessageResponse {
@@ -397,13 +771,31 @@ export interface InitiativeApproveResponse {
   stage: string
   approval: InitiativeApproval
   planBundleSha256?: string | null
+  evalId?: string | null
+  evalWaiverId?: string | null
   proposedTickets?: ProposedTicket[]
+  proposedDeliverables?: PlanDeliverableNode[]
+  proposedGates?: PlanGateNode[]
+}
+
+export interface InitiativeSpawnDeliverableInput {
+  deliverableId: string
+  selected?: boolean
+  title?: string
+  scope?: string
+  humanNarrowing?: string
+  expectedWriteSet?: string[]
+  protectedFiles?: string[]
+  gateAfter?: string | null
+  skipGate?: boolean
 }
 
 export interface InitiativeSpawnTaskInput {
+  deliverableId?: string
   title: string
   scope: string
   selected: boolean
+  humanNarrowing?: string
 }
 
 export interface InitiativeSpawnResponse {
@@ -421,10 +813,76 @@ export interface InitiativeSpawnResponse {
   tickets: Array<{
     ticketId: string
     triggerId: string
+    deliverableId?: string
     title: string
     scope: string
     mandate: TicketMandate
   }>
+  deliverables?: InitiativeDeliverable[]
+  gates?: InitiativeGate[]
+  skippedDeliverables?: string[]
+  baseDriftSummary?: string | null
+}
+
+export interface InitiativeGateApprovePayload {
+  repository: string
+  id: string
+  gateId: string
+  revisionId?: string
+  planBundleSha256?: string
+  note?: string
+  approver?: string
+}
+
+export interface InitiativeGateApproveResponse {
+  ok: true
+  id: string
+  initiativeId: string
+  slug: string
+  stage: InitiativeStageName | string
+  gate: InitiativeGate
+  unlockedDeliverables: Array<{ deliverableId: string; ticketId: string }>
+  blockedDeliverables: Array<{ deliverableId: string; status: string; reason: string }>
+  completed: boolean
+}
+
+export type DeliverableRecoveryAction =
+  | 'retry_upstream'
+  | 'waive_dependency'
+  | 'waive_base_drift'
+  | 'retry_unlock'
+  | 'reopen_design'
+
+export interface InitiativeDeliverableRecoverPayload {
+  repository: string
+  id: string
+  deliverableId: string
+  action: DeliverableRecoveryAction
+  upstreamDeliverableId?: string
+  reason?: string
+  actor?: string
+  revisionId?: string
+}
+
+export interface InitiativeDeliverableRecoverResponse {
+  ok: true
+  id: string
+  initiativeId: string
+  action: string
+  deliverable: InitiativeDeliverable
+  waiver?: InitiativeWaiver
+  upstreamDeliverable?: InitiativeDeliverable
+  replacementTicket?: {
+    ticketId: string
+    triggerId: string
+    deliverableId: string
+    title: string
+    scope: string
+    mandate: TicketMandate
+  }
+  unlockedDeliverables?: Array<{ deliverableId: string; ticketId: string }>
+  blockedDeliverables?: Array<{ deliverableId: string; status: string; reason: string }>
+  note?: string
 }
 
 export interface InitiativeArchiveResponse {
@@ -445,15 +903,35 @@ export interface TraceTicketInitiativeInfo {
   docSha256: string
 }
 
+export interface TraceTicketDeliverableInfo {
+  deliverableId: string
+  revisionId: string
+  status: string
+  behindBase: boolean
+  blockedReason: string | null
+  executionReport?: InitiativeExecutionReport | null
+}
+
 export interface TraceResponse {
+  sdlcSource?: SdlcSourceSummary
+  models?: Partial<Record<Role, string | null>>
+  usageByRole?: Partial<Record<Role, number>>
   initiative?: InitiativeDetailInfo | null
   approvals?: InitiativeApproval[]
+  waivers?: InitiativeWaiver[]
+  evals?: InitiativeEvalRecord[]
+  deliverables?: InitiativeDeliverable[]
+  gates?: InitiativeGate[]
+  reports?: InitiativeExecutionReport[]
+  pendingGateCount?: number
+  behindBaseCount?: number
   tickets?: Array<{
     id: string
     mandate?: TicketMandate | string
     assignments?: Array<Record<string, unknown>>
     ended?: unknown
     initiative?: TraceTicketInitiativeInfo | null
+    deliverable?: TraceTicketDeliverableInfo | null
     history?: unknown[]
     deliveries?: unknown[]
     tests?: unknown[]
@@ -711,6 +1189,7 @@ export interface DebugTraceSummary {
 export interface DebugTracesListResponse {
   repo: string
   provider: string
+  usageByRole?: Partial<Record<Role, number>>
   traces: DebugTraceSummary[]
 }
 

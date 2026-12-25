@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import type { TokenUsageBreakdown } from '../codex/session.ts'
+import type { Role } from '../codex/tools.ts'
 import { key } from '../core/ids.ts'
 import type { Domain } from '../domain.ts'
 import type { Config } from './config.ts'
@@ -11,7 +12,7 @@ import { redact, tailBytes, type Supervision, type TestRun } from './supervision
 const MAX_TRACE_SPANS = 2000
 const MAX_PAYLOAD_BYTES = 8 * 1024
 
-export type TraceRole = 'engine' | 'main' | 'design' | 'worker' | 'system'
+export type TraceRole = 'engine' | Role | 'system'
 export type TraceSpanKind = 'turn' | 'tool' | 'decision' | 'error'
 export type TraceStatus = 'queued' | 'running' | 'completed' | 'failed' | 'interrupted'
 
@@ -296,9 +297,21 @@ function inferToolFromReceipt(
     }
     return { tool: 'orchestrator_route', inferredRequest: null }
   }
-  if (role === 'design') {
+  if (role === 'design' || role === 'evaluator') {
     if (Array.isArray(obj.files)) {
       return { tool: 'initiative_list_files', inferredRequest: null }
+    }
+    if (typeof obj.skill === 'string' && typeof obj.content === 'string') {
+      return { tool: 'initiative_read_skill', inferredRequest: { skill: obj.skill, path: obj.path } }
+    }
+    if ('structurallyComplete' in obj && typeof obj.kind === 'string') {
+      return { tool: 'initiative_eval_structure', inferredRequest: { target: obj.kind } }
+    }
+    if ('op' in obj && typeof obj.op === 'string') {
+      return { tool: 'initiative_git_info', inferredRequest: { op: obj.op } }
+    }
+    if (typeof obj.evalSubmitted === 'boolean' || ('verdict' in obj && 'score' in obj)) {
+      return { tool: 'initiative_submit_eval', inferredRequest: null }
     }
     if (typeof obj.path === 'string' && typeof obj.content === 'string') {
       return {
@@ -331,6 +344,9 @@ function inferToolFromReceipt(
     return { tool: 'initiative_tool', inferredRequest: null }
   }
   // worker
+  if (typeof obj.reportId === 'string' && typeof obj.recorded === 'boolean') {
+    return { tool: 'orchestrator_execution_report', inferredRequest: null }
+  }
   if (typeof obj.run === 'string' && typeof obj.status === 'string') {
     return { tool: 'orchestrator_test', inferredRequest: null }
   }
@@ -885,7 +901,20 @@ export class TraceRecorder {
       } catch {
         /* keep fallback */
       }
-      const component = role === 'main' ? 'Main' : role === 'design' ? 'Design' : 'Worker'
+      const component =
+        role === 'main'
+          ? 'Main'
+          : role === 'design'
+            ? 'Design'
+            : role === 'evaluator'
+              ? 'Evaluator'
+              : role === 'researcher'
+                ? 'Researcher'
+                : role === 'verifier-test'
+                  ? 'Verifier-Test'
+                  : role === 'verifier-check'
+                    ? 'Verifier-Check'
+                    : 'Worker'
       return {
         id: `inferred:${callId}`,
         seq: idx + 1,
@@ -1609,6 +1638,7 @@ export class TraceRecorder {
   listTraces(limit = 50): {
     repo: string
     provider: string
+    usageByRole: Record<Role, number>
     traces: QuestionTraceSummary[]
   } {
     const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)))
@@ -1637,6 +1667,7 @@ export class TraceRecorder {
     return {
       repo: this.config.repository,
       provider: this.config.provider,
+      usageByRole: this.supervision.usageByRoles(),
       traces: summaries.slice(0, safeLimit),
     }
   }

@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "id": "20261224T064359Z-966103",
+  "ticket": "design-to-impl-pipeline",
+  "type": "task",
+  "at": "2026-12-24T06:43:59Z",
+  "seq": 1798094639998794000,
+  "branch": "work/design-to-impl-mvp1-ui",
+  "data": {
+    "task": "TASK-008",
+    "status": "Done",
+    "commit": "",
+    "note": "Implemented MVP-1 Web SPA (eval drawer, waivers, Deliverable/GATE DAG, narrowing modal, 7-role telemetry, 43/43 Vitest green, 2-round visual loop)"
+  }
+}

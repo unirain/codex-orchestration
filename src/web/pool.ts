@@ -11,7 +11,14 @@ import {
   type DiscoveredBinding,
 } from '../host/config.ts'
 import { connectHost, connectOrStartHost, stopEndpoint, type LaunchOptions } from '../host/launch.ts'
-import { connect, HostRejection, invoke, type Endpoint } from '../host/server.ts'
+import {
+  connect,
+  HostRejection,
+  HostTimeoutError,
+  invoke,
+  LONG_INVOKE_TIMEOUT_MS,
+  type Endpoint,
+} from '../host/server.ts'
 import { computeCodeStamp } from '../host/version.ts'
 
 export type RepoState = 'stopped' | 'starting' | 'connected' | 'legacy' | 'error'
@@ -24,6 +31,8 @@ export interface RepoCapabilities {
   retry: boolean
   grantCheck: boolean
   initiatives: boolean
+  /** True when the connected single-repo host supports MVP-1 SDLC & Deliverable/GATE commands. */
+  mvp1: boolean
 }
 
 export interface RepoSummary {
@@ -38,6 +47,8 @@ export interface RepoSummary {
   githubAccount: string | null
   runningTickets: number
   activeInitiatives: number
+  pendingGateCount: number
+  behindBaseCount: number
   attentionCount: number
   faultCount: number
   staleCode?: boolean
@@ -77,6 +88,19 @@ export interface RepoPoolOptions {
   activePollMs?: number
   idlePollMs?: number
   launchOptions?: LaunchOptions
+  commandTimeouts?: Record<string, number>
+}
+
+export interface CommandOptions {
+  notifyAfter?: boolean
+  autoStart?: boolean
+  timeoutMs?: number
+}
+
+export const DEFAULT_LONG_ACTION_TIMEOUT_MS = LONG_INVOKE_TIMEOUT_MS
+
+const DEFAULT_ACTION_TIMEOUTS: Record<string, number> = {
+  'initiative-eval': DEFAULT_LONG_ACTION_TIMEOUT_MS,
 }
 
 const FULL_CAPABILITIES: RepoCapabilities = {
@@ -87,6 +111,18 @@ const FULL_CAPABILITIES: RepoCapabilities = {
   retry: true,
   grantCheck: true,
   initiatives: true,
+  mvp1: true,
+}
+
+const PHASE_B_CAPABILITIES: RepoCapabilities = {
+  workbenchView: true,
+  activity: true,
+  changes: true,
+  review: true,
+  retry: true,
+  grantCheck: true,
+  initiatives: true,
+  mvp1: false,
 }
 
 const PHASE_A_CAPABILITIES: RepoCapabilities = {
@@ -97,6 +133,7 @@ const PHASE_A_CAPABILITIES: RepoCapabilities = {
   retry: true,
   grantCheck: true,
   initiatives: false,
+  mvp1: false,
 }
 
 const LEGACY_CAPABILITIES: RepoCapabilities = {
@@ -107,7 +144,10 @@ const LEGACY_CAPABILITIES: RepoCapabilities = {
   retry: false,
   grantCheck: false,
   initiatives: false,
+  mvp1: false,
 }
+
+const MVP1_LEGACY_ERROR = 'Connected host does not support MVP-1 SDLC orchestration commands'
 
 const WORKBENCH_ONLY_ACTIONS = new Set([
   'workbench-view',
@@ -127,6 +167,21 @@ const INITIATIVE_ACTIONS = new Set([
   'initiative-archive',
 ])
 
+const MVP1_ACTIONS = new Set([
+  'initiative-plan-preview',
+  'initiative-waive',
+  'initiative-eval',
+  'initiative-gate-approve',
+  'initiative-deliverable-recover',
+])
+
+const MVP1_ONLY_ROLES = new Set([
+  'evaluator',
+  'researcher',
+  'verifier-test',
+  'verifier-check',
+])
+
 interface RepoEntry {
   repoKey: string
   repository: string
@@ -142,6 +197,8 @@ interface RepoEntry {
   githubAccount: string | null
   runningTickets: number
   activeInitiatives: number
+  pendingGateCount: number
+  behindBaseCount: number
   attentionCount: number
   faultCount: number
   staleCode: boolean
@@ -149,38 +206,168 @@ interface RepoEntry {
   legacyReason?: string
   lastPolledAt: number
   polling?: Promise<void>
+  repollRequested?: boolean
   activating?: Promise<RepoSummary>
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+function hasMvp1WorkbenchFields(view: Record<string, unknown>): boolean {
+  return isPlainObject(view.usageByRole) && isPlainObject(view.sdlcSource)
+}
+
+function toNonNegativeInt(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null
+  return Math.max(0, Math.floor(value))
 }
 
 function isUnknownHostCommand(message: string): boolean {
   return /unknown command|unknown operation/i.test(message)
 }
 
-function mapHostRejection(message: string): GatewayError {
-  if (/INVALID_PLAN_APPROVAL_TARGET/i.test(message)) {
-    return new GatewayError(400, 'INVALID_PLAN_APPROVAL_TARGET', message)
+function isInvokeTimeoutError(err: unknown): boolean {
+  if (err instanceof HostTimeoutError) return true
+  if (!err || typeof err !== 'object') return false
+  const e = err as { name?: unknown; code?: unknown; cause?: unknown }
+  if (e.name === 'TimeoutError' || e.name === 'AbortError') return true
+  if (
+    e.code === 'HOST_TIMEOUT' ||
+    e.code === 'ETIMEDOUT' ||
+    e.code === 'ABORT_ERR' ||
+    e.code === 'UND_ERR_HEADERS_TIMEOUT' ||
+    e.code === 'UND_ERR_BODY_TIMEOUT'
+  ) {
+    return true
   }
-  if (/DOC_HASH_MISMATCH/i.test(message)) {
+  if (e.cause && e.cause !== err) return isInvokeTimeoutError(e.cause)
+  return false
+}
+
+async function probeEndpointHealth(endpoint: Endpoint, expectedRepo: string): Promise<boolean> {
+  try {
+    const res = await fetch(endpoint.url + '/health', {
+      headers: { authorization: 'Bearer ' + endpoint.key },
+      redirect: 'error',
+      signal: AbortSignal.timeout(1500),
+    })
+    if (!res.ok) return false
+    const body = (await res.json()) as { repo?: unknown }
+    return body.repo === expectedRepo
+  } catch {
+    return false
+  }
+}
+
+const HOST_ERROR_STATUS: Record<string, number> = {
+  // 400
+  INVALID_PLAN_APPROVAL_TARGET: 400,
+  INVALID_STAGE: 400,
+  PLAN_GRAPH_INVALID: 400,
+  WAIVER_HEADER_MALFORMED: 400,
+  WRITE_SET_ESCALATION_FORBIDDEN: 400,
+  PROTECTED_FILES_REMOVAL_FORBIDDEN: 400,
+  GATE_SKIP_FORBIDDEN: 400,
+  DEPENDENCY_CLOSURE_VIOLATION: 400,
+  UNKNOWN_DELIVERABLE: 400,
+  EMPTY_SELECTION: 400,
+  INVALID_SPAWN_SELECTION: 400,
+  INVALID_RECOVERY_ACTION: 400,
+  REPO_MISMATCH: 400,
+  TICKET_ENDED: 400,
+  NOT_RETRYABLE: 400,
+  // 403
+  WAIVER_FORGED_OR_UNKNOWN: 403,
+  WAIVER_HASH_MISMATCH: 403,
+  // 404
+  INITIATIVE_NOT_FOUND: 404,
+  DOC_NOT_FOUND: 404,
+  GATE_NOT_FOUND: 404,
+  DELIVERABLE_NOT_FOUND: 404,
+  TICKET_NOT_FOUND: 404,
+  TRACE_NOT_FOUND: 404,
+  // 409
+  DOC_HASH_MISMATCH: 409,
+  APPROVAL_REQUIRED: 409,
+  APPROVAL_STALE: 409,
+  UPSTREAM_STAGE_REQUIRED: 409,
+  EVAL_REQUIRED: 409,
+  STRUCTURE_CHECK_FAILED: 409,
+  STALE_GATE_PLAN_BUNDLE: 409,
+  GATE_DEPENDENCIES_UNMET: 409,
+  DIRTY_WORKTREE: 409,
+  UNPUSHED_COMMITS: 409,
+  BASE_DRIFT_CONFLICT: 409,
+  RECOVERY_PRECONDITION_FAILED: 409,
+  RECOVERY_IN_PROGRESS: 409,
+  IDEMPOTENCY_CONFLICT: 409,
+  INITIATIVE_ARCHIVED: 409,
+  // 422
+  LEGACY_HOST: 422,
+  // 503
+  PYTHON_UNAVAILABLE: 503,
+  SKILLS_SOURCE_UNAVAILABLE: 503,
+  HOST_UNAVAILABLE: 503,
+  // 504
+  HOST_TIMEOUT: 504,
+}
+
+function buildMappedHostError(code: string, status: number, message: string): GatewayError {
+  if (code === 'DOC_HASH_MISMATCH') {
     const match = /current\s+([a-f0-9]{64})/i.exec(message)
     return new GatewayError(
-      409,
-      'DOC_HASH_MISMATCH',
+      status,
+      code,
       message,
       match ? { currentSha256: match[1] } : undefined,
     )
   }
-  if (/APPROVAL_REQUIRED/i.test(message)) return new GatewayError(409, 'APPROVAL_REQUIRED', message)
-  if (/APPROVAL_STALE/i.test(message)) return new GatewayError(409, 'APPROVAL_STALE', message)
-  if (/INITIATIVE_ARCHIVED|archived initiative/i.test(message)) {
+  return new GatewayError(status, code, message)
+}
+
+export function mapHostRejection(message: string): GatewayError {
+  const leading = /^\s*([A-Z][A-Z0-9_]+):/.exec(message)
+  if (leading) {
+    const code = leading[1]
+    const status = HOST_ERROR_STATUS[code]
+    if (status !== undefined) return buildMappedHostError(code, status, message)
+  }
+
+  for (const match of message.matchAll(/\b([A-Z][A-Z0-9_]+):/g)) {
+    const code = match[1]
+    const status = HOST_ERROR_STATUS[code]
+    if (status !== undefined) return buildMappedHostError(code, status, message)
+  }
+
+  for (const match of message.matchAll(/\b([A-Z][A-Z0-9_]{3,})\b/g)) {
+    const code = match[1]
+    const status = HOST_ERROR_STATUS[code]
+    if (status !== undefined) return buildMappedHostError(code, status, message)
+  }
+
+  if (/archived initiative/i.test(message)) {
     return new GatewayError(409, 'INITIATIVE_ARCHIVED', message)
   }
-  if (/IDEMPOTENCY_CONFLICT|idempotency key conflict|同一发送标识|发送标识对应的消息不同/i.test(message)) {
+  if (/idempotency key conflict|同一发送标识|发送标识对应的消息不同/i.test(message)) {
     return new GatewayError(409, 'IDEMPOTENCY_CONFLICT', message)
   }
-  if (/unknown initiative/i.test(message)) return new GatewayError(404, 'INITIATIVE_NOT_FOUND', message)
-  if (/unknown trace/i.test(message)) return new GatewayError(404, 'TRACE_NOT_FOUND', message)
-  if (/document not found|ENOENT/i.test(message)) return new GatewayError(404, 'DOC_NOT_FOUND', message)
-  if (/illegal initiative stage transition|unknown initiative stage|non-execution initiative stages|INVALID_STAGE/i.test(message)) {
+  if (/unknown (?:initiative )?gate/i.test(message)) {
+    return new GatewayError(404, 'GATE_NOT_FOUND', message)
+  }
+  if (/unknown initiative/i.test(message)) {
+    return new GatewayError(404, 'INITIATIVE_NOT_FOUND', message)
+  }
+  if (/unknown deliverable/i.test(message)) {
+    return new GatewayError(404, 'DELIVERABLE_NOT_FOUND', message)
+  }
+  if (/unknown trace/i.test(message)) {
+    return new GatewayError(404, 'TRACE_NOT_FOUND', message)
+  }
+  if (/document not found|ENOENT/i.test(message)) {
+    return new GatewayError(404, 'DOC_NOT_FOUND', message)
+  }
+  if (/illegal initiative stage transition|unknown initiative stage|non-execution initiative stages/i.test(message)) {
     return new GatewayError(400, 'INVALID_STAGE', message)
   }
   if (/ticket ended/i.test(message)) return new GatewayError(400, 'TICKET_ENDED', message)
@@ -195,9 +382,12 @@ function mapHostRejection(message: string): GatewayError {
   return new GatewayError(400, 'BAD_REQUEST', message)
 }
 
-function sanitizeMessage(msg: unknown, config?: Config): string {
+function sanitizeMessage(msg: unknown, config?: Config, extraSecrets: readonly string[] = []): string {
   const raw = msg instanceof Error ? msg.message : String(msg)
-  const secrets = config ? [process.env[config.modelKeyEnv] ?? ''].filter(Boolean) : []
+  const secrets = [
+    ...(config ? [process.env[config.modelKeyEnv] ?? ''] : []),
+    ...extraSecrets,
+  ].filter(Boolean)
   return sanitizeSummary(raw, secrets)
 }
 
@@ -236,6 +426,14 @@ export class RepoPool {
     return { ...base, parentPid: process.pid }
   }
 
+  private sanitizeEntryError(entry: RepoEntry, err: unknown, extraSecrets: readonly string[] = []): string {
+    const secrets = [
+      ...(entry.endpoint?.key ? [entry.endpoint.key] : []),
+      ...extraSecrets,
+    ]
+    return sanitizeMessage(err, entry.config, secrets)
+  }
+
   private toSummary(entry: RepoEntry): RepoSummary {
     return {
       repoKey: entry.repoKey,
@@ -249,6 +447,8 @@ export class RepoPool {
       githubAccount: entry.githubAccount,
       runningTickets: entry.runningTickets,
       activeInitiatives: entry.activeInitiatives,
+      pendingGateCount: entry.pendingGateCount,
+      behindBaseCount: entry.behindBaseCount,
       attentionCount: entry.attentionCount,
       faultCount: entry.faultCount,
       ...(entry.staleCode ? { staleCode: true } : {}),
@@ -337,7 +537,7 @@ export class RepoPool {
       }
     } catch (err) {
       entry.state = 'error'
-      entry.lastError = sanitizeMessage(err, entry.config)
+      entry.lastError = this.sanitizeEntryError(entry, err)
     }
 
     this.emitReposSnapshot()
@@ -454,7 +654,7 @@ export class RepoPool {
           }
         } catch (err) {
           entry.state = 'error'
-          entry.lastError = sanitizeMessage(err, entry.config)
+          entry.lastError = this.sanitizeEntryError(entry, err)
         }
       }),
     )
@@ -485,6 +685,8 @@ export class RepoPool {
       githubAccount: b.config.github?.account ?? null,
       runningTickets: 0,
       activeInitiatives: 0,
+      pendingGateCount: 0,
+      behindBaseCount: 0,
       attentionCount: 0,
       faultCount: 0,
       staleCode: false,
@@ -532,7 +734,7 @@ export class RepoPool {
           return
         }
       }
-      this.applyWorkbenchView(entry, view, expectedStamp)
+      this.applyWorkbenchView(entry, view, expectedStamp, false)
       entry.state = 'connected'
       entry.legacy = false
       let supportsInitiatives = true
@@ -543,7 +745,12 @@ export class RepoPool {
           supportsInitiatives = false
         }
       }
-      entry.capabilities = supportsInitiatives ? { ...FULL_CAPABILITIES } : { ...PHASE_A_CAPABILITIES }
+      const supportsMvp1 = supportsInitiatives && hasMvp1WorkbenchFields(view)
+      entry.capabilities = supportsInitiatives
+        ? supportsMvp1
+          ? { ...FULL_CAPABILITIES }
+          : { ...PHASE_B_CAPABILITIES }
+        : { ...PHASE_A_CAPABILITIES }
       entry.lastError = undefined
       entry.legacyReason = undefined
     } catch (err) {
@@ -566,6 +773,7 @@ export class RepoPool {
     entry: RepoEntry,
     view: Record<string, unknown>,
     expectedStamp?: string,
+    emitOnChange = true,
   ) {
     const prevInstance = entry.instanceId
     const nextInstance = typeof view.instanceId === 'string' ? view.instanceId : null
@@ -581,21 +789,52 @@ export class RepoPool {
         })
       }
     }
+    const prevRemoteWrites = entry.remoteWrites
+    const prevRunningTickets = entry.runningTickets
+    const prevActiveInitiatives = entry.activeInitiatives
+    const prevPendingGateCount = entry.pendingGateCount
+    const prevBehindBaseCount = entry.behindBaseCount
+    const prevAttentionCount = entry.attentionCount
+    const prevFaultCount = entry.faultCount
+    const prevStaleCode = entry.staleCode
+
     entry.instanceId = nextInstance
     entry.remoteWrites = Boolean(view.remoteWrites)
     entry.githubAccount =
       typeof view.githubAccount === 'string' ? view.githubAccount : (entry.config.github?.account ?? null)
     const tickets = Array.isArray(view.tickets) ? (view.tickets as Array<Record<string, unknown>>) : []
+    const activeInits = Array.isArray(view.activeInitiatives)
+      ? (view.activeInitiatives as Array<Record<string, unknown>>)
+      : []
     entry.runningTickets = tickets.filter((t) => t.status === 'running' || t.status === 'queued').length
-    entry.activeInitiatives = Array.isArray(view.activeInitiatives) ? view.activeInitiatives.length : 0
+    entry.activeInitiatives = activeInits.length
+    const topPendingGates = toNonNegativeInt(view.pendingGateCount)
+    entry.pendingGateCount =
+      topPendingGates !== null
+        ? topPendingGates
+        : activeInits.reduce((acc, i) => acc + (toNonNegativeInt(i.pendingGateCount) ?? 0), 0)
+    const topBehindBase = toNonNegativeInt(view.behindBaseCount)
+    entry.behindBaseCount =
+      topBehindBase !== null
+        ? topBehindBase
+        : activeInits.reduce((acc, i) => acc + (toNonNegativeInt(i.behindBaseCount) ?? 0), 0)
     entry.attentionCount = tickets.filter((t) => Boolean(t.question)).length
     entry.faultCount = Array.isArray(view.faults) ? view.faults.length : 0
     const currentStamp = expectedStamp ?? this.getCurrentCodeStamp(false)
     const remoteStamp = typeof view.codeStamp === 'string' && view.codeStamp ? view.codeStamp : null
-    const nextStale = !entry.legacy && remoteStamp !== currentStamp
-    if (nextStale !== entry.staleCode) {
-      entry.staleCode = nextStale
-      if (entry.state === 'connected') this.emitRepoState(entry)
+    entry.staleCode = !entry.legacy && remoteStamp !== currentStamp
+
+    const summaryChanged =
+      entry.staleCode !== prevStaleCode ||
+      entry.remoteWrites !== prevRemoteWrites ||
+      entry.runningTickets !== prevRunningTickets ||
+      entry.activeInitiatives !== prevActiveInitiatives ||
+      entry.pendingGateCount !== prevPendingGateCount ||
+      entry.behindBaseCount !== prevBehindBaseCount ||
+      entry.attentionCount !== prevAttentionCount ||
+      entry.faultCount !== prevFaultCount
+    if (emitOnChange && summaryChanged && entry.state === 'connected') {
+      this.emitRepoState(entry)
     }
   }
 
@@ -605,6 +844,8 @@ export class RepoPool {
     const tickets = Array.isArray(view.tickets) ? (view.tickets as Array<Record<string, unknown>>) : []
     entry.runningTickets = tickets.filter((t) => t.status === 'running' || t.status === 'queued').length
     entry.activeInitiatives = 0
+    entry.pendingGateCount = 0
+    entry.behindBaseCount = 0
     entry.attentionCount = tickets.filter((t) => Boolean(t.question)).length
     entry.faultCount = Array.isArray(view.faults) ? view.faults.length : 0
   }
@@ -657,6 +898,8 @@ export class RepoPool {
       instanceId: null,
       remoteWrites: Boolean(statusView.remoteWrites),
       githubAccount: entry.config.github?.account ?? null,
+      pendingGateCount: 0,
+      behindBaseCount: 0,
       slots: {
         worker: { occupied: Number(statusView.occupied ?? 0), limit: 4, standardLimit: 3 },
         design: { active: 0, limit: 2 },
@@ -694,9 +937,10 @@ export class RepoPool {
         this.emitRepoState(entry)
         return this.toSummary(entry)
       } catch (err) {
+        const extra = entry.endpoint?.key ? [entry.endpoint.key] : []
         entry.endpoint = undefined
         entry.state = 'error'
-        entry.lastError = sanitizeMessage(err, entry.config)
+        entry.lastError = this.sanitizeEntryError(entry, err, extra)
         this.emitRepoState(entry)
         throw new GatewayError(503, 'HOST_UNAVAILABLE', entry.lastError)
       } finally {
@@ -720,10 +964,13 @@ export class RepoPool {
     entry.endpoint = undefined
     entry.state = 'stopped'
     entry.legacy = false
+    entry.capabilities = { ...LEGACY_CAPABILITIES }
     entry.instanceId = null
     entry.staleCode = false
     entry.runningTickets = 0
     entry.activeInitiatives = 0
+    entry.pendingGateCount = 0
+    entry.behindBaseCount = 0
     entry.attentionCount = 0
     entry.faultCount = 0
     entry.lastError = undefined
@@ -772,11 +1019,52 @@ export class RepoPool {
     )
   }
 
+  private assertActionSupported(entry: RepoEntry, action: string, body: Record<string, unknown>) {
+    if (!entry.capabilities.mvp1 && MVP1_ACTIONS.has(action)) {
+      throw new GatewayError(422, 'LEGACY_HOST', MVP1_LEGACY_ERROR)
+    }
+    if (
+      !entry.capabilities.mvp1 &&
+      action === 'role-model' &&
+      typeof body.role === 'string' &&
+      MVP1_ONLY_ROLES.has(body.role)
+    ) {
+      throw new GatewayError(422, 'LEGACY_HOST', MVP1_LEGACY_ERROR)
+    }
+    if (!entry.capabilities.initiatives && INITIATIVE_ACTIONS.has(action)) {
+      throw new GatewayError(422, 'LEGACY_HOST', 'Connected host does not support Phase B initiative commands')
+    }
+    if (
+      (action === 'initiative-waive' ||
+        action === 'initiative-gate-approve' ||
+        action === 'initiative-deliverable-recover' ||
+        (action === 'initiative-eval' && body.mode !== 'read')) &&
+      (typeof body.id !== 'string' || !body.id.trim())
+    ) {
+      throw new GatewayError(400, 'BAD_REQUEST', 'Stable client idempotency key "id" is required')
+    }
+  }
+
+  private enrichWorkbenchView(entry: RepoEntry, rawView: Record<string, unknown>): Record<string, unknown> {
+    return {
+      ...rawView,
+      pendingGateCount: entry.pendingGateCount,
+      behindBaseCount: entry.behindBaseCount,
+      legacy: false,
+      capabilities: { ...entry.capabilities },
+    }
+  }
+
+  private resolveCommandTimeout(action: string, options?: CommandOptions): number | undefined {
+    const candidate = options?.timeoutMs ?? this.options.commandTimeouts?.[action] ?? DEFAULT_ACTION_TIMEOUTS[action]
+    return typeof candidate === 'number' && Number.isFinite(candidate) && candidate > 0 ? candidate : undefined
+  }
+
   async command(
     repoKey: string,
     action: string,
     body: Record<string, unknown> = {},
-    options: { notifyAfter?: boolean; autoStart?: boolean } = {},
+    options: CommandOptions = {},
   ): Promise<Record<string, unknown>> {
     const entry = this.requireEntry(repoKey)
     if (
@@ -800,21 +1088,21 @@ export class RepoPool {
     }
 
     const endpoint = await this.ensureEndpoint(entry, options.autoStart)
-    if (!entry.capabilities.initiatives && INITIATIVE_ACTIONS.has(action)) {
-      throw new GatewayError(422, 'LEGACY_HOST', 'Connected host does not support Phase B initiative commands')
-    }
+    this.assertActionSupported(entry, action, body)
+    const timeoutMs = this.resolveCommandTimeout(action, options)
     try {
-      const result = (await invoke(endpoint, action, body)) as Record<string, unknown>
+      const result = (await invoke(
+        endpoint,
+        action,
+        body,
+        timeoutMs !== undefined ? { timeoutMs } : undefined,
+      )) as Record<string, unknown>
       if (action === 'workbench-view') {
         this.applyWorkbenchView(entry, result)
-        return {
-          ...result,
-          legacy: false,
-          capabilities: { ...entry.capabilities },
-        }
+        return this.enrichWorkbenchView(entry, result)
       }
       if (options.notifyAfter) {
-        void this.pollRepo(entry).catch(() => {})
+        void this.pollRepo(entry, true).catch(() => {})
       }
       return result
     } catch (err) {
@@ -826,11 +1114,27 @@ export class RepoPool {
     entry: RepoEntry,
     action: string,
     err: unknown,
-    retryArgs?: { body: Record<string, unknown>; options: { notifyAfter?: boolean; autoStart?: boolean } },
+    retryArgs?: { body: Record<string, unknown>; options: CommandOptions },
   ): Promise<Record<string, unknown>> {
+    const extraSecrets = entry.endpoint?.key ? [entry.endpoint.key] : []
     if (err instanceof HostRejection) {
+      if (isUnknownHostCommand(err.message) && MVP1_ACTIONS.has(action)) {
+        entry.capabilities = { ...entry.capabilities, mvp1: false }
+        this.emitRepoState(entry)
+        throw new GatewayError(422, 'LEGACY_HOST', MVP1_LEGACY_ERROR)
+      }
+      if (
+        isUnknownHostCommand(err.message) &&
+        action === 'role-model' &&
+        typeof retryArgs?.body.role === 'string' &&
+        MVP1_ONLY_ROLES.has(retryArgs.body.role)
+      ) {
+        entry.capabilities = { ...entry.capabilities, mvp1: false }
+        this.emitRepoState(entry)
+        throw new GatewayError(422, 'LEGACY_HOST', MVP1_LEGACY_ERROR)
+      }
       if (isUnknownHostCommand(err.message) && INITIATIVE_ACTIONS.has(action)) {
-        entry.capabilities = { ...entry.capabilities, initiatives: false }
+        entry.capabilities = { ...entry.capabilities, initiatives: false, mvp1: false }
         this.emitRepoState(entry)
         throw new GatewayError(422, 'LEGACY_HOST', 'Connected host does not support Phase B initiative commands')
       }
@@ -842,7 +1146,25 @@ export class RepoPool {
         this.emitRepoState(entry)
         throw new GatewayError(422, 'LEGACY_HOST', entry.legacyReason)
       }
-      throw mapHostRejection(sanitizeMessage(err, entry.config))
+      if (isUnknownHostCommand(err.message)) {
+        throw new GatewayError(422, 'LEGACY_HOST', 'Connected host does not support this command')
+      }
+      throw mapHostRejection(sanitizeMessage(err, entry.config, extraSecrets))
+    }
+
+    // RPC timeout against a live, healthy Host MUST NOT poison entry.state into 'error'
+    // or discard entry.endpoint (long LLM turns like cold-context eval do not mean Host crashed).
+    if (isInvokeTimeoutError(err)) {
+      const alive = entry.endpoint
+        ? await probeEndpointHealth(entry.endpoint, entry.repository)
+        : Boolean(await connect(instanceDir(entry.config), entry.repository).catch(() => undefined))
+      if (alive) {
+        throw new GatewayError(
+          504,
+          'HOST_TIMEOUT',
+          sanitizeMessage(err, entry.config, extraSecrets),
+        )
+      }
     }
 
     const oldUrl = entry.endpoint?.url
@@ -852,20 +1174,20 @@ export class RepoPool {
       await this.attachEndpoint(entry, recovered)
       this.emitRepoState(entry)
       if (retryArgs) {
-        if (!entry.capabilities.initiatives && INITIATIVE_ACTIONS.has(action)) {
-          throw new GatewayError(422, 'LEGACY_HOST', 'Connected host does not support Phase B initiative commands')
-        }
-        const result = (await invoke(recovered, action, retryArgs.body)) as Record<string, unknown>
+        this.assertActionSupported(entry, action, retryArgs.body)
+        const timeoutMs = this.resolveCommandTimeout(action, retryArgs.options)
+        const result = (await invoke(
+          recovered,
+          action,
+          retryArgs.body,
+          timeoutMs !== undefined ? { timeoutMs } : undefined,
+        )) as Record<string, unknown>
         if (action === 'workbench-view') {
           this.applyWorkbenchView(entry, result)
-          return {
-            ...result,
-            legacy: false,
-            capabilities: { ...entry.capabilities },
-          }
+          return this.enrichWorkbenchView(entry, result)
         }
         if (retryArgs.options.notifyAfter) {
-          void this.pollRepo(entry).catch(() => {})
+          void this.pollRepo(entry, true).catch(() => {})
         }
         return result
       }
@@ -873,7 +1195,7 @@ export class RepoPool {
 
     entry.endpoint = undefined
     entry.state = 'error'
-    entry.lastError = sanitizeMessage(err, entry.config)
+    entry.lastError = sanitizeMessage(err, entry.config, extraSecrets)
     this.emitRepoState(entry)
     throw new GatewayError(503, 'HOST_UNAVAILABLE', entry.lastError)
   }
@@ -936,9 +1258,12 @@ export class RepoPool {
     )
   }
 
-  async pollRepo(entry: RepoEntry): Promise<void> {
+  async pollRepo(entry: RepoEntry, requestFollowUp = false): Promise<void> {
     if (this.closed || this.clients.size === 0) return
-    if (entry.polling) return entry.polling
+    if (entry.polling) {
+      if (requestFollowUp) entry.repollRequested = true
+      return entry.polling
+    }
 
     entry.polling = (async () => {
       entry.lastPolledAt = Date.now()
@@ -989,11 +1314,7 @@ export class RepoPool {
 
         const rawView = (await invoke(entry.endpoint, 'workbench-view', {})) as Record<string, unknown>
         this.applyWorkbenchView(entry, rawView)
-        const view = {
-          ...rawView,
-          legacy: false,
-          capabilities: { ...entry.capabilities },
-        }
+        const view = this.enrichWorkbenchView(entry, rawView)
         const digest = JSON.stringify(view)
         const initiativesList = Array.isArray(rawView.activeInitiatives) ? rawView.activeInitiatives : []
         const initiativesDigest = JSON.stringify(initiativesList)
@@ -1076,6 +1397,7 @@ export class RepoPool {
           }
         }
       } catch (err) {
+        const extraSecrets = entry.endpoint?.key ? [entry.endpoint.key] : []
         if (err instanceof HostRejection && isUnknownHostCommand(err.message)) {
           entry.state = 'legacy'
           entry.legacy = true
@@ -1094,10 +1416,14 @@ export class RepoPool {
         }
         entry.endpoint = undefined
         entry.state = 'error'
-        entry.lastError = sanitizeMessage(err, entry.config)
+        entry.lastError = sanitizeMessage(err, entry.config, extraSecrets)
         this.emitRepoState(entry)
       } finally {
         entry.polling = undefined
+        if (entry.repollRequested && !this.closed && this.clients.size > 0) {
+          entry.repollRequested = false
+          void this.pollRepo(entry, false).catch(() => {})
+        }
       }
     })()
 

@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "id": "20261224T051547Z-c5fb8e",
+  "ticket": "design-to-impl-pipeline",
+  "type": "task",
+  "at": "2026-12-24T05:15:47Z",
+  "seq": 1798089347097079000,
+  "branch": "work/design-to-impl-mvp1-sdlc",
+  "data": {
+    "task": "TASK-004",
+    "status": "Done",
+    "commit": "",
+    "note": "Locked vendor/sdlc-tickets@32e5f1c, trusted designSkillsDir path-chain check, sdlc-adapter, and single-source plan-graph parser"
+  }
+}

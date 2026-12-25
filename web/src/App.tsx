@@ -9,9 +9,11 @@ import {
   AddProjectModal,
   CommandPaletteModal,
   ConflictModal,
+  DeliverableRecoveryModal,
   GrantModal,
   RemoveProjectModal,
   SpawnTicketsModal,
+  WaiverModal,
 } from './components/Modals.tsx'
 import { Sidebar } from './components/Sidebar.tsx'
 import { Topbar } from './components/Topbar.tsx'
@@ -216,6 +218,8 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
         if (store.grantModal.open) store.closeGrantModal()
         if (store.conflictModal.open) store.closeConflictModal()
         if (store.spawnModal.open && !store.spawnModal.submitting) store.closeSpawnModal()
+        if (store.waiverModal.open && !store.waiverModal.submitting) store.closeWaiverModal()
+        if (store.recoveryModal.open && !store.recoveryModal.submitting) store.closeRecoveryModal()
         if (store.addProjectModal.open && !store.addProjectModal.submitting) store.closeAddProjectModal()
         if (store.removeProjectModal.open && !store.removeProjectModal.submitting) store.closeRemoveProjectModal()
         if (store.traceModal.open) store.closeTraceModal()
@@ -509,16 +513,24 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
               <DocumentsPanel
                 activeRepo={store.activeRepo}
                 canUseInitiatives={store.canUseInitiatives}
+                canUseMvp1={store.canUseMvp1}
                 initiativeSummary={store.activeInitiativeSummary}
                 detail={store.activeInitiativeDetail}
                 activeDocName={store.activeDocName}
                 docLoading={store.docLoading}
+                evalBusyByKey={store.evalBusyByKey}
+                gateBusyByKey={store.gateBusyByKey}
+                docGateAlertByKey={store.docGateAlertByKey}
                 onSelectDoc={store.selectInitiativeDoc}
                 onApproveDoc={store.approveInitiativeDoc}
                 onOpenSpawnModal={store.openSpawnModalFromPlan}
                 onArchiveInitiative={store.archiveInitiative}
                 onSendFollowup={store.sendInitiativeFollowup}
                 onOpenTicket={(tid) => store.selectTicket(tid, true)}
+                onRunEval={store.runInitiativeEval}
+                onOpenWaiverModal={store.openWaiverModal}
+                onApproveGate={store.approveInitiativeGate}
+                onOpenRecoveryModal={store.openRecoveryModal}
               />
             ) : store.activeTab === 'diff' ? (
               <DiffPanel
@@ -544,6 +556,10 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
             ) : store.activeTab === 'trace' ? (
               <TracePanel
                 activeRepo={store.activeRepo}
+                workbench={store.activeData.workbench}
+                usageByRole={store.activeData.usageByRole}
+                activeInitiativeDetail={store.activeInitiativeDetail}
+                traceByKey={store.activeData.traceByKey}
                 traces={store.activeData.debugTraces}
                 selectedId={store.activeTraceId}
                 detail={store.activeTraceDetail}
@@ -559,6 +575,7 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
                 }
                 onOpenInitiative={(id) => store.selectInitiative(id, true)}
                 onOpenTicket={(tid) => store.selectTicket(tid, true)}
+                onLoadInitiativeTrace={(initId) => store.loadTrace({ initiative: initId })}
               />
             ) : (
               <ControlPanel
@@ -567,7 +584,11 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
                 ticket={store.activeTicket}
                 activities={store.activeData.activities}
                 activityDetails={store.activeData.activityDetails}
+                debugTraces={store.activeData.debugTraces}
+                debugTraceDetails={store.activeData.debugTraceDetails}
+                usageByRole={store.activeData.usageByRole}
                 canUseInitiatives={store.canUseInitiatives}
+                canUseMvp1={store.canUseMvp1}
                 traceByKey={store.activeData.traceByKey}
                 onPause={(tid) => void store.pauseTicket(tid)}
                 onResume={(tid) => void store.resumeTicket(tid)}
@@ -607,7 +628,38 @@ export const App: React.FC<AppProps> = ({ storeOptions }) => {
       <SpawnTicketsModal
         modal={store.spawnModal}
         onClose={store.closeSpawnModal}
-        onConfirm={(tasks) => void store.confirmSpawnTickets(tasks)}
+        onConfirm={(submission) => void store.confirmSpawnTickets(submission)}
+        onRefreshPreview={() => void store.refreshSpawnPreview()}
+        onResolveBaseDrift={(deliverable, baseDrift) => {
+          const spawnReturnContext = {
+            initiativeTitle: store.spawnModal.initiativeTitle,
+            approvalId: store.spawnModal.approvalId,
+            docSha256: store.spawnModal.docSha256,
+          }
+          const initiativeId = store.spawnModal.initiativeId
+          const slug = store.spawnModal.slug
+          store.closeSpawnModal()
+          store.openRecoveryModal({
+            initiativeId,
+            slug,
+            deliverable,
+            baseDrift,
+            preSpawn: true,
+            spawnReturnContext,
+          })
+        }}
+      />
+
+      <WaiverModal
+        modal={store.waiverModal}
+        onClose={store.closeWaiverModal}
+        onSubmit={(input) => void store.submitWaiver(input)}
+      />
+
+      <DeliverableRecoveryModal
+        modal={store.recoveryModal}
+        onClose={store.closeRecoveryModal}
+        onSubmit={(input) => void store.submitDeliverableRecovery(input)}
       />
 
       <AddProjectModal

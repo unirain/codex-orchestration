@@ -1,0 +1,3 @@
+[submodule "vendor/sdlc-tickets"]
+	path = vendor/sdlc-tickets
+	url = https://github.com/unirain/sdlc-tickets

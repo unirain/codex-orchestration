@@ -34,7 +34,10 @@ import {
   validateSlug,
   type DocApprovalStatus,
   type InitiativeApproval,
+  type InitiativeEvalRecord,
+  type InitiativeExecutionReport,
   type InitiativeStore,
+  type InitiativeWaiver,
 } from './initiatives.ts'
 import { redact } from './supervision.ts'
 
@@ -55,6 +58,8 @@ export type UpstreamGateDoc = (typeof UPSTREAM_GATE_DOCS)[number]
 
 const INITIATIVE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const REVISION_ID_RE = /^rev-([1-9][0-9]{0,8})$/
+const DELIVERABLE_ID_SAFE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+const HANDOFF_BUNDLE_ID_RE = /^rev-[1-9][0-9]{0,8}-[A-Za-z0-9][A-Za-z0-9._-]{0,96}$/
 
 export interface DocTreeNode {
   name: string
@@ -334,12 +339,109 @@ export interface HandoffFileRecord {
   snapshotSha256: string
 }
 
+export interface HandoffWaiverReceipt {
+  id: string
+  kind: string
+  target: string
+  targetSha256: string | null
+  reason: string
+  waivedBy: string
+  waiverHash: string
+  createdAt: number
+}
+
+export interface HandoffEvalReceipt {
+  id: string
+  docPath: string
+  targetSha256: string
+  verdict: string
+  score: number | null
+  round: number
+  needsHumanDecision: boolean
+  blockerClass: string
+  reportPath: string | null
+  createdAt: number
+}
+
+export interface UpstreamReportInput {
+  deliverableId: string
+  markdown: string
+}
+
+export function toHandoffWaiverReceipt(w: InitiativeWaiver): HandoffWaiverReceipt {
+  return {
+    id: w.id,
+    kind: w.kind,
+    target: w.target,
+    targetSha256: w.targetSha256,
+    reason: w.reason,
+    waivedBy: w.waivedBy,
+    waiverHash: w.waiverHash,
+    createdAt: w.createdAt,
+  }
+}
+
+export function toHandoffEvalReceipt(e: InitiativeEvalRecord): HandoffEvalReceipt {
+  return {
+    id: e.id,
+    docPath: e.docPath,
+    targetSha256: e.targetSha256,
+    verdict: e.verdict,
+    score: e.score,
+    round: e.round,
+    needsHumanDecision: e.needsHumanDecision,
+    blockerClass: e.blockerClass,
+    reportPath: e.reportPath,
+    createdAt: e.createdAt,
+  }
+}
+
+export function formatExecutionReportMarkdown(report: InitiativeExecutionReport): string {
+  if (report.reportMarkdown && report.reportMarkdown.trim()) {
+    return report.reportMarkdown.trimEnd() + '\n'
+  }
+  const lines = [
+    `# Upstream Execution Report: ${report.deliverableId}`,
+    '',
+    `- Deliverable: \`${report.deliverableId}\``,
+    `- Ticket: \`${report.ticketId}\``,
+    `- Revision: \`${report.revisionId}\``,
+    `- Recorded at: ${new Date(report.createdAt).toISOString()}`,
+    '',
+    '## Summary',
+    '',
+    report.summary,
+    '',
+    '## Files Changed',
+    '',
+    ...(report.filesChanged.length > 0 ? report.filesChanged.map((f) => `- \`${f}\``) : ['- None recorded']),
+    '',
+    '## Tests Run',
+    '',
+    ...(report.testsRun.length > 0
+      ? report.testsRun.map((t) =>
+          typeof t === 'string'
+            ? `- ${t}`
+            : `- \`${t.command}\`${t.status ? ` (${t.status})` : ''}${t.summary ? `: ${t.summary}` : ''}`,
+        )
+      : ['- None recorded']),
+    '',
+    '## Follow-ups & Risks',
+    '',
+    ...(report.followups.length > 0 ? report.followups.map((f) => `- ${f}`) : ['- None']),
+    '',
+  ]
+  return lines.join('\n')
+}
+
 export interface HandoffManifest {
   schema: typeof HANDOFF_MANIFEST_SCHEMA
   initiativeId: string
   initiativeSlug: string
   revisionId: string
   revision: number
+  deliverableId?: string | null
+  deliverableTasks?: string[]
   /** The `__plan_bundle__` approval that authorized this spawn. */
   approvalId: string
   approvals: Record<string, string | null>
@@ -350,15 +452,20 @@ export interface HandoffManifest {
   plannedBaseCommit: string | null
   actualBaseCommit: string | null
   baseDriftSummary: string | null
-  confirmedMandate: { tasks: Array<{ title: string; scope: string }> }
-  humanNarrowing: { deselectedTasks: Array<{ title: string; scope: string }> }
+  confirmedMandate: {
+    tasks: Array<{ title: string; scope: string; deliverableId?: string; taskIds?: string[] }>
+  }
+  humanNarrowing: {
+    deselectedTasks: Array<{ title: string; scope: string }>
+    deselectedDeliverables?: string[]
+    deliverableNotes?: Record<string, string>
+  }
   expectedWriteSet: string[]
   protectedFiles: string[]
-  /** MVP-0: always empty (no outer-loop verifier yet). */
   allowedTestPaths: string[]
   verifyCommands: string[]
-  waivers: unknown[]
-  evalReceipts: unknown[]
+  waivers: HandoffWaiverReceipt[]
+  evalReceipts: HandoffEvalReceipt[]
   files: HandoffFileRecord[]
   planBundleEntries: PlanBundleEntry[]
   upstreamReports: string[]
@@ -371,11 +478,26 @@ export interface FreezeHandoffInput {
   initiativeId: string
   slug: string
   chain: ApprovalChain
+  /** Unapproved upstream doc paths explicitly waived by verified human stage waivers (never stale docs). */
+  waivedDocs?: readonly string[]
   planApprovalId: string
   spawnId: string
-  confirmedTasks: Array<{ title: string; scope: string }>
+  confirmedTasks: Array<{ title: string; scope: string; deliverableId?: string; taskIds?: string[] }>
   deselectedTasks?: Array<{ title: string; scope: string }>
+  deselectedDeliverables?: readonly string[]
+  deliverableNotes?: Record<string, string>
+  deliverableId?: string | null
+  deliverableTasks?: readonly string[]
   plannedBaseCommit?: string | null
+  actualBaseCommit?: string | null
+  baseDriftSummary?: string | null
+  expectedWriteSet?: readonly string[]
+  protectedFiles?: readonly string[]
+  allowedTestPaths?: readonly string[]
+  verifyCommands?: readonly string[]
+  waivers?: readonly HandoffWaiverReceipt[]
+  evalReceipts?: readonly HandoffEvalReceipt[]
+  upstreamReports?: readonly UpstreamReportInput[]
   secrets?: readonly string[]
   now?: () => number
 }
@@ -452,6 +574,55 @@ function revisionsRoot(stateDir: string, initiativeId: string, create: boolean):
   return cur
 }
 
+function handoffsRoot(stateDir: string, initiativeId: string, create: boolean): string {
+  const realState = realpathSync(stateDir)
+  const uid = process.getuid?.()
+  const parts = ['initiatives', validateInitiativeId(initiativeId), 'handoffs']
+  let cur = realState
+  for (const part of parts) {
+    cur = join(cur, part)
+    if (create) ensurePrivateDir(cur)
+    else {
+      const st = lstatSync(cur)
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new HandoffError('HANDOFF_UNSAFE_PATH', `${cur} is not a private directory`)
+      }
+      if (uid !== undefined && st.uid !== uid) {
+        throw new HandoffError('HANDOFF_UNSAFE_PATH', `${cur} is not owned by the host user`)
+      }
+      if ((st.mode & 0o022) !== 0) {
+        throw new HandoffError('HANDOFF_UNSAFE_PATH', `${cur} must not be group/world writable`)
+      }
+    }
+  }
+  return cur
+}
+
+function writeUpstreamReports(
+  baseDir: string,
+  reports: readonly UpstreamReportInput[] | undefined,
+  secrets: readonly string[],
+): string[] {
+  const reportsDir = join(baseDir, HANDOFF_UPSTREAM_REPORTS_DIR)
+  ensurePrivateDir(reportsDir)
+  if (!reports || reports.length === 0) return []
+  const sorted = [...reports].sort((a, b) => compareCodePoints(a.deliverableId, b.deliverableId))
+  const seen = new Set<string>()
+  const written: string[] = []
+  for (const item of sorted) {
+    const id = typeof item.deliverableId === 'string' ? item.deliverableId.trim() : ''
+    if (!DELIVERABLE_ID_SAFE_RE.test(id) || id.includes('..')) {
+      throw new HandoffError('HANDOFF_UNSAFE_PATH', `Invalid upstream report deliverableId: ${String(item.deliverableId)}`)
+    }
+    if (seen.has(id)) continue
+    seen.add(id)
+    const { data } = redactSecrets(Buffer.from(item.markdown ?? '', 'utf8'), secrets)
+    writePrivateFile(join(reportsDir, `${id}.md`), data)
+    written.push(`${HANDOFF_UPSTREAM_REPORTS_DIR}/${id}.md`)
+  }
+  return written
+}
+
 function writePrivateFile(path: string, data: Buffer | string): void {
   const fd = openSync(path, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600)
   try {
@@ -524,7 +695,15 @@ function stale(message: string): never {
  */
 export function freezeHandoffSnapshot(input: FreezeHandoffInput): FrozenHandoff {
   const { chain } = input
-  if (!chain.chainValid || !chain.plan.sha256) stale('approval chain is not valid; snapshot refused')
+  const waivedSet = new Set(input.waivedDocs ?? [])
+  const chainAcceptable =
+    chain.chainValid ||
+    (waivedSet.size > 0 &&
+      chain.plan.present &&
+      chain.plan.status === 'valid' &&
+      chain.staleDocs.length === 0 &&
+      chain.unapprovedDocs.every((d) => waivedSet.has(d)))
+  if (!chainAcceptable || !chain.plan.sha256) stale('approval chain is not valid; snapshot refused')
   const slug = validateSlug(input.slug)
   const secrets = input.secrets ?? []
   const realRepo = realpathSync(input.repoDir)
@@ -535,6 +714,7 @@ export function freezeHandoffSnapshot(input: FreezeHandoffInput): FrozenHandoff 
   const sources: Array<{ path: string; sha256: string }> = []
   for (const doc of [chain.intent, chain.spec]) {
     if (!doc.present) continue
+    if (doc.status === 'unapproved' && waivedSet.has(doc.docPath)) continue
     if (doc.status !== 'valid' || !doc.sha256) stale(`${doc.docPath} is not approved`)
     sources.push({ path: doc.docPath, sha256: doc.sha256 })
   }
@@ -600,7 +780,7 @@ export function freezeHandoffSnapshot(input: FreezeHandoffInput): FrozenHandoff 
       }
       writePrivateFile(join(dir, segments[segments.length - 1]), data)
     }
-    ensurePrivateDir(join(tmp, HANDOFF_UPSTREAM_REPORTS_DIR))
+    const upstreamReportsWritten = writeUpstreamReports(tmp, input.upstreamReports, secrets)
 
     const createdAt = new Date((input.now ?? Date.now)()).toISOString()
     for (let attempt = 0; attempt < 5; attempt++) {
@@ -612,6 +792,8 @@ export function freezeHandoffSnapshot(input: FreezeHandoffInput): FrozenHandoff 
         initiativeSlug: slug,
         revisionId,
         revision,
+        ...(input.deliverableId !== undefined ? { deliverableId: input.deliverableId } : {}),
+        ...(input.deliverableTasks !== undefined ? { deliverableTasks: [...input.deliverableTasks] } : {}),
         approvalId: input.planApprovalId,
         approvals: {
           'intent.md': chain.intent.present ? (chain.intent.latestApproval?.id ?? null) : null,
@@ -623,21 +805,34 @@ export function freezeHandoffSnapshot(input: FreezeHandoffInput): FrozenHandoff 
         specSha256: chain.spec.present ? chain.spec.sha256 : null,
         planBundleSha256: chain.plan.sha256!,
         plannedBaseCommit: input.plannedBaseCommit ?? null,
-        actualBaseCommit: null,
-        baseDriftSummary: null,
-        confirmedMandate: { tasks: input.confirmedTasks.map((t) => ({ title: t.title, scope: t.scope })) },
+        actualBaseCommit: input.actualBaseCommit ?? null,
+        baseDriftSummary: input.baseDriftSummary ?? null,
+        confirmedMandate: {
+          tasks: input.confirmedTasks.map((t) => ({
+            title: t.title,
+            scope: t.scope,
+            ...(t.deliverableId !== undefined ? { deliverableId: t.deliverableId } : {}),
+            ...(t.taskIds !== undefined ? { taskIds: [...t.taskIds] } : {}),
+          })),
+        },
         humanNarrowing: {
           deselectedTasks: (input.deselectedTasks ?? []).map((t) => ({ title: t.title, scope: t.scope })),
+          ...(input.deselectedDeliverables && input.deselectedDeliverables.length > 0
+            ? { deselectedDeliverables: [...input.deselectedDeliverables] }
+            : {}),
+          ...(input.deliverableNotes && Object.keys(input.deliverableNotes).length > 0
+            ? { deliverableNotes: { ...input.deliverableNotes } }
+            : {}),
         },
-        expectedWriteSet: [],
-        protectedFiles: [],
-        allowedTestPaths: [],
-        verifyCommands: [],
-        waivers: [],
-        evalReceipts: [],
+        expectedWriteSet: [...(input.expectedWriteSet ?? [])],
+        protectedFiles: [...(input.protectedFiles ?? [])],
+        allowedTestPaths: [...(input.allowedTestPaths ?? [])],
+        verifyCommands: [...(input.verifyCommands ?? [])],
+        waivers: [...(input.waivers ?? [])],
+        evalReceipts: [...(input.evalReceipts ?? [])],
         files: collected.map((c) => c.record),
         planBundleEntries: planEntries,
-        upstreamReports: [],
+        upstreamReports: upstreamReportsWritten,
         createdAt,
       }
       const manifestText = JSON.stringify(manifest, null, 2) + '\n'
@@ -673,6 +868,163 @@ export function freezeHandoffSnapshot(input: FreezeHandoffInput): FrozenHandoff 
   }
 }
 
+export interface FreezeDeliverableHandoffInput {
+  stateDir: string
+  initiativeId: string
+  revisionId: string
+  deliverableId: string
+  deliverableTasks: readonly string[]
+  spawnId: string
+  confirmedTask: { title: string; scope: string; deliverableId: string; taskIds: string[] }
+  humanNarrowingNote?: string | null
+  actualBaseCommit?: string | null
+  baseDriftSummary?: string | null
+  expectedWriteSet: readonly string[]
+  protectedFiles: readonly string[]
+  allowedTestPaths: readonly string[]
+  verifyCommands: readonly string[]
+  waivers?: readonly HandoffWaiverReceipt[]
+  evalReceipts?: readonly HandoffEvalReceipt[]
+  upstreamReports?: readonly UpstreamReportInput[]
+  secrets?: readonly string[]
+  now?: () => number
+}
+
+export interface FrozenDeliverableHandoff extends FrozenHandoff {
+  bundleId: string
+}
+
+/**
+ * Materializes an immutable per-Deliverable `/handoff/` snapshot by cloning the already-frozen
+ * approved design files from `{stateDir}/initiatives/{id}/revisions/{revisionId}/` (never reading
+ * mutable `docs/initiatives/{slug}/`), adding `/handoff/upstream-reports/<deliverableId>.md` and
+ * the Deliverable's exact manifest fields (write boundaries, allowedTestPaths, drift summary).
+ */
+export function freezeDeliverableHandoffFromRevision(
+  input: FreezeDeliverableHandoffInput,
+): FrozenDeliverableHandoff {
+  const baseDir = resolveHandoffDir(input.stateDir, {
+    initiativeId: input.initiativeId,
+    revisionId: input.revisionId,
+  })
+  const baseManifest = readHandoffManifest(baseDir)
+  const deliverableId = input.deliverableId.trim()
+  if (!DELIVERABLE_ID_SAFE_RE.test(deliverableId) || deliverableId.includes('..')) {
+    throw new HandoffError('HANDOFF_UNSAFE_PATH', `Invalid deliverableId for handoff: ${input.deliverableId}`)
+  }
+  const secrets = input.secrets ?? []
+  const root = handoffsRoot(input.stateDir, input.initiativeId, true)
+  const tmp = join(root, `.tmp-${randomUUID()}`)
+  mkdirSync(tmp, { mode: 0o700 })
+  chmodSync(tmp, 0o700)
+  try {
+    // Copy every frozen design document verbatim from the already-frozen revision snapshot.
+    for (const fileRec of baseManifest.files) {
+      const segments = fileRec.path.split('/')
+      if (
+        !segments.length ||
+        segments.some((s) => !s || s === '.' || s === '..' || s.startsWith('.')) ||
+        hasSensitiveSegment(segments)
+      ) {
+        throw new HandoffError('HANDOFF_UNSAFE_PATH', `Unsafe frozen file path: ${fileRec.path}`)
+      }
+      const srcAbs = join(baseDir, ...segments)
+      const raw = readRegularFile(srcAbs)
+      let destDir = tmp
+      for (const seg of segments.slice(0, -1)) {
+        destDir = join(destDir, seg)
+        ensurePrivateDir(destDir)
+      }
+      writePrivateFile(join(destDir, segments[segments.length - 1]), raw)
+    }
+
+    const upstreamReportsWritten = writeUpstreamReports(tmp, input.upstreamReports, secrets)
+    const createdAt = new Date((input.now ?? Date.now)()).toISOString()
+
+    // Allocate unique monotonic attempt suffix for this (revisionId, deliverableId) pair.
+    const prefix = `${input.revisionId}-${deliverableId}-`
+    let maxSeq = 0
+    for (const name of readdirSync(root)) {
+      if (!name.startsWith(prefix)) continue
+      const tail = Number(name.slice(prefix.length))
+      if (Number.isSafeInteger(tail) && tail > maxSeq) maxSeq = tail
+    }
+
+    const mergedNotes = {
+      ...(baseManifest.humanNarrowing.deliverableNotes ?? {}),
+      ...(input.humanNarrowingNote ? { [deliverableId]: input.humanNarrowingNote } : {}),
+    }
+
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const seq = maxSeq + 1 + attempt
+      const bundleId = `${prefix}${seq}`
+      const manifest: HandoffManifest = {
+        ...baseManifest,
+        deliverableId,
+        deliverableTasks: [...input.deliverableTasks],
+        spawnId: input.spawnId,
+        actualBaseCommit: input.actualBaseCommit ?? baseManifest.actualBaseCommit ?? null,
+        baseDriftSummary: input.baseDriftSummary ?? baseManifest.baseDriftSummary ?? null,
+        confirmedMandate: {
+          tasks: [
+            {
+              title: input.confirmedTask.title,
+              scope: input.confirmedTask.scope,
+              deliverableId: input.confirmedTask.deliverableId,
+              taskIds: [...input.confirmedTask.taskIds],
+            },
+          ],
+        },
+        humanNarrowing: {
+          deselectedTasks: baseManifest.humanNarrowing.deselectedTasks,
+          ...(baseManifest.humanNarrowing.deselectedDeliverables
+            ? { deselectedDeliverables: [...baseManifest.humanNarrowing.deselectedDeliverables] }
+            : {}),
+          ...(Object.keys(mergedNotes).length > 0 ? { deliverableNotes: mergedNotes } : {}),
+        },
+        expectedWriteSet: [...input.expectedWriteSet],
+        protectedFiles: [...input.protectedFiles],
+        allowedTestPaths: [...input.allowedTestPaths],
+        verifyCommands: [...input.verifyCommands],
+        waivers: input.waivers ? [...input.waivers] : baseManifest.waivers,
+        evalReceipts: input.evalReceipts ? [...input.evalReceipts] : baseManifest.evalReceipts,
+        upstreamReports: upstreamReportsWritten,
+        createdAt,
+      }
+      const manifestText = JSON.stringify(manifest, null, 2) + '\n'
+      const manifestPath = join(tmp, HANDOFF_MANIFEST_FILE)
+      rmSync(manifestPath, { force: true })
+      writePrivateFile(manifestPath, manifestText)
+      const dir = join(root, bundleId)
+      try {
+        lstatSync(dir)
+        continue
+      } catch {
+        /* free slot */
+      }
+      try {
+        renameSync(tmp, dir)
+      } catch (e) {
+        const code = (e as { code?: unknown }).code
+        if (code === 'EEXIST' || code === 'ENOTEMPTY') continue
+        throw e
+      }
+      return {
+        revision: baseManifest.revision,
+        revisionId: baseManifest.revisionId,
+        bundleId,
+        dir,
+        manifest,
+        manifestSha256: createHash('sha256').update(manifestText).digest('hex'),
+      }
+    }
+    throw new HandoffError('HANDOFF_REVISION_CONFLICT', `could not allocate deliverable handoff for ${deliverableId}`)
+  } catch (e) {
+    rmSync(tmp, { recursive: true, force: true })
+    throw e
+  }
+}
+
 /**
  * Removes a snapshot that was never referenced (the spawn transaction failed). Referenced snapshots
  * are retained for audit (DR-003) and must not be discarded.
@@ -685,44 +1037,69 @@ export function discardUnreferencedHandoff(frozen: FrozenHandoff): void {
 export interface TicketHandoffRef {
   initiativeId: string
   revisionId: string
+  bundleId?: string
 }
 
 export function ticketHandoffRef(meta: Record<string, unknown> | undefined | null): TicketHandoffRef | undefined {
   if (!meta || meta.handoffRevision === undefined || meta.handoffRevision === null) return undefined
-  return { initiativeId: String(meta.initiativeId ?? ''), revisionId: String(meta.handoffRevision) }
+  const bundleId =
+    typeof meta.handoffBundle === 'string' && meta.handoffBundle.trim() ? meta.handoffBundle.trim() : undefined
+  return {
+    initiativeId: String(meta.initiativeId ?? ''),
+    revisionId: String(meta.handoffRevision),
+    ...(bundleId ? { bundleId } : {}),
+  }
 }
 
 /**
  * Resolves and verifies the snapshot directory of a Ticket (fail-closed): safe ids, no symlink in
- * the `{stateDir}/initiatives/{id}/revisions/rev-{n}` chain, private directory and a manifest that
- * matches the reference.
+ * the `{stateDir}/initiatives/{id}/{revisions|handoffs}/...` chain, private directory and a manifest
+ * that matches the reference.
  */
 export function resolveHandoffDir(stateDir: string, ref: TicketHandoffRef): string {
   validateInitiativeId(ref.initiativeId)
   const revision = validateRevisionId(ref.revisionId)
-  let root: string
-  try {
-    root = revisionsRoot(stateDir, ref.initiativeId, false)
-  } catch (e) {
-    if (e instanceof HandoffError) throw e
-    throw new HandoffError('HANDOFF_UNAVAILABLE', `snapshot root is missing (${errorMessage(e)})`)
+  let dir: string
+  let label: string
+  if (ref.bundleId !== undefined) {
+    if (!HANDOFF_BUNDLE_ID_RE.test(ref.bundleId) || ref.bundleId.includes('..')) {
+      throw new HandoffError('HANDOFF_UNSAFE_PATH', `invalid handoff bundle id: ${ref.bundleId}`)
+    }
+    let root: string
+    try {
+      root = handoffsRoot(stateDir, ref.initiativeId, false)
+    } catch (e) {
+      if (e instanceof HandoffError) throw e
+      throw new HandoffError('HANDOFF_UNAVAILABLE', `handoff root is missing (${errorMessage(e)})`)
+    }
+    dir = join(root, ref.bundleId)
+    label = ref.bundleId
+  } else {
+    let root: string
+    try {
+      root = revisionsRoot(stateDir, ref.initiativeId, false)
+    } catch (e) {
+      if (e instanceof HandoffError) throw e
+      throw new HandoffError('HANDOFF_UNAVAILABLE', `snapshot root is missing (${errorMessage(e)})`)
+    }
+    dir = join(root, ref.revisionId)
+    label = ref.revisionId
   }
-  const dir = join(root, ref.revisionId)
   let st
   try {
     st = lstatSync(dir)
   } catch (e) {
-    throw new HandoffError('HANDOFF_UNAVAILABLE', `snapshot ${ref.revisionId} is missing (${errorMessage(e)})`)
+    throw new HandoffError('HANDOFF_UNAVAILABLE', `snapshot ${label} is missing (${errorMessage(e)})`)
   }
   if (st.isSymbolicLink() || !st.isDirectory()) {
-    throw new HandoffError('HANDOFF_UNSAFE_PATH', `snapshot ${ref.revisionId} is not a private directory`)
+    throw new HandoffError('HANDOFF_UNSAFE_PATH', `snapshot ${label} is not a private directory`)
   }
   const uid = process.getuid?.()
   if (uid !== undefined && st.uid !== uid) {
-    throw new HandoffError('HANDOFF_UNSAFE_PATH', `snapshot ${ref.revisionId} is not owned by the host user`)
+    throw new HandoffError('HANDOFF_UNSAFE_PATH', `snapshot ${label} is not owned by the host user`)
   }
   if ((st.mode & 0o022) !== 0) {
-    throw new HandoffError('HANDOFF_UNSAFE_PATH', `snapshot ${ref.revisionId} must not be group/world writable`)
+    throw new HandoffError('HANDOFF_UNSAFE_PATH', `snapshot ${label} must not be group/world writable`)
   }
   let manifest: Partial<HandoffManifest>
   try {
@@ -751,13 +1128,20 @@ export function readHandoffManifest(dir: string): HandoffManifest {
 }
 
 /** Structured `/handoff` reference embedded into every Worker turn prompt of a spawned Ticket. */
-export function workerHandoffBrief(revisionId: string) {
+export function workerHandoffBrief(
+  revisionId: string,
+  options: { deliverableId?: string; tasks?: readonly string[]; upstreamReports?: readonly string[] } = {},
+) {
+  const upstreamReports = (options.upstreamReports ?? []).map((rel) => `${HANDOFF_MOUNT_POINT}/${rel}`)
   return {
     mount: HANDOFF_MOUNT_POINT,
     revisionId,
+    ...(options.deliverableId ? { deliverableId: options.deliverableId } : {}),
+    ...(options.tasks && options.tasks.length > 0 ? { tasks: [...options.tasks] } : {}),
     manifest: `${HANDOFF_MOUNT_POINT}/${HANDOFF_MANIFEST_FILE}`,
     plan: `${HANDOFF_MOUNT_POINT}/plan.md`,
+    ...(upstreamReports.length > 0 ? { upstreamReports } : {}),
     instructions:
-      'Before changing code, read /handoff/manifest.json and /handoff/plan.md (and the intent.md, spec.md and plans/** files listed in manifest.files). /handoff is the read-only frozen approved design: never modify it; the mandate stays authoritative.',
+      'Before changing code, read /handoff/manifest.json and /handoff/plan.md (and the intent.md, spec.md, plans/**, and any /handoff/upstream-reports/*.md files listed in manifest.json). /handoff is the read-only frozen approved design: never modify it; respect expectedWriteSet and protectedFiles; commit each TASK cleanly in order; submit orchestrator_execution_report before finishing; the mandate stays authoritative.',
   }
 }
