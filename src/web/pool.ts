@@ -157,6 +157,9 @@ function isUnknownHostCommand(message: string): boolean {
 }
 
 function mapHostRejection(message: string): GatewayError {
+  if (/INVALID_PLAN_APPROVAL_TARGET/i.test(message)) {
+    return new GatewayError(400, 'INVALID_PLAN_APPROVAL_TARGET', message)
+  }
   if (/DOC_HASH_MISMATCH/i.test(message)) {
     const match = /current\s+([a-f0-9]{64})/i.exec(message)
     return new GatewayError(

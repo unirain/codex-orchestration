@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "id": "20261224T034459Z-b8fbc1",
+  "ticket": "design-to-impl-pipeline",
+  "type": "task",
+  "at": "2026-12-24T03:44:59Z",
+  "seq": 1798083899576342000,
+  "branch": "work/design-to-impl-mvp0",
+  "data": {
+    "task": "TASK-001",
+    "status": "Done",
+    "commit": "",
+    "note": "Design fs/search/paging/git_info/nested docs/bundle sha/pre-write stage check landed; targeted 37/37, npm test 161 pass 0 fail"
+  }
+}

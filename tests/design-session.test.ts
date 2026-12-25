@@ -119,7 +119,7 @@ async function waitUntil(fn: () => boolean | Promise<boolean>, timeoutMs = 8000)
   throw new Error('Timed out waiting for condition')
 }
 
-test('CodexSession enforces 0.171.0, read-only, zero built-in tools, 5 design dynamicTools, and onActivity for design role', async (t) => {
+test('CodexSession enforces 0.171.0, read-only, zero built-in tools, 6 design dynamicTools, and onActivity for design role', async (t) => {
   const fixture = `
     const rl=require('node:readline').createInterface({input:process.stdin})
     const out=m=>process.stdout.write(JSON.stringify(m)+'\\n')
@@ -191,6 +191,7 @@ test('CodexSession enforces 0.171.0, read-only, zero built-in tools, 5 design dy
       'initiative_list_files',
       'initiative_read_file',
       'initiative_search',
+      'initiative_git_info',
       'initiative_write_doc',
       'initiative_reply',
     ],
@@ -854,4 +855,90 @@ test('role-model design applies only to newly created design sessions and retain
   })
   assert.equal(store.get(initA.id)?.model, 'design-v1')
   assert.equal((host as any).live.get('initiative:' + initA.id)?.session.model, 'design-v1')
+})
+
+test('Design writes nested plans/tasks/*.md docs and initiative-show surfaces hierarchical docTree and planBundleSha256', async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'orch-design-nested-')))
+  const repoDir = join(root, 'repo')
+  const stateDir = join(root, 'state')
+  mkdirSync(repoDir, { recursive: true })
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 })
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+
+  const prevKey = process.env.WB_NESTED_KEY
+  process.env.WB_NESTED_KEY = 'sk-nested-key-123456'
+  t.after(() => {
+    if (prevKey === undefined) delete process.env.WB_NESTED_KEY
+    else process.env.WB_NESTED_KEY = prevKey
+  })
+
+  const codexBin = writeControlledDesignCodex(
+    root,
+    `
+    let seq = 0
+    let idx = 0
+    let activeThread, activeTurn
+    const calls = [
+      { callId: 'n1', tool: 'initiative_write_doc', arguments: { filename: 'plan.md', content: '# Plan\\n- [ ] Build module: Implement module\\n', stage: 'plan' } },
+      { callId: 'n2', tool: 'initiative_write_doc', arguments: { filename: 'plans/tasks/TASK-001.md', content: '# Task 1\\nID: TASK-001\\n', stage: 'plan' } },
+      { callId: 'n3', tool: 'initiative_reply', arguments: { text: 'Nested plan docs ready' } },
+    ]
+    function handleMessage(q, send) {
+      const { id, method, params } = q
+      if (method === 'initialize') send({ id, result: { userAgent: 'codex-orchestration/0.171.0 (nested)' } })
+      else if (method === 'thread/start') send({ id, result: { thread: { id: 'nested-thread', status: { type: 'idle' } }, model: 'nested-model' } })
+      else if (method === 'turn/start') {
+        seq++
+        activeThread = params.threadId
+        activeTurn = 'nested-turn-' + seq
+        send({ id, result: { turn: { id: activeTurn, status: 'inProgress' } } })
+        const c = calls[idx]
+        send({ id: 9000 + idx, method: 'item/tool/call', params: { threadId: activeThread, turnId: activeTurn, callId: c.callId, namespace: null, tool: c.tool, arguments: c.arguments } })
+      } else if (!method && id >= 9000) {
+        idx++
+        if (idx < calls.length) {
+          const c = calls[idx]
+          send({ id: 9000 + idx, method: 'item/tool/call', params: { threadId: activeThread, turnId: activeTurn, callId: c.callId, namespace: null, tool: c.tool, arguments: c.arguments } })
+        } else {
+          send({ method: 'turn/completed', params: { threadId: activeThread, turn: { id: activeTurn, status: 'completed' } } })
+        }
+      }
+    }
+    `,
+  )
+
+  const host = new Host(
+    {
+      actor: 'me',
+      repository: 'org/design-nested',
+      repoDir,
+      provider: 'openai',
+      codex: codexBin,
+      modelKeyEnv: 'WB_NESTED_KEY',
+      image: 'unused:fixture',
+    },
+    stateDir,
+  )
+  t.after(() => host.close())
+  await host.initialize()
+
+  const store = new InitiativeStore(host.domain.db)
+  const init = store.create({ title: 'Nested Plan', slug: 'nested-plan' })
+  const turn = store.enqueueTurn({ initiativeId: init.id, text: 'Draft plan and nested task card' })
+
+  await waitUntil(async () => {
+    await host.tick()
+    return store.getTurn(turn.id)?.state === 'completed'
+  })
+
+  const shown: any = await host.command('initiative-show', { initiative: init.id })
+  assert.equal(shown.docs.length, 2)
+  assert.ok(shown.docs.some((d: any) => d.filename === 'plan.md' && d.inPlanBundle === true))
+  assert.ok(shown.docs.some((d: any) => d.filename === 'plans/tasks/TASK-001.md' && d.inPlanBundle === true))
+  assert.match(shown.planBundleSha256, /^[a-f0-9]{64}$/)
+  assert.equal(shown.planBundle.entries.length, 2)
+  const plansNode = shown.docTree.find((n: any) => n.kind === 'dir' && n.path === 'plans')
+  assert.ok(plansNode)
+  assert.equal(plansNode.children[0].path, 'plans/tasks')
+  assert.equal(plansNode.children[0].children[0].path, 'plans/tasks/TASK-001.md')
 })

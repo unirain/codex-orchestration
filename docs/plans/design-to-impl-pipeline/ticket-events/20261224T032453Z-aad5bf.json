@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "id": "20261224T032453Z-aad5bf",
+  "ticket": "design-to-impl-pipeline",
+  "type": "branch",
+  "at": "2026-12-24T03:24:53Z",
+  "seq": 1798082693383568000,
+  "branch": "work/design-to-impl-mvp0",
+  "data": {
+    "branch": "work/design-to-impl-mvp0",
+    "base": "master",
+    "tasks": [
+      "TASK-001",
+      "TASK-002",
+      "TASK-003"
+    ],
+    "purpose": "MVP-0: Design FS/Git/atomic write fixes, chain freshness, /handoff:ro"
+  }
+}

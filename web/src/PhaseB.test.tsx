@@ -64,15 +64,17 @@ describe('Local Web Workbench Phase B SPA (TASK-011)', () => {
     expect(harness.calls.filter((c) => c.method === 'POST').length).toBe(postCountBefore)
   })
 
-  it('blocks direct spawn when plan.md is stale and requires re-approval first', async () => {
+  it('blocks direct spawn when plan bundle is stale or only has a legacy plan.md approval and requires __plan_bundle__ re-approval first', async () => {
     const state = createPhaseBFixtureState()
-    const planDoc = state.initiatives!.org__demo[0].docs.find((d) => d.filename === 'plan.md')!
-    planDoc.approvalStatus = 'stale'
-    planDoc.latestApproval = {
-      id: 'appr-stale-1',
+    const init1 = state.initiatives!.org__demo[0]
+    init1.planBundle!.approvalStatus = 'stale'
+    init1.planBundle!.latestApproval = null
+    init1.planBundle!.requiresReapproval = true
+    init1.planBundle!.legacyApproval = {
+      id: 'appr-legacy-plan-1',
       initiativeId: 'init-1',
       docPath: 'plan.md',
-      sha256: 'sha-old-stale',
+      sha256: 'a'.repeat(64),
       approver: 'me',
       approvedAt: 1797581100000,
     }
@@ -92,11 +94,85 @@ describe('Local Web Workbench Phase B SPA (TASK-011)', () => {
       expect(screen.getByTestId('stale-spawn-blocked')).toBeInTheDocument()
     })
 
+    expect(screen.getByTestId('stale-spawn-blocked')).toHaveTextContent('__plan_bundle__')
     expect(screen.getByTestId('open-spawn-btn')).toBeDisabled()
-    expect(screen.getByTestId('approve-doc-btn')).toHaveTextContent('重新批准 plan.md')
+    expect(screen.getByTestId('approve-doc-btn')).toHaveTextContent('重新批准规划包')
   })
 
-  it('opens spawn confirmation modal on plan.md approval, cancels with zero spawn calls, and submits edited selection with idempotency key', async () => {
+  it('renders nested relative-path doc tree (plans/tasks/TASK-001.md), sanitizes XSS in nested docs, approves via __plan_bundle__, and blocks spawn when upstream spec.md is stale', async () => {
+    const state = createPhaseBFixtureState()
+    const init1 = state.initiatives!.org__demo[0]
+    const specDoc = init1.docs.find((d) => d.filename === 'spec.md')!
+    specDoc.approvalStatus = 'stale'
+    specDoc.latestApproval = {
+      id: 'appr-spec-old',
+      initiativeId: 'init-1',
+      docPath: 'spec.md',
+      sha256: '9'.repeat(64),
+      approver: 'me',
+      approvedAt: 1797581000000,
+    }
+    const harness = createContractHarness(state)
+
+    render(
+      <App
+        storeOptions={{
+          apiClient: harness.apiClient,
+          eventSourceFactory: harness.eventSourceFactory,
+        }}
+      />,
+    )
+
+    fireEvent.click(await screen.findByTestId('initiative-nav-init-1'))
+    expect(await screen.findByTestId('doc-tree')).toBeInTheDocument()
+    expect(screen.getByTestId('doc-dir-plans')).toBeInTheDocument()
+    expect(screen.getByTestId('doc-dir-plans/tasks')).toBeInTheDocument()
+
+    // Select nested task card and verify XSS sanitization inside nested doc
+    fireEvent.click(screen.getByTestId('doc-tab-plans/tasks/TASK-001.md'))
+    await waitFor(() => {
+      expect(screen.getByTestId('doc-markdown-view')).toHaveTextContent('定义图谱节点与边表结构')
+    })
+    const mdView = screen.getByTestId('doc-markdown-view')
+    expect(mdView.innerHTML).not.toContain('onerror')
+    expect((window as unknown as { __docXss?: boolean }).__docXss).toBeUndefined()
+
+    // Approving from plans/tasks/TASK-001.md sends docPath='__plan_bundle__' + planBundleSha256
+    fireEvent.click(screen.getByTestId('approve-doc-btn'))
+    await waitFor(() => {
+      const approveCall = harness.calls.find((c) => c.url.endsWith('/initiatives/init-1/approve'))
+      expect(approveCall).toBeDefined()
+      expect(approveCall?.body?.docPath).toBe('__plan_bundle__')
+      expect(approveCall?.body?.sha256).toBe('5'.repeat(64))
+    })
+
+    // Upstream spec.md is stale -> spawn modal does NOT open and spawn button stays disabled
+    expect(screen.queryByTestId('spawn-modal')).toBeNull()
+    expect(await screen.findByTestId('upstream-chain-blocked')).toHaveTextContent('spec.md')
+    expect(screen.getByTestId('open-spawn-btn')).toBeDisabled()
+
+    // Jump to stale spec.md, re-approve it, then spawn becomes enabled on plan.md
+    fireEvent.click(screen.getByTestId('jump-upstream-spec.md'))
+    await waitFor(() => {
+      expect(screen.getByTestId('active-doc-path')).toHaveTextContent('spec.md')
+    })
+    fireEvent.click(screen.getByTestId('approve-doc-btn'))
+    await waitFor(() => {
+      const specCall = harness.calls.find(
+        (c) => c.url.endsWith('/initiatives/init-1/approve') && c.body?.docPath === 'spec.md',
+      )
+      expect(specCall).toBeDefined()
+      expect(specCall?.body?.sha256).toBe('2'.repeat(64))
+    })
+
+    fireEvent.click(screen.getByTestId('doc-tab-plan.md'))
+    await waitFor(() => {
+      expect(screen.queryByTestId('upstream-chain-blocked')).toBeNull()
+      expect(screen.getByTestId('open-spawn-btn')).toBeEnabled()
+    })
+  })
+
+  it('opens spawn confirmation modal on __plan_bundle__ approval, cancels with zero spawn calls, and submits edited selection with idempotency key', async () => {
     const state = createPhaseBFixtureState()
     state.spawnDelayMs = 40
     const harness = createContractHarness(state)
@@ -117,7 +193,14 @@ describe('Local Web Workbench Phase B SPA (TASK-011)', () => {
     const approveBtn = await screen.findByTestId('approve-doc-btn')
     fireEvent.click(approveBtn)
 
-    // Spawn modal pops up automatically after approving plan.md
+    // Approve request must target __plan_bundle__ with planBundleSha256
+    await waitFor(() => {
+      const approveCall = harness.calls.find((c) => c.url.endsWith('/initiatives/init-1/approve'))
+      expect(approveCall?.body?.docPath).toBe('__plan_bundle__')
+      expect(approveCall?.body?.sha256).toBe('5'.repeat(64))
+    })
+
+    // Spawn modal pops up automatically after approving plan bundle
     await screen.findByTestId('spawn-modal')
     expect(screen.getByTestId('spawn-title-0')).toHaveValue('Build schema')
     expect(screen.getByTestId('spawn-title-1')).toHaveValue('Sync worker')
@@ -213,7 +296,7 @@ describe('Local Web Workbench Phase B SPA (TASK-011)', () => {
 
     fireEvent.click(screen.getByTestId('load-ticket-trace-btn'))
     await waitFor(() => {
-      expect(screen.getByTestId('ticket-trace-info')).toHaveTextContent('doc=plan.md')
+      expect(screen.getByTestId('ticket-trace-info')).toHaveTextContent('doc=__plan_bundle__')
     })
 
     // Ticket -> Initiative

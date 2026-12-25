@@ -22,8 +22,8 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { openDomain, terminalTrigger } from '../src/domain.ts'
 import { instanceDir, loadConfig, type Config } from '../src/host/config.ts'
-import { writeDoc } from '../src/host/initiative-fs.ts'
-import { InitiativeStore } from '../src/host/initiatives.ts'
+import { computePlanBundleSha256, writeDoc } from '../src/host/initiative-fs.ts'
+import { InitiativeStore, PLAN_BUNDLE_DOC_PATH } from '../src/host/initiatives.ts'
 import { Host } from '../src/host/runtime.ts'
 import { privateDir, serve } from '../src/host/server.ts'
 import { formatVersion } from '../src/host/storage.ts'
@@ -454,7 +454,7 @@ test('AC-005, AC-006, AC-007 & AC-008: E2E Gateway + built SPA + Main reply/init
   assert.equal(dAudit.sandbox, 'read-only')
   assert.equal(dAudit.webSearch, 'disabled')
   assert.deepEqual(dAudit.environments, [])
-  assert.equal(dAudit.tools.length, 5)
+  assert.equal(dAudit.tools.length, 6)
   assert.equal(dAudit.cwd, join(hostState, 'design-cwd'))
   assert.equal(dAudit.env.HOME, join(hostState, 'design-service'))
   assert.equal(dAudit.env.CODEX_HOME, join(hostState, 'design-service'))
@@ -573,17 +573,48 @@ test('AC-005, AC-006, AC-007 & AC-008: E2E Gateway + built SPA + Main reply/init
   assert.equal(unapproved.status, 409)
   assert.equal((await unapproved.json()).code, 'APPROVAL_REQUIRED')
 
+  // Direct plan.md approval fails closed (400 INVALID_PLAN_APPROVAL_TARGET)
+  const badPlanTarget = await fetch(`${gw.url}/api/v1/repos/org__pb-e2e/initiatives/creator-kg/approve`, {
+    method: 'POST',
+    headers: { cookie, 'x-csrf-token': csrfToken, 'content-type': 'application/json' },
+    body: JSON.stringify({ repository: 'org/pb-e2e', docPath: 'plan.md', sha256: planDoc.sha256 }),
+  })
+  assert.equal(badPlanTarget.status, 400)
+  assert.equal((await badPlanTarget.json()).code, 'INVALID_PLAN_APPROVAL_TARGET')
+
+  // Approve upstream intent.md & spec.md + __plan_bundle__ v1 -> mutate 1 byte -> 409 APPROVAL_STALE
+  const intentDoc = showJson.docs.find((d: any) => d.filename === 'intent.md')
+  const specDoc = showJson.docs.find((d: any) => d.filename === 'spec.md')
+  const apprIntent = await fetch(`${gw.url}/api/v1/repos/org__pb-e2e/initiatives/creator-kg/approve`, {
+    method: 'POST',
+    headers: { cookie, 'x-csrf-token': csrfToken, 'content-type': 'application/json' },
+    body: JSON.stringify({ repository: 'org/pb-e2e', docPath: 'intent.md', sha256: intentDoc.sha256 }),
+  })
+  assert.equal(apprIntent.status, 200)
+  const apprSpec = await fetch(`${gw.url}/api/v1/repos/org__pb-e2e/initiatives/creator-kg/approve`, {
+    method: 'POST',
+    headers: { cookie, 'x-csrf-token': csrfToken, 'content-type': 'application/json' },
+    body: JSON.stringify({ repository: 'org/pb-e2e', docPath: 'spec.md', sha256: specDoc.sha256 }),
+  })
+  assert.equal(apprSpec.status, 200)
+
   const apprV1 = (await (
     await fetch(`${gw.url}/api/v1/repos/org__pb-e2e/initiatives/creator-kg/approve`, {
       method: 'POST',
       headers: { cookie, 'x-csrf-token': csrfToken, 'content-type': 'application/json' },
-      body: JSON.stringify({ repository: 'org/pb-e2e', docPath: 'plan.md', sha256: planDoc.sha256 }),
+      body: JSON.stringify({
+        repository: 'org/pb-e2e',
+        docPath: PLAN_BUNDLE_DOC_PATH,
+        sha256: showJson.planBundleSha256,
+      }),
     })
   ).json()) as any
   assert.equal(apprV1.stage, 'awaiting_approval')
+  assert.equal(apprV1.approval.docPath, PLAN_BUNDLE_DOC_PATH)
   assert.equal(apprV1.proposedTickets.length, 3)
 
-  const planV2 = writeDoc(repoDir, 'creator-kg', 'plan.md', planDoc.content + ' ', { expectedSlug: 'creator-kg' })
+  writeDoc(repoDir, 'creator-kg', 'plan.md', planDoc.content + ' ', { expectedSlug: 'creator-kg' })
+  const planBundleShaV2 = computePlanBundleSha256(repoDir, 'creator-kg', { expectedSlug: 'creator-kg' })
   const staleRes = await fetch(`${gw.url}/api/v1/repos/org__pb-e2e/initiatives/creator-kg/spawn`, {
     method: 'POST',
     headers: { cookie, 'x-csrf-token': csrfToken, 'content-type': 'application/json' },
@@ -597,12 +628,16 @@ test('AC-005, AC-006, AC-007 & AC-008: E2E Gateway + built SPA + Main reply/init
   assert.equal(staleRes.status, 409)
   assert.equal((await staleRes.json()).code, 'APPROVAL_STALE')
 
-  // Re-approve v2 & spawn 2 adjusted tasks (skipping 3rd) + idempotency + 409 conflict
+  // Re-approve v2 as __plan_bundle__ & spawn 2 adjusted tasks (skipping 3rd) + idempotency + 409 conflict
   const apprV2 = (await (
     await fetch(`${gw.url}/api/v1/repos/org__pb-e2e/initiatives/creator-kg/approve`, {
       method: 'POST',
       headers: { cookie, 'x-csrf-token': csrfToken, 'content-type': 'application/json' },
-      body: JSON.stringify({ repository: 'org/pb-e2e', docPath: 'plan.md', sha256: planV2.sha256 }),
+      body: JSON.stringify({
+        repository: 'org/pb-e2e',
+        docPath: PLAN_BUNDLE_DOC_PATH,
+        sha256: planBundleShaV2,
+      }),
     })
   ).json()) as any
 

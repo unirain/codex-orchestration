@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
-import { resolve, join } from 'node:path'
+import { resolve, join, relative, isAbsolute } from 'node:path'
 import { readFile, realpath, lstat } from 'node:fs/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 import { checked, run, redact } from './process.ts'
@@ -41,10 +41,56 @@ export interface RuntimeOptions {
   docker?: string
   providerBaseUrl?: string
   requireHistory?: boolean
+  /**
+   * Optional frozen handoff snapshot directory (must live under `stateDir`, never a symlink).
+   * Mounted read-only at `/handoff` inside the Ticket container.
+   */
+  handoffDir?: string
 }
 function bind(src: string, dst: string, readonly = false) {
   if (src.includes(',') || dst.includes(',')) throw Error('Docker mount path contains a comma')
   return ['--mount', `type=bind,src=${src},dst=${dst}${readonly ? ',readonly' : ''}`]
+}
+
+export const HANDOFF_CONTAINER_PATH = '/handoff'
+
+/**
+ * Validates a handoff snapshot source and returns the read-only Docker mount arguments for it.
+ * The source must be a real directory strictly below `stateDir` with no symlink anywhere between
+ * `stateDir` and the snapshot (SEC-004).
+ */
+export async function handoffMountArgs(stateDir: string, handoffDir: string): Promise<string[]> {
+  if (typeof handoffDir !== 'string' || !handoffDir || /[\0\r\n]/.test(handoffDir))
+    throw Error('invalid handoff directory')
+  const st = await lstat(handoffDir)
+  if (st.isSymbolicLink() || !st.isDirectory()) throw Error('handoff source must be a real directory, not a symlink')
+  const realState = await realpath(stateDir)
+  const realHandoff = await realpath(handoffDir)
+  const rel = relative(realState, realHandoff)
+  if (!rel || rel.startsWith('..') || isAbsolute(rel))
+    throw Error('handoff source must live under the host state directory')
+  const resolvedState = resolve(stateDir)
+  const resolvedHandoff = resolve(handoffDir)
+  const relFromResolved = relative(resolvedState, resolvedHandoff)
+  const relFromReal = relative(realState, resolvedHandoff)
+  let base: string
+  let rawRel: string
+  if (relFromResolved && !relFromResolved.startsWith('..') && !isAbsolute(relFromResolved)) {
+    base = resolvedState
+    rawRel = relFromResolved
+  } else if (relFromReal && !relFromReal.startsWith('..') && !isAbsolute(relFromReal)) {
+    base = realState
+    rawRel = relFromReal
+  } else {
+    throw Error('handoff source path traverses a symlink')
+  }
+  let cur = base
+  for (const seg of rawRel.split(/[\\/]/).filter(Boolean)) {
+    cur = join(cur, seg)
+    const segStat = await lstat(cur)
+    if (segStat.isSymbolicLink()) throw Error('handoff source path traverses a symlink')
+  }
+  return bind(realHandoff, HANDOFF_CONTAINER_PATH, true)
 }
 
 const active = new Set<string>()
@@ -160,6 +206,8 @@ async function createRuntime(opts: RuntimeOptions) {
   )
     throw Error('require HTTPS model provider base URL')
   const allow = (opts.allow ?? []).map(authority)
+  const handoffMount =
+    opts.handoffDir === undefined ? [] : await handoffMountArgs(stateDir, opts.handoffDir)
   const { docker, env, tag, name, side, history, relay, label, reap } = await ticketResources({
     stateDir,
     ticketId: ws.ticketId,
@@ -276,6 +324,7 @@ async function createRuntime(opts: RuntimeOptions) {
       `type=volume,src=${relay},dst=/relay,readonly`,
       ...bind(dir, '/workspace'),
       ...bind(helperDir, '/opt/orch', true),
+      ...handoffMount,
       '--entrypoint',
       'sleep',
       info.Id,

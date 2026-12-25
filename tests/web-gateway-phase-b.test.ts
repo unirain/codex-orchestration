@@ -5,8 +5,8 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { instanceDir, loadConfig } from '../src/host/config.ts'
-import { writeDoc } from '../src/host/initiative-fs.ts'
-import { InitiativeStore } from '../src/host/initiatives.ts'
+import { computePlanBundleSha256, writeDoc } from '../src/host/initiative-fs.ts'
+import { InitiativeStore, PLAN_BUNDLE_DOC_PATH } from '../src/host/initiatives.ts'
 import { Host } from '../src/host/runtime.ts'
 import { privateDir, serve } from '../src/host/server.ts'
 import { createWebGateway } from '../src/web/gateway.ts'
@@ -82,6 +82,7 @@ test('Phase B Gateway proxies all 6 initiative routes, 3-way trace, CSRF/Origin/
   const planV1Content =
     '# Plan\n\n- [ ] Build Graph Store: Add nodes and edges (key=sk-gw-pb-secret-998877)\n- [ ] Add Query API: Read graph neighbors\n'
   const planV1 = writeDoc(repoDir, 'creator-kg', 'plan.md', planV1Content, { expectedSlug: 'creator-kg' })
+  const planBundleShaV1 = computePlanBundleSha256(repoDir, 'creator-kg', { expectedSlug: 'creator-kg' })
 
   const gw = await createWebGateway({ configPath: cfgDir, distDir, activePollMs: 100, idlePollMs: 300 })
   t.after(() => gw.close())
@@ -193,16 +194,24 @@ test('Phase B Gateway proxies all 6 initiative routes, 3-way trace, CSRF/Origin/
   assert.equal(msgConflict.status, 409)
   assert.equal((await msgConflict.json()).code, 'IDEMPOTENCY_CONFLICT')
 
-  // 6. POST approve (hash mismatch 409, missing doc 404, valid 200)
+  // 6. POST approve (direct plan.md -> 400 INVALID_PLAN_APPROVAL_TARGET, hash mismatch 409, missing doc 404, valid __plan_bundle__ 200)
+  const invalidPlanTarget = await fetch(`${gw.url}/api/v1/repos/org__pb-demo/initiatives/${init.id}/approve`, {
+    method: 'POST',
+    headers: { cookie, 'x-csrf-token': csrfToken, 'content-type': 'application/json' },
+    body: JSON.stringify({ repository: 'org/pb-demo', docPath: 'plan.md', sha256: planV1.sha256 }),
+  })
+  assert.equal(invalidPlanTarget.status, 400)
+  assert.equal((await invalidPlanTarget.json()).code, 'INVALID_PLAN_APPROVAL_TARGET')
+
   const badHash = await fetch(`${gw.url}/api/v1/repos/org__pb-demo/initiatives/${init.id}/approve`, {
     method: 'POST',
     headers: { cookie, 'x-csrf-token': csrfToken, 'content-type': 'application/json' },
-    body: JSON.stringify({ repository: 'org/pb-demo', docPath: 'plan.md', sha256: 'a'.repeat(64) }),
+    body: JSON.stringify({ repository: 'org/pb-demo', docPath: PLAN_BUNDLE_DOC_PATH, sha256: 'a'.repeat(64) }),
   })
   assert.equal(badHash.status, 409)
   const badHashJson = (await badHash.json()) as any
   assert.equal(badHashJson.code, 'DOC_HASH_MISMATCH')
-  assert.equal(badHashJson.currentSha256, planV1.sha256)
+  assert.equal(badHashJson.currentSha256, planBundleShaV1)
 
   const missingDoc = await fetch(`${gw.url}/api/v1/repos/org__pb-demo/initiatives/${init.id}/approve`, {
     method: 'POST',
@@ -211,6 +220,25 @@ test('Phase B Gateway proxies all 6 initiative routes, 3-way trace, CSRF/Origin/
   })
   assert.equal(missingDoc.status, 404)
   assert.equal((await missingDoc.json()).code, 'DOC_NOT_FOUND')
+
+  // Legacy single-file plan.md DB row fails closed at spawn (409 APPROVAL_STALE)
+  host.domain.db
+    .prepare(
+      'INSERT INTO host_initiative_approvals(id, initiativeId, docPath, sha256, approver, approvedAt) VALUES(?, ?, ?, ?, ?, ?)',
+    )
+    .run('legacy-gw-plan-1', init.id, 'plan.md', planV1.sha256, 'me', Date.now())
+  const legacySpawn = await fetch(`${gw.url}/api/v1/repos/org__pb-demo/initiatives/${init.id}/spawn`, {
+    method: 'POST',
+    headers: { cookie, 'x-csrf-token': csrfToken, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      repository: 'org/pb-demo',
+      id: 'sp-legacy',
+      approvalId: 'legacy-gw-plan-1',
+      tasks: [{ title: 'T', scope: 'S', selected: true }],
+    }),
+  })
+  assert.equal(legacySpawn.status, 409)
+  assert.equal((await legacySpawn.json()).code, 'APPROVAL_STALE')
 
   // Unapproved spawn -> 409 APPROVAL_REQUIRED
   const unapprovedSpawn = await fetch(`${gw.url}/api/v1/repos/org__pb-demo/initiatives/${init.id}/spawn`, {
@@ -229,16 +257,18 @@ test('Phase B Gateway proxies all 6 initiative routes, 3-way trace, CSRF/Origin/
   const approve1 = await fetch(`${gw.url}/api/v1/repos/org__pb-demo/initiatives/${init.id}/approve`, {
     method: 'POST',
     headers: { cookie, 'x-csrf-token': csrfToken, 'content-type': 'application/json' },
-    body: JSON.stringify({ repository: 'org/pb-demo', docPath: 'plan.md', sha256: planV1.sha256 }),
+    body: JSON.stringify({ repository: 'org/pb-demo', docPath: PLAN_BUNDLE_DOC_PATH, sha256: planBundleShaV1 }),
   })
   assert.equal(approve1.status, 200)
   const approve1Json = (await approve1.json()) as any
   assert.equal(approve1Json.stage, 'awaiting_approval')
+  assert.equal(approve1Json.approval.docPath, PLAN_BUNDLE_DOC_PATH)
   assert.equal(approve1Json.proposedTickets.length, 2)
   await readUntil(/event: initiative\.update[\s\S]*"stage":"awaiting_approval"/)
 
   // Modify plan.md -> stale 409 APPROVAL_STALE
-  const planV2 = writeDoc(repoDir, 'creator-kg', 'plan.md', planV1Content + ' ', { expectedSlug: 'creator-kg' })
+  writeDoc(repoDir, 'creator-kg', 'plan.md', planV1Content + ' ', { expectedSlug: 'creator-kg' })
+  const planBundleShaV2 = computePlanBundleSha256(repoDir, 'creator-kg', { expectedSlug: 'creator-kg' })
   const staleSpawn = await fetch(`${gw.url}/api/v1/repos/org__pb-demo/initiatives/${init.id}/spawn`, {
     method: 'POST',
     headers: { cookie, 'x-csrf-token': csrfToken, 'content-type': 'application/json' },
@@ -252,12 +282,12 @@ test('Phase B Gateway proxies all 6 initiative routes, 3-way trace, CSRF/Origin/
   assert.equal(staleSpawn.status, 409)
   assert.equal((await staleSpawn.json()).code, 'APPROVAL_STALE')
 
-  // Re-approve v2 & spawn 2 tickets (with idempotency retry & conflict)
+  // Re-approve v2 as __plan_bundle__ & spawn 2 tickets (with idempotency retry & conflict)
   const approve2Json = (await (
     await fetch(`${gw.url}/api/v1/repos/org__pb-demo/initiatives/${init.id}/approve`, {
       method: 'POST',
       headers: { cookie, 'x-csrf-token': csrfToken, 'content-type': 'application/json' },
-      body: JSON.stringify({ repository: 'org/pb-demo', docPath: 'plan.md', sha256: planV2.sha256 }),
+      body: JSON.stringify({ repository: 'org/pb-demo', docPath: PLAN_BUNDLE_DOC_PATH, sha256: planBundleShaV2 }),
     })
   ).json()) as any
 

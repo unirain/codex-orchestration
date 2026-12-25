@@ -7,37 +7,38 @@ import {
 } from '../api/client.ts'
 import { type EventSourceFactory, WorkbenchSSEClient } from '../api/sse.ts'
 import type { TraceModalState } from '../components/TraceModal.tsx'
-import type {
-  ActiveInitiativeSummary,
-  ActivityDetailEntry,
-  ActivitySummary,
-  AddRepoPayload,
-  ChatEvent,
-  ConfigWarning,
-  DebugTraceDetail,
-  DebugTraceSummary,
-  GrantCheckResponse,
-  InitiativeDetailResponse,
-  InitiativeListItem,
-  InitiativeSpawnTaskInput,
-  OptimisticMessage,
-  ProjectDefaults,
-  ProjectProbeResult,
-  ReposDiscoveryResponse,
-  RepoSummary,
-  ReviewConflict,
-  ReviewStrategy,
-  SSEActivityBatchPayload,
-  SSEChatEventsPayload,
-  SSEInitiativeUpdatePayload,
-  SSEInstanceResetPayload,
-  SSERepoStatePayload,
-  SSEWorkbenchUpdatePayload,
-  StagedReviewComment,
-  StreamConnectionState,
-  TicketChangesResponse,
-  TraceResponse,
-  WorkbenchView,
+import {
+  PLAN_BUNDLE_DOC_PATH,
+  type ActiveInitiativeSummary,
+  type ActivityDetailEntry,
+  type ActivitySummary,
+  type AddRepoPayload,
+  type ChatEvent,
+  type ConfigWarning,
+  type DebugTraceDetail,
+  type DebugTraceSummary,
+  type GrantCheckResponse,
+  type InitiativeDetailResponse,
+  type InitiativeListItem,
+  type InitiativeSpawnTaskInput,
+  type OptimisticMessage,
+  type ProjectDefaults,
+  type ProjectProbeResult,
+  type ReposDiscoveryResponse,
+  type RepoSummary,
+  type ReviewConflict,
+  type ReviewStrategy,
+  type SSEActivityBatchPayload,
+  type SSEChatEventsPayload,
+  type SSEInitiativeUpdatePayload,
+  type SSEInstanceResetPayload,
+  type SSERepoStatePayload,
+  type SSEWorkbenchUpdatePayload,
+  type StagedReviewComment,
+  type StreamConnectionState,
+  type TicketChangesResponse,
+  type TraceResponse,
+  type WorkbenchView,
 } from '../types.ts'
 import { createStableId } from '../utils/id.ts'
 import {
@@ -1362,9 +1363,23 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
         })
         const updatedDetail = await fetchInitiativeDetail(rk, initiativeId)
         await loadRepoData(activeRepo)
-        pushToast(`已批准 ${docPath}`)
+        const isPlanBundle = docPath === PLAN_BUNDLE_DOC_PATH
+        pushToast(isPlanBundle ? '已批准规划包 (__plan_bundle__)' : `已批准 ${docPath}`)
 
-        if (docPath === 'plan.md') {
+        if (isPlanBundle) {
+          const chainBlocked = updatedDetail ? updatedDetail.chainValid === false : false
+          if (chainBlocked) {
+            const upstream = [
+              ...(updatedDetail?.staleDocs ?? []),
+              ...(updatedDetail?.unapprovedDocs ?? []),
+            ].filter((d) => d !== PLAN_BUNDLE_DOC_PATH)
+            pushToast(
+              upstream.length > 0
+                ? `规划包已批准，但上游文档尚未就绪（${upstream.join(', ')}），暂不可派单`
+                : '规划包已批准，但上游审批链未就绪，暂不可派单',
+            )
+            return
+          }
           const proposed = res.proposedTickets ?? updatedDetail?.proposedTickets ?? []
           if (proposed.length > 0) {
             setSpawnModal({
@@ -1391,6 +1406,9 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
         if (err instanceof ApiError && err.code === 'DOC_HASH_MISMATCH') {
           pushToast('文档已发生变更，请刷新核对最新内容后再批准')
           await fetchInitiativeDetail(rk, initiativeId)
+        } else if (err instanceof ApiError && err.code === 'INVALID_PLAN_APPROVAL_TARGET') {
+          pushToast('规划文档必须按聚合规划包 (__plan_bundle__) 统一批准')
+          await fetchInitiativeDetail(rk, initiativeId)
         } else {
           pushToast(err instanceof Error ? err.message : '批准文档失败')
         }
@@ -1402,8 +1420,30 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
   const openSpawnModalFromPlan = useCallback(() => {
     if (!activeRepo || !activeInitiativeDetail) return
     const planDoc = activeInitiativeDetail.docs.find((d) => d.filename === 'plan.md')
-    if (!planDoc || planDoc.approvalStatus !== 'valid' || !planDoc.latestApproval) {
-      pushToast('plan.md 尚未批准或已过期，请先重新审阅并批准')
+    const bundle = activeInitiativeDetail.planBundle
+    const bundleStatus = bundle?.approvalStatus ?? planDoc?.approvalStatus
+    const bundleApproval =
+      bundle?.latestApproval ??
+      (planDoc?.latestApproval?.docPath === PLAN_BUNDLE_DOC_PATH ? planDoc.latestApproval : null)
+
+    if (bundle?.requiresReapproval) {
+      pushToast('检测到旧版单文件 plan.md 审批，请先按规划包 (__plan_bundle__) 一次性重新批准')
+      return
+    }
+    if (!planDoc || bundleStatus !== 'valid' || !bundleApproval) {
+      pushToast('规划包尚未批准或已过期，请先重新审阅并批准')
+      return
+    }
+    if (activeInitiativeDetail.chainValid === false) {
+      const blockers = [
+        ...(activeInitiativeDetail.staleDocs ?? []),
+        ...(activeInitiativeDetail.unapprovedDocs ?? []),
+      ]
+      pushToast(
+        blockers.length > 0
+          ? `上游审批链未就绪（${blockers.join(', ')}），请先批准或重批上游文档`
+          : '上游审批链未就绪，请先检查所有上游文档审批状态',
+      )
       return
     }
     const proposed = activeInitiativeDetail.proposedTickets ?? []
@@ -1415,8 +1455,8 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
       initiativeId: activeInitiativeDetail.initiative.id,
       initiativeTitle: activeInitiativeDetail.initiative.title,
       slug: activeInitiativeDetail.initiative.slug,
-      approvalId: planDoc.latestApproval.id,
-      docSha256: planDoc.latestApproval.sha256,
+      approvalId: bundleApproval.id,
+      docSha256: bundleApproval.sha256,
       idempotencyId: createStableId('spawn'),
       tasks: proposed.map((p) => ({
         title: p.title,
@@ -1455,12 +1495,12 @@ export function useWorkbenchStore(options: UseWorkbenchStoreOptions = {}) {
       } catch (err) {
         const msg =
           err instanceof ApiError && (err.code === 'APPROVAL_STALE' || err.code === 'APPROVAL_REQUIRED')
-            ? '文档已变更导致旧审批失效（APPROVAL_STALE），请关闭弹层并重新审阅批准 plan.md。'
+            ? `审批链未就绪或已失效（${err.code}）：${err.message}`
             : err instanceof Error
               ? err.message
               : '派生工单失败'
         setSpawnModal((prev) => ({ ...prev, submitting: false, error: msg }))
-        if (err instanceof ApiError && err.code === 'APPROVAL_STALE') {
+        if (err instanceof ApiError && (err.code === 'APPROVAL_STALE' || err.code === 'APPROVAL_REQUIRED')) {
           await fetchInitiativeDetail(spawnModal.repoKey, spawnModal.initiativeId)
         }
       }
